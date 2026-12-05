@@ -1,0 +1,877 @@
+/*
+ * dp.c - Mainline-based SM8550 DisplayPort Alt-Mode Controller + QMP Combo PHY + PS5169 Retimer
+ *
+ * Implements:
+ *   1. Parade PS5169 Type-C retimer mux configuration & chip ID probe (I2C 0x28 on QUP1 SE0 0x00A80000)
+ *   2. SM8550 DisplayPort Controller (0x0AE90000) AUX packet packing, DPCD parsing, CR/EQ link check
+ *   3. Main Link MVID/NVID & bandwidth calculation (RBR/HBR/HBR2/HBR3, 1/2/4 lanes, 24bpp RGB)
+ *   4. Strict EDID 1.3/1.4 checksum validation & Detailed Timing Descriptor extraction
+ *   5. Clock-gated kernel hardware probe (NEVER faults if DISP_CC DP clocks are gated)
+ */
+#ifdef _KERNEL_MODE
+#include "adreno740.h"
+#endif
+#include "dp.h"
+
+uint8_t a740_ps5169_mode_byte(A740_DP_ORIENTATION orient, A740_DP_PIN_ASSIGN pin)
+{
+    if (orient == A740_DP_ORIENT_REVERSE) {
+        if (pin == A740_DP_PIN_C_4LANE) return PS5169_MODE_DP_4LANE_FLIP;
+        if (pin == A740_DP_PIN_D_2LANE) return PS5169_MODE_DP_2LANE_FLIP;
+        return PS5169_MODE_USB_ONLY_FLIP;
+    }
+    if (pin == A740_DP_PIN_C_4LANE) return PS5169_MODE_DP_4LANE_NORM;
+    if (pin == A740_DP_PIN_D_2LANE) return PS5169_MODE_DP_2LANE_NORM;
+    return PS5169_MODE_USB_ONLY_NORM;
+}
+
+/*
+ * Pack DisplayPort AUX 4-byte request header (big-endian on wire, returned as 32-bit BE word):
+ *   byte0 = (cmd << 4) | ((addr >> 16) & 0x0F)
+ *   byte1 = (addr >> 8) & 0xFF
+ *   byte2 = addr & 0xFF
+ *   byte3 = (len > 0) ? (len - 1) : 0   (for 1..16 bytes; addr-only omits byte3)
+ */
+uint32_t a740_dp_pack_aux_header(uint8_t cmd, uint32_t addr, uint8_t len)
+{
+    uint32_t b0 = (((uint32_t)cmd & 0x0FU) << 4) | ((addr >> 16) & 0x0FU);
+    uint32_t b1 = (addr >> 8) & 0xFFU;
+    uint32_t b2 = addr & 0xFFU;
+    uint32_t b3 = (len > 0U && len <= 16U) ? (uint32_t)(len - 1U) : 0U;
+    return (b0 << 24) | (b1 << 16) | (b2 << 8) | b3;
+}
+
+int a740_dp_parse_dpcd_caps(const uint8_t dpcd[16], A740_DP_LINK_CAPS *out)
+{
+    if (!dpcd || !out) return -1;
+    uint8_t rev = dpcd[DPCD_REV];
+    uint8_t rate = dpcd[DPCD_MAX_LINK_RATE];
+    uint8_t lanes = dpcd[DPCD_MAX_LANE_COUNT] & 0x1FU;
+    if (rev < 0x10U) return -2;
+    if (rate != DP_LINK_RATE_RBR && rate != DP_LINK_RATE_HBR &&
+        rate != DP_LINK_RATE_HBR2 && rate != DP_LINK_RATE_HBR3) {
+        return -3;
+    }
+    if (lanes != 1U && lanes != 2U && lanes != 4U) return -4;
+    out->dpcd_rev = rev;
+    out->max_link_rate = rate;
+    out->max_lane_count = lanes;
+    out->enhanced_framing = (dpcd[DPCD_MAX_LANE_COUNT] & 0x80U) ? 1U : 0U;
+    return 0;
+}
+
+static uint32_t dp_link_rate_khz(uint8_t rate_code)
+{
+    /* Symbol rate per lane in kHz (270 MHz * rate_code / 10) */
+    switch (rate_code) {
+    case DP_LINK_RATE_RBR:  return 162000U;
+    case DP_LINK_RATE_HBR:  return 270000U;
+    case DP_LINK_RATE_HBR2: return 540000U;
+    case DP_LINK_RATE_HBR3: return 810000U;
+    default:                return 0U;
+    }
+}
+
+int a740_dp_select_link_config(const A740_DP_LINK_CAPS *caps, const A740_DP_TIMING *t,
+                               uint8_t *out_rate, uint8_t *out_lanes)
+{
+    static const uint8_t kRates[4] = {
+        DP_LINK_RATE_RBR, DP_LINK_RATE_HBR, DP_LINK_RATE_HBR2, DP_LINK_RATE_HBR3
+    };
+    static const uint8_t kLanes[3] = { 1U, 2U, 4U };
+
+    if (!caps || !t || !out_rate || !out_lanes || t->pixel_clk_khz == 0U) return -1;
+
+    /* 24 bpp RGB with 8b/10b encoding: required data rate = pixel_clk_khz * 3 bytes/s (in kB/s).
+     * Each DP lane carries symbol_rate_khz * 8 / 10 usable bytes/s (= symbol_rate_khz * 800 B/s). */
+    uint64_t need_kbps = (uint64_t)t->pixel_clk_khz * 24ULL;
+    for (unsigned li = 0; li < 3U; li++) {
+        uint8_t lanes = kLanes[li];
+        if (lanes > caps->max_lane_count) continue;
+        for (unsigned ri = 0; ri < 4U; ri++) {
+            uint8_t rate = kRates[ri];
+            if (rate > caps->max_link_rate) continue;
+            /* Effective payload per lane in kbps = symbol_rate_khz * 8 (after 8b/10b) */
+            uint64_t avail_kbps = (uint64_t)dp_link_rate_khz(rate) * 8ULL * (uint64_t)lanes;
+            if (avail_kbps >= need_kbps) {
+                *out_rate = rate;
+                *out_lanes = lanes;
+                return 0;
+            }
+        }
+    }
+    return -2;
+}
+
+void a740_dp_compute_mvid_nvid(uint32_t pixel_clk_khz, uint8_t link_rate_code,
+                               uint32_t *out_mvid, uint32_t *out_nvid)
+{
+    uint32_t lclk = dp_link_rate_khz(link_rate_code);
+    uint32_t nvid = 0x8000U;
+    if (link_rate_code == DP_LINK_RATE_HBR2) nvid = 0x8000U;
+    else if (link_rate_code == DP_LINK_RATE_HBR3) nvid = 0x8000U;
+    uint32_t mvid = 0U;
+    if (lclk > 0U && pixel_clk_khz > 0U) {
+        mvid = (uint32_t)(((uint64_t)pixel_clk_khz * (uint64_t)nvid) / (uint64_t)lclk);
+    }
+    if (out_mvid) *out_mvid = mvid;
+    if (out_nvid) *out_nvid = nvid;
+}
+
+int a740_dp_parse_edid_preferred(const uint8_t *edid, size_t len, A740_DP_TIMING *out)
+{
+    if (!edid || len < 128U || !out) return -1;
+    /* Verify standard EDID 8-byte header */
+    static const uint8_t hdr[8] = { 0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x00 };
+    for (unsigned i = 0; i < 8U; i++) {
+        if (edid[i] != hdr[i]) return -2;
+    }
+    /* Verify checksum */
+    uint8_t sum = 0;
+    for (unsigned i = 0; i < 128U; i++) sum = (uint8_t)(sum + edid[i]);
+    if (sum != 0U) return -3;
+
+    /* Preferred Detailed Timing Descriptor at offset 54 */
+    const uint8_t *d = edid + 54;
+    uint32_t pclk_10khz = (uint32_t)d[0] | ((uint32_t)d[1] << 8);
+    if (pclk_10khz == 0U) return -4;
+
+    uint32_t h_act = (uint32_t)d[2] | (((uint32_t)(d[4] >> 4) & 0x0FU) << 8);
+    uint32_t h_blk = (uint32_t)d[3] | (((uint32_t)(d[4] & 0x0FU)) << 8);
+    uint32_t v_act = (uint32_t)d[5] | (((uint32_t)(d[7] >> 4) & 0x0FU) << 8);
+    uint32_t v_blk = (uint32_t)d[6] | (((uint32_t)(d[7] & 0x0FU)) << 8);
+    uint32_t h_fp  = (uint32_t)d[8] | (((uint32_t)(d[11] >> 6) & 0x03U) << 8);
+    uint32_t h_sw  = (uint32_t)d[9] | (((uint32_t)(d[11] >> 4) & 0x03U) << 8);
+    uint32_t v_fp  = ((uint32_t)(d[10] >> 4) & 0x0FU) | (((uint32_t)(d[11] >> 2) & 0x03U) << 4);
+    uint32_t v_sw  = ((uint32_t)(d[10] & 0x0FU)) | (((uint32_t)(d[11] & 0x03U)) << 4);
+
+    if (h_act == 0U || v_act == 0U) return -5;
+    uint64_t total_px = (uint64_t)(h_act + h_blk) * (uint64_t)(v_act + v_blk);
+    uint32_t pclk_khz = pclk_10khz * 10U;
+    uint32_t hz = (total_px > 0ULL) ? (uint32_t)(((uint64_t)pclk_khz * 1000ULL + total_px / 2ULL) / total_px) : 60U;
+
+    out->h_active = h_act;
+    out->h_blank = h_blk;
+    out->h_front_porch = h_fp;
+    out->h_sync_width = h_sw;
+    out->v_active = v_act;
+    out->v_blank = v_blk;
+    out->v_front_porch = v_fp;
+    out->v_sync_width = v_sw;
+    out->pixel_clk_khz = pclk_khz;
+    out->refresh_hz = hz;
+    out->hsync_pos = (d[17] & 0x02U) ? 1U : 0U;
+    out->vsync_pos = (d[17] & 0x04U) ? 1U : 0U;
+    return 0;
+}
+
+static uint8_t dp_lane_status(const uint8_t link_status[6], uint8_t lane)
+{
+    uint8_t byte = link_status[lane >> 1];
+    return (lane & 1U) ? (uint8_t)((byte >> 4) & 0x0FU) : (uint8_t)(byte & 0x0FU);
+}
+
+int a740_dp_check_cr_done(const uint8_t link_status[6], uint8_t lanes)
+{
+    if (!link_status || lanes == 0U || lanes > 4U) return 0;
+    for (uint8_t i = 0; i < lanes; i++) {
+        if ((dp_lane_status(link_status, i) & 0x01U) == 0U) return 0;
+    }
+    return 1;
+}
+
+int a740_dp_check_eq_done(const uint8_t link_status[6], uint8_t lanes)
+{
+    if (!link_status || lanes == 0U || lanes > 4U) return 0;
+    if ((link_status[2] & 0x01U) == 0U) return 0; /* INTERLANE_ALIGN_DONE */
+    for (uint8_t i = 0; i < lanes; i++) {
+        if ((dp_lane_status(link_status, i) & 0x07U) != 0x07U) return 0; /* CR + EQ + SYM_LOCK */
+    }
+    return 1;
+}
+
+/* ============================================================================
+ * DisplayPort Audio Core (Pure Host-Testable, Mainline dp_audio.c / dp_utils.c)
+ * ========================================================================== */
+
+static uint8_t dp_edid_checksum(const uint8_t block[128])
+{
+    uint8_t sum = 0U;
+    for (unsigned i = 0; i < 128U; i++) {
+        sum = (uint8_t)(sum + block[i]);
+    }
+    return sum;
+}
+
+/*
+ * Parse CTA-861 Extension Block (tag 0x02) for Basic Audio flag, Short Audio
+ * Descriptors (tag 1), and Speaker Allocation Data Block (tag 4).
+ */
+int a740_dp_parse_edid_audio(const uint8_t *edid, size_t len, A740_DP_AUDIO_CAPS *out)
+{
+    static const uint8_t kEdidHdr[8] = { 0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x00 };
+
+    if (!edid || len < 128U || !out) return -1;
+
+    /* Zero output struct without requiring CRT memset */
+    {
+        uint8_t *p = (uint8_t *)out;
+        for (size_t i = 0; i < sizeof(*out); i++) p[i] = 0U;
+    }
+
+    for (unsigned i = 0; i < 8U; i++) {
+        if (edid[i] != kEdidHdr[i]) return -2;
+    }
+    if (dp_edid_checksum(edid) != 0U) return -3;
+
+    uint8_t ext_count = edid[126];
+    size_t max_ext = (len / 128U) - 1U;
+    size_t scan_ext = (ext_count < max_ext) ? (size_t)ext_count : max_ext;
+
+    for (size_t blk = 1U; blk <= scan_ext; blk++) {
+        const uint8_t *ext = edid + blk * 128U;
+        if (ext[0] != A740_DP_EDID_EXT_CTA) {
+            continue;
+        }
+        if (dp_edid_checksum(ext) != 0U) {
+            return -4;
+        }
+        out->has_cta_ext = 1U;
+        if ((ext[3] & A740_DP_CTA_BASIC_AUDIO_BIT) != 0U) {
+            out->basic_audio = 1U;
+        }
+
+        uint8_t rev = ext[1];
+        uint8_t dtd_off = ext[2];
+        if (rev >= 3U && dtd_off > 4U && dtd_off <= 127U) {
+            size_t pos = 4U;
+            while (pos < (size_t)dtd_off) {
+                uint8_t hdr = ext[pos++];
+                uint8_t tag = (uint8_t)((hdr >> 5) & 0x07U);
+                uint8_t db_len = (uint8_t)(hdr & 0x1FU);
+                if (pos + (size_t)db_len > (size_t)dtd_off) {
+                    break;
+                }
+                if (tag == A740_DP_CTA_TAG_AUDIO) {
+                    for (size_t j = 0; j + 3U <= (size_t)db_len; j += 3U) {
+                        uint8_t b0 = ext[pos + j];
+                        uint8_t b1 = ext[pos + j + 1U];
+                        uint8_t b2 = ext[pos + j + 2U];
+                        uint8_t fmt = (uint8_t)((b0 >> 3) & 0x0FU);
+                        uint8_t ch  = (uint8_t)((b0 & 0x07U) + 1U);
+                        uint8_t rates = (uint8_t)(b1 & 0x7FU);
+                        uint8_t bits = (fmt == A740_DP_AUD_FMT_LPCM) ? (uint8_t)(b2 & 0x07U) : b2;
+
+                        if (fmt == 0U) {
+                            continue;
+                        }
+                        if (out->sad_count < A740_DP_SAD_MAX) {
+                            A740_DP_AUDIO_SAD *sad = &out->sads[out->sad_count++];
+                            sad->format_code = fmt;
+                            sad->max_channels = ch;
+                            sad->rate_mask = rates;
+                            sad->bit_depth_mask = bits;
+                        }
+                        if (fmt == A740_DP_AUD_FMT_LPCM) {
+                            if (ch > out->max_lpcm_channels) {
+                                out->max_lpcm_channels = ch;
+                            }
+                            out->lpcm_rate_mask = (uint8_t)(out->lpcm_rate_mask | rates);
+                            out->lpcm_bits_mask = (uint8_t)(out->lpcm_bits_mask | bits);
+                        }
+                    }
+                } else if (tag == A740_DP_CTA_TAG_SPEAKER && db_len >= 1U) {
+                    out->speaker_alloc = ext[pos];
+                }
+                pos += (size_t)db_len;
+            }
+        }
+    }
+
+    /* CTA-861 Basic Audio mandates 2-channel 16-bit LPCM at 32/44.1/48 kHz */
+    if (out->basic_audio && out->max_lpcm_channels == 0U) {
+        out->max_lpcm_channels = 2U;
+        out->lpcm_rate_mask = (uint8_t)(A740_DP_AUD_RATE_32K |
+                                        A740_DP_AUD_RATE_44K1 |
+                                        A740_DP_AUD_RATE_48K);
+        out->lpcm_bits_mask = A740_DP_AUD_BITS_16;
+    }
+
+    return 0;
+}
+
+/*
+ * DisplayPort 1.4 Table 2-104 Audio Clock Regeneration (Maud / Naud):
+ *   Maud / Naud = (512 * Fs) / f_LS_Clk, with Naud = 32768 (0x8000).
+ * Supports RBR (162 MHz), HBR (270 MHz), HBR2 (540 MHz), HBR3 (810 MHz)
+ * across 32 / 44.1 / 48 / 88.2 / 96 / 176.4 / 192 kHz.
+ */
+int a740_dp_calc_audio_acr(uint8_t link_rate_code, uint32_t sample_rate_hz,
+                           uint32_t *out_m, uint32_t *out_n)
+{
+    typedef struct {
+        uint32_t fs_hz;
+        uint32_t m_rbr;
+        uint32_t m_hbr;
+        uint32_t m_hbr2;
+        uint32_t m_hbr3;
+    } DP_ACR_ENTRY;
+
+    static const DP_ACR_ENTRY kAcrTable[] = {
+        /* Fs Hz,    RBR(162M), HBR(270M), HBR2(540M), HBR3(810M)  (all N=32768) */
+        {  32000U,    3314U,     1988U,      994U,       663U },
+        {  44100U,    4567U,     2740U,     1370U,       913U },
+        {  48000U,    4971U,     2983U,     1491U,       994U },
+        {  88200U,    9134U,     5481U,     2740U,      1827U },
+        {  96000U,    9942U,     5965U,     2983U,      1988U },
+        { 176400U,   18269U,    10961U,     5481U,      3654U },
+        { 192000U,   19884U,    11930U,     5965U,      3977U },
+    };
+
+    if (!out_m || !out_n) return -1;
+
+    for (size_t i = 0; i < sizeof(kAcrTable) / sizeof(kAcrTable[0]); i++) {
+        if (kAcrTable[i].fs_hz != sample_rate_hz) {
+            continue;
+        }
+        uint32_t m = 0U;
+        switch (link_rate_code) {
+        case DP_LINK_RATE_RBR:  m = kAcrTable[i].m_rbr;  break;
+        case DP_LINK_RATE_HBR:  m = kAcrTable[i].m_hbr;  break;
+        case DP_LINK_RATE_HBR2: m = kAcrTable[i].m_hbr2; break;
+        case DP_LINK_RATE_HBR3: m = kAcrTable[i].m_hbr3; break;
+        default:                return -2;
+        }
+        *out_m = m;
+        *out_n = DP_AUDIO_ACR_NAUD_DEFAULT;
+        return 0;
+    }
+
+    return -3;
+}
+
+/*
+ * Exact mainline msm_dp_audio_setup_acr() / dp_catalog_audio_config_acr() value
+ * for MMSS_DP_AUDIO_ACR_CTRL (link_base + 0x0210).
+ */
+uint32_t a740_dp_audio_acr_ctrl_reg(uint8_t link_rate_code)
+{
+    uint32_t select = 0U;
+    switch (link_rate_code) {
+    case DP_LINK_RATE_RBR:  select = 0U; break;
+    case DP_LINK_RATE_HBR:  select = 1U; break;
+    case DP_LINK_RATE_HBR2: select = 2U; break;
+    case DP_LINK_RATE_HBR3: select = 3U; break;
+    default:                select = 0U; break;
+    }
+    return (select << DP_AUDIO_ACR_CTRL_LINK_SHIFT) |
+           DP_AUDIO_ACR_CTRL_ENABLE |
+           DP_AUDIO_ACR_CTRL_GTC_EN |
+           DP_AUDIO_ACR_CTRL_N_MULT_EN;
+}
+
+/*
+ * Exact mainline drivers/gpu/drm/msm/dp/dp_utils.c GF(2^4) SDP header parity
+ * (msm_dp_utils_get_g0_value / msm_dp_utils_get_g1_value / msm_dp_utils_calculate_parity).
+ */
+static uint8_t dp_sdp_get_g0(uint8_t data)
+{
+    uint8_t c0 = (uint8_t)((data >> 0) & 1U);
+    uint8_t c1 = (uint8_t)((data >> 1) & 1U);
+    uint8_t c2 = (uint8_t)((data >> 2) & 1U);
+    uint8_t c3 = (uint8_t)((data >> 3) & 1U);
+    uint8_t g0 = c3;
+    uint8_t g1 = (uint8_t)(c0 ^ c3);
+    uint8_t g2 = c1;
+    uint8_t g3 = c2;
+    return (uint8_t)(g0 | (g1 << 1) | (g2 << 2) | (g3 << 3));
+}
+
+static uint8_t dp_sdp_get_g1(uint8_t data)
+{
+    uint8_t c0 = (uint8_t)((data >> 0) & 1U);
+    uint8_t c1 = (uint8_t)((data >> 1) & 1U);
+    uint8_t c2 = (uint8_t)((data >> 2) & 1U);
+    uint8_t c3 = (uint8_t)((data >> 3) & 1U);
+    uint8_t g0 = (uint8_t)(c0 ^ c3);
+    uint8_t g1 = (uint8_t)(c0 ^ c1 ^ c3);
+    uint8_t g2 = (uint8_t)(c1 ^ c2);
+    uint8_t g3 = (uint8_t)(c2 ^ c3);
+    return (uint8_t)(g0 | (g1 << 1) | (g2 << 2) | (g3 << 3));
+}
+
+uint8_t a740_dp_sdp_parity(uint32_t data)
+{
+    uint8_t x0 = 0U;
+    uint8_t x1 = 0U;
+    uint8_t num_nibbles = ((data & 0xFF00U) != 0U) ? 8U : 2U;
+
+    for (uint8_t i = 0U; i < num_nibbles; i++) {
+        uint8_t idata = (uint8_t)((data >> (i * 4U)) & 0x0FU);
+        uint8_t ci = (uint8_t)(idata ^ x1);
+        x1 = (uint8_t)(x0 ^ dp_sdp_get_g1(ci));
+        x0 = dp_sdp_get_g0(ci);
+    }
+
+    return (uint8_t)(x1 | (x0 << 4));
+}
+
+void a740_dp_pack_sdp_header(uint8_t hb0, uint8_t hb1, uint8_t hb2, uint8_t hb3,
+                             uint32_t out_hdr[2])
+{
+    if (!out_hdr) return;
+    out_hdr[0] = ((uint32_t)hb0) |
+                 ((uint32_t)a740_dp_sdp_parity(hb0) << 8) |
+                 ((uint32_t)hb1 << 16) |
+                 ((uint32_t)a740_dp_sdp_parity(hb1) << 24);
+    out_hdr[1] = ((uint32_t)hb2) |
+                 ((uint32_t)a740_dp_sdp_parity(hb2) << 8) |
+                 ((uint32_t)hb3 << 16) |
+                 ((uint32_t)a740_dp_sdp_parity(hb3) << 24);
+}
+
+/*
+ * Build DisplayPort Audio InfoFrame SDP words:
+ *   out_sdp[0..1]: Mainline msm_dp_audio_infoframe_sdp() header + GF(2^4) parity
+ *                  (HB0=0x00, HB1=0x84, HB2=0x1B, HB3=0x11<<2 = 0x44)
+ *                  -> written directly to REG_DP_AUDIO_INFOFRAME_0 / _1.
+ *   out_sdp[2..3]: CTA-861 Audio InfoFrame payload DB0..DB7 (LE 32-bit words,
+ *                  matching Linux hdmi_audio_infoframe_pack_payload()).
+ */
+int a740_dp_build_audio_infoframe(uint32_t channels, uint32_t sample_rate_hz,
+                                  uint32_t bits, uint32_t out_sdp[4])
+{
+    if (!out_sdp || channels < 2U || channels > 8U) return -1;
+
+    uint8_t sf = 0U;
+    switch (sample_rate_hz) {
+    case  32000U: sf = 1U; break;
+    case  44100U: sf = 2U; break;
+    case  48000U: sf = 3U; break;
+    case  88200U: sf = 4U; break;
+    case  96000U: sf = 5U; break;
+    case 176400U: sf = 6U; break;
+    case 192000U: sf = 7U; break;
+    default:      return -2;
+    }
+
+    uint8_t ss = 0U;
+    switch (bits) {
+    case 16U: ss = 1U; break;
+    case 20U: ss = 2U; break;
+    case 24U: ss = 3U; break;
+    default:  return -3;
+    }
+
+    /* CTA-861 Table 20 Channel Allocation (CA) */
+    uint8_t ca = 0x00U;
+    switch (channels) {
+    case 2U: ca = 0x00U; break; /* FL, FR */
+    case 3U: ca = 0x02U; break; /* FL, FR, FC */
+    case 4U: ca = 0x08U; break; /* FL, FR, RL, RR */
+    case 5U: ca = 0x0AU; break; /* FL, FR, FC, RL, RR */
+    case 6U: ca = 0x0BU; break; /* 5.1: FL, FR, LFE, FC, RL, RR */
+    case 7U: ca = 0x12U; break; /* FL, FR, FC, RL, RR, RLC, RRC */
+    case 8U: ca = 0x13U; break; /* 7.1: FL, FR, LFE, FC, RL, RR, RLC, RRC */
+    default: return -1;
+    }
+
+    /* Header words [0..1] exact match to mainline msm_dp_audio_infoframe_sdp() */
+    a740_dp_pack_sdp_header(0x00U, DP_SDP_TYPE_AUDIO_INFOFRAME, 0x1BU, (uint8_t)(0x11U << 2),
+                            &out_sdp[0]);
+
+    /* Payload bytes DB0..DB7 (CTA-861 Audio InfoFrame) */
+    uint8_t db0 = (uint8_t)((A740_DP_AUD_FMT_LPCM << 4) | ((channels - 1U) & 0x07U));
+    uint8_t db1 = (uint8_t)((sf << 2) | ss);
+    uint8_t db2 = 0x00U; /* CXT = 0 (refer to DB0 coding type) */
+    uint8_t db3 = ca;
+    uint8_t db4 = 0x00U; /* DM_INH = 0, LSV = 0 */
+
+    out_sdp[2] = (uint32_t)db0 |
+                 ((uint32_t)db1 << 8) |
+                 ((uint32_t)db2 << 16) |
+                 ((uint32_t)db3 << 24);
+    out_sdp[3] = (uint32_t)db4;
+    return 0;
+}
+
+/* Exact mainline msm_dp_audio_safe_to_exit_level() mapping */
+uint32_t a740_dp_audio_safe_to_exit_level(uint8_t lanes)
+{
+    switch (lanes) {
+    case 1U: return 14U;
+    case 2U: return 8U;
+    case 4U: return 5U;
+    default: return 14U;
+    }
+}
+
+#ifdef _KERNEL_MODE
+
+static A740_DP_STATE g_DpState;
+
+static __inline ULONG DpRd32(volatile UCHAR *Base, ULONG Off)
+{
+    ULONG v;
+    __dmb(_ARM64_BARRIER_SY);
+    v = *(volatile ULONG *)(Base + Off);
+    __dmb(_ARM64_BARRIER_SY);
+    return v;
+}
+
+static __inline VOID DpWr32(volatile UCHAR *Base, ULONG Off, ULONG Val)
+{
+    __dmb(_ARM64_BARRIER_SY);
+    *(volatile ULONG *)(Base + Off) = Val;
+    __dmb(_ARM64_BARRIER_SY);
+}
+
+/* Safe clock-gated GENI I2C 1-byte register read on QUP1 SE0 (0x00A80000) for PS5169 @ 0x28 */
+static BOOLEAN DpGeniI2cReadReg(volatile UCHAR *Se, UCHAR Addr, UCHAR Reg, UCHAR *OutVal)
+{
+    ULONG proto = (DpRd32(Se, 0x0068u) >> 8) & 0xFFu;
+    ULONG ifDis = DpRd32(Se, 0x0064u);
+    ULONG st = 0;
+
+    if (proto != 3u || (ifDis & 1u) != 0u || OutVal == NULL) {
+        return FALSE;
+    }
+    if ((DpRd32(Se, 0x0048u) & 1u) == 0u) {
+        DpWr32(Se, 0x0048u, (2u << 4) | 1u);
+    }
+    if (DpRd32(Se, 0x0278u) == 0u) {
+        /* Mainline Linux i2c-qcom-geni.c 400 kHz fast-mode timing on 19.2 MHz/div2 (exact 400.0 kHz) */
+        DpWr32(Se, 0x0278u, (5u << 20) | (12u << 10) | 24u);
+    }
+    /* Phase 1: 1-byte write with STOP_STRETCH (bit 2) to select register */
+    DpWr32(Se, 0x0258u, 0u);
+    DpWr32(Se, 0x0260u, 0x0007F8FEu);
+    DpWr32(Se, 0x0264u, 0x000FFEFEu);
+    DpWr32(Se, 0x0284u, 0x0007F8FEu); /* GENI_RX_PACKING_CFG0 */
+    DpWr32(Se, 0x0288u, 0x000FFEFEu); /* GENI_RX_PACKING_CFG1 */
+    DpWr32(Se, 0x0254u, 0u);
+    DpWr32(Se, 0x080Cu, 0u);
+    DpWr32(Se, 0x0618u, 0xFFFFFFFFu);
+    DpWr32(Se, 0x026Cu, 1u);
+    DpWr32(Se, 0x0600u, (1u << 27) | ((ULONG)Addr << 9) | (1u << 2));
+    DpWr32(Se, 0x0700u, (ULONG)Reg);
+    for (ULONG p = 0; p < 400u; p++) {
+        st = DpRd32(Se, 0x0610u);
+        if ((st & 0x7E0Fu) != 0u) {
+            DpWr32(Se, 0x0618u, st);
+            break;
+        }
+        KeStallExecutionProcessor(10u);
+    }
+    if ((st & 1u) == 0u || (st & 0x7E0Eu) != 0u) {
+        DpWr32(Se, 0x0604u, (1u << 2));
+        KeStallExecutionProcessor(50u);
+        DpWr32(Se, 0x0618u, 0xFFFFFFFFu);
+        return FALSE;
+    }
+
+    /* Phase 2: 1-byte I2C read */
+    DpWr32(Se, 0x0618u, 0xFFFFFFFFu);
+    DpWr32(Se, 0x0270u, 1u); /* I2C_RX_TRANS_LEN = 1 */
+    DpWr32(Se, 0x0600u, (2u << 27) | ((ULONG)Addr << 9));
+    st = 0;
+    for (ULONG p = 0; p < 400u; p++) {
+        st = DpRd32(Se, 0x0610u);
+        if ((st & 0x7E0Fu) != 0u) {
+            DpWr32(Se, 0x0618u, st);
+            break;
+        }
+        KeStallExecutionProcessor(10u);
+    }
+    if ((st & 1u) == 0u || (st & 0x7E0Eu) != 0u) {
+        DpWr32(Se, 0x0604u, (1u << 2));
+        KeStallExecutionProcessor(50u);
+        DpWr32(Se, 0x0618u, 0xFFFFFFFFu);
+        return FALSE;
+    }
+    if ((DpRd32(Se, 0x0804u) & 0x01FFFFFFu) == 0u) {
+        return FALSE;
+    }
+    *OutVal = (UCHAR)(DpRd32(Se, 0x0780u) & 0xFFu);
+    return TRUE;
+}
+
+VOID DpInitAndProbe(VOID)
+{
+    PHYSICAL_ADDRESS pa;
+    volatile UCHAR *gcc = NULL;
+    volatile UCHAR *se0 = NULL;
+    volatile UCHAR *cc  = NULL;
+    volatile UCHAR *dp  = NULL;
+
+    RtlZeroMemory(&g_DpState, sizeof(g_DpState));
+    if (KeGetCurrentIrql() != PASSIVE_LEVEL) {
+        return;
+    }
+
+    /* 1. Probe Parade PS5169 Type-C DP Alt-Mode Retimer on QUP1 SE0 (0x00A80000) @ 0x28 */
+    pa.QuadPart = 0x00100000LL;
+    gcc = (volatile UCHAR *)MmMapIoSpaceEx(pa, 0x60000u, PAGE_READWRITE | PAGE_NOCACHE);
+    if (gcc != NULL) {
+        /* Vote QUP1 wrapper + SE0 clocks (GCC_APCS_CLOCK_BRANCH_ENA_VOTE_1 @ 0x52008) */
+        const ULONG kQup1Se0Votes = (1u << 18) | (1u << 19) | (1u << 20) | (1u << 21) | (1u << 22);
+        DpWr32(gcc, 0x52008u, DpRd32(gcc, 0x52008u) | kQup1Se0Votes);
+        ULONG se0Cbcr = 0x80000000u;
+        for (ULONG t = 0; t < 200u; t++) {
+            se0Cbcr = DpRd32(gcc, 0x18004u); /* GCC_QUPV3_WRAP1_S0_CLK_CBCR (verified gcc-sm8550.c) */
+            if ((se0Cbcr & 0x80000000u) == 0u) break; /* Strictly require CLK_OFF == 0! */
+            KeStallExecutionProcessor(10u);
+        }
+        /* NEVER touch QUP1 SE0 MMIO if CLK_OFF (bit 31) is still set! */
+        if ((se0Cbcr & 0x80000000u) == 0u) {
+            pa.QuadPart = (LONGLONG)SM8550_PA_QUP1_SE0_I2C;
+            se0 = (volatile UCHAR *)MmMapIoSpaceEx(pa, SM8550_SZ_QUP1_SE0_I2C, PAGE_READWRITE | PAGE_NOCACHE);
+            if (se0 != NULL) {
+                UCHAR idL = 0, idH = 0, revL = 0, revH = 0;
+                if (DpGeniI2cReadReg(se0, SHENG_PS5169_I2C_ADDR, PS5169_REG_CHIP_ID_L, &idL) &&
+                    DpGeniI2cReadReg(se0, SHENG_PS5169_I2C_ADDR, PS5169_REG_CHIP_ID_H, &idH)) {
+                    (VOID)DpGeniI2cReadReg(se0, SHENG_PS5169_I2C_ADDR, PS5169_REG_CHIP_REV_L, &revL);
+                    (VOID)DpGeniI2cReadReg(se0, SHENG_PS5169_I2C_ADDR, PS5169_REG_CHIP_REV_H, &revH);
+                    g_DpState.ps5169_present = 1U;
+                    g_DpState.ps5169_chip_id = (uint16_t)((uint16_t)idL | ((uint16_t)idH << 8));
+                    g_DpState.ps5169_chip_rev = (uint16_t)((uint16_t)revL | ((uint16_t)revH << 8));
+                }
+                MmUnmapIoSpace((PVOID)se0, SM8550_SZ_QUP1_SE0_I2C);
+            }
+        }
+        MmUnmapIoSpace((PVOID)gcc, 0x60000u);
+    }
+
+    /* 2. Strictly clock-gated probe of SM8550 DP Controller (0x0AE90000) via DISP_CC (0x0AF00000).
+     * Per Linux dispcc-sm8550.c / dp_ctrl.c, DP AHB + AUX + HPD only require MDSS GDSC + AHB + DPTX0_AUX
+     * (DPTX0_LINK is clocked by the QMP Combo PHY and is gated until a DP cable link trains!). */
+    pa.QuadPart = 0x0AF00000LL;
+    cc = (volatile UCHAR *)MmMapIoSpaceEx(pa, 0x10000u, PAGE_READWRITE | PAGE_NOCACHE);
+    if (cc != NULL) {
+        ULONG gdscr  = DpRd32(cc, 0x9000u);  /* DISP_CC_MDSS_CORE_GDSCR */
+        ULONG ahb    = DpRd32(cc, 0x80A4u);  /* DISP_CC_MDSS_AHB_CBCR */
+        ULONG dpAux  = DpRd32(cc, 0x805Cu);  /* DISP_CC_MDSS_DPTX0_AUX_CLK_CBCR */
+        ULONG dpLink = DpRd32(cc, 0x8040u);  /* DISP_CC_MDSS_DPTX0_LINK_CLK_CBCR */
+        /* STRICTLY read-only clock gate: NEVER force-enable DPTX0_AUX_CLK_CBCR or read 0x0AE90000
+         * when DPTX0_LINK_CLK is gated (SM8550 mdss_dp0 AHB hangs the NoC without PHY/LINK clocks!). */
+        if ((gdscr & 0x80000007u) == 0x80000000u &&
+            (ahb & 0x80000001u) == 1u &&
+            (dpAux & 0x80000001u) == 1u &&
+            (dpLink & 0x80000000u) == 0u) {
+            g_DpState.clocks_active = 1U;
+            pa.QuadPart = (LONGLONG)SM8550_PA_DP_AHB;
+            dp = (volatile UCHAR *)MmMapIoSpaceEx(pa, SM8550_SZ_DP_ALL, PAGE_READWRITE | PAGE_NOCACHE);
+            if (dp != NULL) {
+                g_DpState.dp_hw_version = DpRd32(dp, DP_REG_HW_VERSION);
+                g_DpState.hw_present = (g_DpState.dp_hw_version != 0u && g_DpState.dp_hw_version != 0xFFFFFFFFu) ? 1U : 0U;
+                ULONG hpdSt = DpRd32(dp + 0x200u, DP_AUX_HPD_INT_STATUS);
+                ULONG hpdState = (hpdSt >> 29) & 0x07u;
+                g_DpState.connected = (hpdState == 3u) ? 1U : 0U;
+                MmUnmapIoSpace((PVOID)dp, SM8550_SZ_DP_ALL);
+            }
+        }
+        LogPrint("dp: dispcc gdscr=%08x ahb=%08x dpAux=%08x dpLink=%08x\n", gdscr, ahb, dpAux, dpLink);
+        MmUnmapIoSpace((PVOID)cc, 0x10000u);
+    }
+
+    LogPrint("dp: probe ps5169=%u(id=0x%04x rev=0x%04x) dp_hw=%u(ver=0x%08x clk=%u hpd=%u)\n",
+             g_DpState.ps5169_present, g_DpState.ps5169_chip_id, g_DpState.ps5169_chip_rev,
+             g_DpState.hw_present, g_DpState.dp_hw_version, g_DpState.clocks_active, g_DpState.connected);
+}
+
+static BOOLEAN DpVerifyDispCcClocksLive(BOOLEAN RequireLinkBranch)
+{
+    PHYSICAL_ADDRESS pa;
+    volatile UCHAR *cc = NULL;
+    BOOLEAN live = FALSE;
+
+    pa.QuadPart = 0x0AF00000LL;
+    cc = (volatile UCHAR *)MmMapIoSpaceEx(pa, 0x10000u, PAGE_READWRITE | PAGE_NOCACHE);
+    if (cc != NULL) {
+        ULONG gdscr  = DpRd32(cc, 0x9000u);  /* DISP_CC_MDSS_CORE_GDSCR */
+        ULONG ahb    = DpRd32(cc, 0x80A4u);  /* DISP_CC_MDSS_AHB_CBCR */
+        ULONG dpAux  = DpRd32(cc, 0x805Cu);  /* DISP_CC_MDSS_DPTX0_AUX_CLK_CBCR */
+        ULONG dpLink = DpRd32(cc, 0x8040u);  /* DISP_CC_MDSS_DPTX0_LINK_CLK_CBCR */
+        BOOLEAN linkOk = RequireLinkBranch
+            ? ((dpLink & 0x80000001u) == 1u)
+            : TRUE;
+        if ((gdscr & 0x80000007u) == 0x80000000u &&
+            (ahb & 0x80000001u) == 1u &&
+            (dpAux & 0x80000001u) == 1u &&
+            linkOk) {
+            live = TRUE;
+        }
+        MmUnmapIoSpace((PVOID)cc, 0x10000u);
+    }
+    return live;
+}
+
+NTSTATUS DpAudioConfigure(uint32_t sample_rate_hz, uint32_t channels,
+                          uint32_t bits, BOOLEAN enable)
+{
+    PHYSICAL_ADDRESS pa;
+    volatile UCHAR *dp = NULL;
+    volatile UCHAR *link = NULL;
+    uint32_t info_sdp[4] = { 0U, 0U, 0U, 0U };
+    uint32_t hdr[2] = { 0U, 0U };
+    uint32_t maud = 0U, naud = 0U;
+    uint8_t link_rate = (g_DpState.active_link_rate != 0U) ? g_DpState.active_link_rate : DP_LINK_RATE_HBR;
+    uint8_t lanes = (g_DpState.active_lanes != 0U) ? g_DpState.active_lanes : 2U;
+
+    if (KeGetCurrentIrql() != PASSIVE_LEVEL) {
+        return STATUS_INVALID_DEVICE_STATE;
+    }
+
+    if (enable) {
+        if (a740_dp_build_audio_infoframe(channels, sample_rate_hz, bits, info_sdp) != 0 ||
+            a740_dp_calc_audio_acr(link_rate, sample_rate_hz, &maud, &naud) != 0) {
+            return STATUS_INVALID_PARAMETER;
+        }
+    }
+
+    /* Strictly clock-gated: NEVER access 0x0AE90000 if DISP_CC MDSS/DP0 clocks are gated! */
+    if (!g_DpState.hw_present || !g_DpState.connected || !DpVerifyDispCcClocksLive(TRUE)) {
+        g_DpState.clocks_active = 0U;
+        if (!enable) {
+            g_DpState.audio_enabled = 0U;
+            return STATUS_SUCCESS;
+        }
+        LogPrint("dp: audio configure skipped (hw=%u conn=%u clocks gated)\n",
+                 g_DpState.hw_present, g_DpState.connected);
+        return STATUS_DEVICE_NOT_CONNECTED;
+    }
+
+    pa.QuadPart = (LONGLONG)SM8550_PA_DP_AHB;
+    dp = (volatile UCHAR *)MmMapIoSpaceEx(pa, SM8550_SZ_DP_ALL, PAGE_READWRITE | PAGE_NOCACHE);
+    if (dp == NULL) {
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+    link = dp + SM8550_DP_LINK_OFFSET;
+
+    if (!enable) {
+        /* Mainline msm_dp_audio_enable(false): clear BIT(0) in MMSS_DP_AUDIO_CFG */
+        ULONG audio_ctrl = DpRd32(link, REG_DP_AUDIO_CFG);
+        audio_ctrl &= ~DP_AUDIO_CFG_ENABLE;
+        DpWr32(link, REG_DP_AUDIO_CFG, audio_ctrl);
+        g_DpState.audio_enabled = 0U;
+        MmUnmapIoSpace((PVOID)dp, SM8550_SZ_DP_ALL);
+        LogPrint("dp: audio disabled on DP0\n");
+        return STATUS_SUCCESS;
+    }
+
+    /* 1. Configure SDP enable masks (mainline msm_dp_audio_config_sdp) */
+    {
+        ULONG sdp_cfg = DpRd32(link, REG_DP_SDP_CFG);
+        sdp_cfg |= DP_SDP_CFG_AUDIO_TIMESTAMP_EN |
+                   DP_SDP_CFG_AUDIO_STREAM_EN |
+                   DP_SDP_CFG_AUDIO_COPYMGMT_EN |
+                   DP_SDP_CFG_AUDIO_ISRC_EN |
+                   DP_SDP_CFG_AUDIO_INFOFRAME_EN;
+        DpWr32(link, REG_DP_SDP_CFG, sdp_cfg);
+
+        ULONG sdp_cfg2 = DpRd32(link, REG_DP_SDP_CFG2);
+        sdp_cfg2 &= ~(DP_SDP_CFG2_IFRM_REGSRC | DP_SDP_CFG2_STREAM_HB3_REGSRC);
+        DpWr32(link, REG_DP_SDP_CFG2, sdp_cfg2);
+    }
+
+    /* 2. Program Audio Stream SDP header (HB1=0x02, HB3=channels-1) */
+    a740_dp_pack_sdp_header(0x00U, DP_SDP_TYPE_AUDIO_STREAM, 0x00U, (uint8_t)(channels - 1U), hdr);
+    DpWr32(link, REG_DP_AUDIO_STREAM_0, hdr[0]);
+    DpWr32(link, REG_DP_AUDIO_STREAM_1, hdr[1]);
+
+    /* 3. Program Audio Timestamp SDP header (HB1=0x01, HB2=0x17, HB3=0x11<<2) */
+    a740_dp_pack_sdp_header(0x00U, DP_SDP_TYPE_AUDIO_TIMESTAMP, 0x17U, (uint8_t)(0x11U << 2), hdr);
+    DpWr32(link, REG_DP_AUDIO_TIMESTAMP_0, hdr[0]);
+    DpWr32(link, REG_DP_AUDIO_TIMESTAMP_1, hdr[1]);
+
+    /* 4. Program Audio InfoFrame SDP header (HB1=0x84, HB2=0x1B, HB3=0x11<<2) */
+    DpWr32(link, REG_DP_AUDIO_INFOFRAME_0, info_sdp[0]);
+    DpWr32(link, REG_DP_AUDIO_INFOFRAME_1, info_sdp[1]);
+
+    /* 5. Program Audio Copy Management SDP header (HB1=0x05, HB2=0x0F, HB3=0x00) */
+    a740_dp_pack_sdp_header(0x00U, DP_SDP_TYPE_AUDIO_COPYMGMT, 0x0FU, 0x00U, hdr);
+    DpWr32(link, REG_DP_AUDIO_COPYMANAGEMENT_0, hdr[0]);
+    DpWr32(link, REG_DP_AUDIO_COPYMANAGEMENT_1, hdr[1]);
+
+    /* 6. Program Audio ISRC SDP header preserving HB3 (mainline msm_dp_audio_isrc_sdp) */
+    {
+        ULONG isrc1 = DpRd32(link, REG_DP_AUDIO_ISRC_1);
+        uint8_t hb3 = (uint8_t)((isrc1 >> 16) & 0xFFU);
+        a740_dp_pack_sdp_header(0x00U, DP_SDP_TYPE_AUDIO_ISRC, 0x0FU, hb3, hdr);
+        DpWr32(link, REG_DP_AUDIO_ISRC_0, hdr[0]);
+        DpWr32(link, REG_DP_AUDIO_ISRC_1, hdr[1]);
+    }
+
+    /* 7. Program ACR control (mainline msm_dp_audio_setup_acr) */
+    DpWr32(link, REG_DP_AUDIO_ACR_CTRL, a740_dp_audio_acr_ctrl_reg(link_rate));
+
+    /* 8. Program Mainlink safe-to-exit level (mainline msm_dp_audio_safe_to_exit_level) */
+    {
+        ULONG levels = DpRd32(link, REG_DP_MAINLINK_LEVELS);
+        levels &= 0xFE0U;
+        levels |= a740_dp_audio_safe_to_exit_level(lanes);
+        DpWr32(link, REG_DP_MAINLINK_LEVELS, levels);
+    }
+
+    /* 9. Enable DP0 Audio Engine and latch SDP update (mainline msm_dp_audio_enable + UPDATE_SDP) */
+    {
+        ULONG audio_ctrl = DpRd32(link, REG_DP_AUDIO_CFG);
+        audio_ctrl |= DP_AUDIO_CFG_ENABLE;
+        DpWr32(link, REG_DP_AUDIO_CFG, audio_ctrl);
+        DpWr32(link, REG_DP_SDP_CFG3, DP_SDP_CFG3_UPDATE_SDP);
+        DpWr32(link, REG_DP_SDP_CFG3, 0U);
+    }
+
+    g_DpState.audio_enabled = 1U;
+    g_DpState.audio_sample_rate_hz = sample_rate_hz;
+    g_DpState.audio_channels = channels;
+    g_DpState.audio_bits = bits;
+    g_DpState.audio_maud = maud;
+    g_DpState.audio_naud = naud;
+
+    MmUnmapIoSpace((PVOID)dp, SM8550_SZ_DP_ALL);
+    LogPrint("dp: audio enabled rate=%u ch=%u bits=%u link=0x%02x lanes=%u maud=%u naud=%u\n",
+             sample_rate_hz, channels, bits, link_rate, lanes, maud, naud);
+    return STATUS_SUCCESS;
+}
+
+VOID DpStop(VOID)
+{
+    if (g_DpState.audio_enabled && KeGetCurrentIrql() == PASSIVE_LEVEL) {
+        (VOID)DpAudioConfigure(0U, 0U, 0U, FALSE);
+    }
+    g_DpState.audio_enabled = 0U;
+    g_DpState.connected = 0U;
+    g_DpState.link_trained = 0U;
+}
+
+BOOLEAN DpIsConnected(VOID)
+{
+    return g_DpState.connected ? TRUE : FALSE;
+}
+
+BOOLEAN DpGetEdid(PUCHAR OutBuf, ULONG BufLen, PULONG OutLen)
+{
+    if (!g_DpState.connected || g_DpState.edid_len < 128U || OutBuf == NULL || BufLen < g_DpState.edid_len) {
+        return FALSE;
+    }
+    RtlCopyMemory(OutBuf, g_DpState.edid, g_DpState.edid_len);
+    if (OutLen) *OutLen = g_DpState.edid_len;
+    return TRUE;
+}
+
+BOOLEAN DpGetPreferredTiming(A740_DP_TIMING *OutTiming)
+{
+    if (!g_DpState.connected || OutTiming == NULL || g_DpState.active_timing.h_active == 0U) {
+        return FALSE;
+    }
+    *OutTiming = g_DpState.active_timing;
+    return TRUE;
+}
+
+const A740_DP_STATE *DpGetState(VOID)
+{
+    return &g_DpState;
+}
+
+#endif

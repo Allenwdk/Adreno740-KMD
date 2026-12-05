@@ -1,0 +1,17 @@
+__pycache__/
+*.py[cod]
+*.o
+*.obj
+*.a
+*.lib
+*.exp
+*.dll
+*.sys
+*.exe
+*.pdb
+build/
+build-arm64x/
+build-x86/
+build_local/
+out/
+.DS_Store

@@ -1,0 +1,563 @@
+/*
+ * eng.c - Async WDDM 2.4 Paging, Blt/Fill & 120 Hz Scanout Worker Engine (Adreno 740 KMD)
+ * Genuine hardware fence synchronization (zero artificial busy-sleep hacks).
+ */
+#include "adreno740.h"
+
+typedef struct _ENG_ITEM {
+    LIST_ENTRY Link;
+    ULONG      NodeOrdinal;
+    ULONG      Fence;
+    ULONG      HwFence;
+    ULONG      Bytes;
+    ULONG      Prio;
+    BOOLEAN    IsPaging;
+    BOOLEAN    IsPreempt;
+    BOOLEAN    IsStatic;
+    UCHAR      Cmds[1];
+} ENG_ITEM;
+
+static LIST_ENTRY       g_PrioQueues[A740_NR_RINGS];
+static KSPIN_LOCK       g_QueueLock;
+static KEVENT           g_Kick;
+static KEVENT           g_Stop;
+static PKTHREAD         g_Thread = NULL;
+static A740_FENCE_DONE  g_Done = NULL;
+static PVOID            g_DoneCtx = NULL;
+static volatile LONG    g_ScanKick = 0;
+static volatile LONG    g_FStatePending = -1;
+static volatile LONG    g_AbortStall = 0;
+static volatile LONG    g_QueueDepth = 0;
+static ENG_ITEM         g_PreemptSlots[8];
+static ENG_ITEM         g_RenderSlots[32];
+
+static ENG_ITEM *DequeueHighestPrioLocked(VOID)
+{
+    for (ULONG r = 0; r < A740_NR_RINGS; r++) {
+        if (!IsListEmpty(&g_PrioQueues[r])) {
+            return CONTAINING_RECORD(RemoveHeadList(&g_PrioQueues[r]), ENG_ITEM, Link);
+        }
+    }
+    return NULL;
+}
+
+static BOOLEAN AllQueuesEmptyLocked(VOID)
+{
+    for (ULONG r = 0; r < A740_NR_RINGS; r++) {
+        if (!IsListEmpty(&g_PrioQueues[r])) {
+            return FALSE;
+        }
+    }
+    return TRUE;
+}
+
+static PUCHAR View(A740_ALLOCATION *Al, ULONG Seg, ULONGLONG Addr, PMDL *Tmp)
+{
+    PUCHAR p = AllocPixels(Al);
+
+    *Tmp = NULL;
+    if (p == NULL && Al != NULL && Seg == 1u) {
+        p = (PUCHAR)GartMapVa(Addr, Al->Size, Tmp);
+    }
+    return p;
+}
+
+static BOOLEAN IsRgba32Format(ULONG Fmt)
+{
+    return (BOOLEAN)(Fmt == D3DDDIFMT_A8B8G8R8 || Fmt == D3DDDIFMT_X8B8G8R8);
+}
+
+static BOOLEAN IsBgra32Format(ULONG Fmt)
+{
+    return (BOOLEAN)(Fmt == 0u || Fmt == D3DDDIFMT_A8R8G8B8 || Fmt == D3DDDIFMT_X8R8G8B8);
+}
+
+static VOID BltRowSwizzle64(PULONG Dst, const ULONG *Src, LONGLONG Count, BOOLEAN SwapRb, BOOLEAN ForceOpaque)
+{
+    LONGLONG x = 0;
+    const ULONG or32 = ForceOpaque ? 0xFF000000u : 0u;
+    const ULONGLONG or64 = ForceOpaque ? 0xFF000000FF000000ULL : 0ULL;
+
+    /* Align destination to 8-byte boundary for optimal 64-bit stores on ARM64 */
+    if (Count > 0 && (((ULONG_PTR)Dst) & 7u) != 0u) {
+        ULONG px = Src[0];
+        Dst[0] = SwapRb
+            ? (((px & 0xFF00FF00u) | ((px & 0x00FF0000u) >> 16) | ((px & 0x000000FFu) << 16)) | or32)
+            : (px | or32);
+        x = 1;
+    }
+
+    if (SwapRb) {
+        const ULONGLONG rMask = 0x000000FF000000FFULL;
+        const ULONGLONG bMask = 0x00FF000000FF0000ULL;
+        const ULONGLONG gaMask = 0xFF00FF00FF00FF00ULL;
+
+        /* 4x unrolled 64-bit SWAR: 8 pixels (32 bytes) per iteration */
+        for (; x + 8 <= Count; x += 8) {
+            const ULONGLONG *s64 = (const ULONGLONG *)(Src + x);
+            ULONGLONG *d64 = (ULONGLONG *)(Dst + x);
+#if defined(__clang__) || defined(__GNUC__)
+            __builtin_prefetch(s64 + 32, 0, 0);
+#endif
+            ULONGLONG v0 = s64[0];
+            ULONGLONG v1 = s64[1];
+            ULONGLONG v2 = s64[2];
+            ULONGLONG v3 = s64[3];
+            d64[0] = ((v0 & rMask) << 16) | ((v0 & bMask) >> 16) | (v0 & gaMask) | or64;
+            d64[1] = ((v1 & rMask) << 16) | ((v1 & bMask) >> 16) | (v1 & gaMask) | or64;
+            d64[2] = ((v2 & rMask) << 16) | ((v2 & bMask) >> 16) | (v2 & gaMask) | or64;
+            d64[3] = ((v3 & rMask) << 16) | ((v3 & bMask) >> 16) | (v3 & gaMask) | or64;
+        }
+        for (; x + 2 <= Count; x += 2) {
+            ULONGLONG v = *(const ULONGLONG *)(Src + x);
+            *(ULONGLONG *)(Dst + x) = ((v & rMask) << 16) | ((v & bMask) >> 16) | (v & gaMask) | or64;
+        }
+        for (; x < Count; x++) {
+            ULONG px = Src[x];
+            Dst[x] = ((px & 0xFF00FF00u) | ((px & 0x00FF0000u) >> 16) | ((px & 0x000000FFu) << 16)) | or32;
+        }
+    } else {
+        for (; x + 8 <= Count; x += 8) {
+            const ULONGLONG *s64 = (const ULONGLONG *)(Src + x);
+            ULONGLONG *d64 = (ULONGLONG *)(Dst + x);
+#if defined(__clang__) || defined(__GNUC__)
+            __builtin_prefetch(s64 + 32, 0, 0);
+#endif
+            d64[0] = s64[0] | or64;
+            d64[1] = s64[1] | or64;
+            d64[2] = s64[2] | or64;
+            d64[3] = s64[3] | or64;
+        }
+        for (; x + 2 <= Count; x += 2) {
+            *(ULONGLONG *)(Dst + x) = *(const ULONGLONG *)(Src + x) | or64;
+        }
+        for (; x < Count; x++) {
+            Dst[x] = Src[x] | or32;
+        }
+    }
+}
+
+static VOID Blt(const A740_CMD *C)
+{
+    PMDL ms = NULL, md = NULL;
+    PUCHAR s, d;
+    ULONG i, n = C->NumRects ? C->NumRects : 1u;
+    LONGLONG dx = (LONGLONG)C->SrcRect.left - (LONGLONG)C->DstRect.left;
+    LONGLONG dy = (LONGLONG)C->SrcRect.top - (LONGLONG)C->DstRect.top;
+    BOOLEAN swapRb;
+    BOOLEAN forceOpaque;
+
+    if (C->Src == NULL || C->Dst == NULL) {
+        return;
+    }
+    if (C->Src->Bo != NULL && C->Src->Bo->LastFence != 0u) {
+        (void)HwWaitFenceEx(C->Src->Bo->LastFence, 2000u, FALSE);
+    }
+    s = View(C->Src, C->SrcSeg, C->SrcAddr, &ms);
+    d = View(C->Dst, C->DstSeg, C->DstAddr, &md);
+    if (s == NULL || d == NULL || C->Src->Desc.pitch < 4u || C->Dst->Desc.pitch < 4u) {
+        GartUnmapVa(s, ms);
+        GartUnmapVa(d, md);
+        return;
+    }
+    swapRb = (BOOLEAN)((IsRgba32Format(C->Src->Desc.format) && IsBgra32Format(C->Dst->Desc.format)) ||
+                       (IsBgra32Format(C->Src->Desc.format) && IsRgba32Format(C->Dst->Desc.format)));
+    forceOpaque = (BOOLEAN)(C->Dst->Desc.format == D3DDDIFMT_X8R8G8B8 ||
+                            C->Dst->Desc.format == D3DDDIFMT_X8B8G8R8);
+    {
+        LONG dstMaxW = (LONG)C->Dst->Desc.width;
+        LONG dstMaxH = (LONG)C->Dst->Desc.height;
+        LONG srcMaxW = (LONG)C->Src->Desc.width;
+        LONG srcMaxH = (LONG)C->Src->Desc.height;
+        LONG dstPitchW = (LONG)(C->Dst->Desc.pitch / 4u);
+        LONG srcPitchW = (LONG)(C->Src->Desc.pitch / 4u);
+        LONG dstSizeH = (LONG)(C->Dst->Size / C->Dst->Desc.pitch);
+        LONG srcSizeH = (LONG)(C->Src->Size / C->Src->Desc.pitch);
+        if (dstPitchW < dstMaxW) dstMaxW = dstPitchW;
+        if (srcPitchW < srcMaxW) srcMaxW = srcPitchW;
+        if (dstSizeH < dstMaxH) dstMaxH = dstSizeH;
+        if (srcSizeH < srcMaxH) srcMaxH = srcSizeH;
+
+        for (i = 0; i < n; i++) {
+            const RECT *rr = C->NumRects ? &C->Rects[i] : &C->DstRect;
+            LONGLONG left = rr->left, top = rr->top, right = rr->right, bottom = rr->bottom;
+            LONGLONG w;
+
+            if (left < 0) left = 0;
+            if (top < 0) top = 0;
+            if (right > dstMaxW) right = dstMaxW;
+            if (bottom > dstMaxH) bottom = dstMaxH;
+            if (left + dx < 0) left = -dx;
+            if (top + dy < 0) top = -dy;
+            if (right + dx > srcMaxW) right = srcMaxW - dx;
+            if (bottom + dy > srcMaxH) bottom = srcMaxH - dy;
+            w = right - left;
+            if (w <= 0 || bottom <= top) {
+                continue;
+            }
+            for (LONGLONG y = top; y < bottom; y++) {
+                PUCHAR dstRow = d + (SIZE_T)y * C->Dst->Desc.pitch + (SIZE_T)left * 4u;
+                const UCHAR *srcRow = s + (SIZE_T)(y + dy) * C->Src->Desc.pitch + (SIZE_T)(left + dx) * 4u;
+                if (swapRb || forceOpaque) {
+                    BltRowSwizzle64((PULONG)dstRow, (const ULONG *)srcRow, w, swapRb, forceOpaque);
+                } else {
+                    RtlCopyMemory(dstRow, srcRow, (SIZE_T)w * 4u);
+                }
+            }
+        }
+    }
+    DispPresentRects(C->Dst, d, C->NumRects ? C->Rects : &C->DstRect, n);
+    GartUnmapVa(s, ms);
+    GartUnmapVa(d, md);
+}
+
+static VOID Fill(const A740_CMD *C)
+{
+    PMDL md = NULL;
+    PUCHAR d;
+    ULONG i, n = C->NumRects ? C->NumRects : 1u;
+
+    if (C->Dst == NULL) {
+        return;
+    }
+    d = View(C->Dst, C->DstSeg, C->DstAddr, &md);
+    if (d == NULL || C->Dst->Desc.pitch < 4u) {
+        GartUnmapVa(d, md);
+        return;
+    }
+    {
+        LONG dstMaxW = (LONG)C->Dst->Desc.width;
+        LONG dstMaxH = (LONG)C->Dst->Desc.height;
+        LONG dstPitchW = (LONG)(C->Dst->Desc.pitch / 4u);
+        LONG dstSizeH = (LONG)(C->Dst->Size / C->Dst->Desc.pitch);
+        if (dstPitchW < dstMaxW) dstMaxW = dstPitchW;
+        if (dstSizeH < dstMaxH) dstMaxH = dstSizeH;
+
+        for (i = 0; i < n; i++) {
+            RECT r = C->NumRects ? C->Rects[i] : C->DstRect;
+            if (r.left < 0) r.left = 0;
+            if (r.top < 0) r.top = 0;
+            if (r.right > dstMaxW) r.right = dstMaxW;
+            if (r.bottom > dstMaxH) r.bottom = dstMaxH;
+            for (LONG y = r.top; y < r.bottom; y++) {
+                PULONG row = (PULONG)(d + (SIZE_T)y * C->Dst->Desc.pitch);
+                for (LONG x = r.left; x < r.right; x++) {
+                    row[x] = C->Color;
+                }
+            }
+        }
+    }
+    DispPresentRects(C->Dst, d, C->NumRects ? C->Rects : &C->DstRect, n);
+    GartUnmapVa(d, md);
+}
+
+static VOID PagingFill(const A740_CMD *C)
+{
+    PULONG d = (PULONG)AllocPixels(C->Dst);
+    SIZE_T i, n = C->Bytes / 4u;
+
+    if (d == NULL || C->Dst == NULL) {
+        return;
+    }
+    if (n * 4u > C->Dst->Size) {
+        n = C->Dst->Size / 4u;
+    }
+    for (i = 0; i < n; i++) {
+        d[i] = C->Color;
+    }
+}
+
+static VOID Execute(const ENG_ITEM *It)
+{
+    ULONG off;
+
+    for (off = 0; off + sizeof(A740_CMD) <= It->Bytes; off += (ULONG)sizeof(A740_CMD)) {
+        const A740_CMD *c = (const A740_CMD *)(It->Cmds + off);
+        switch (c->Op) {
+        case A740_CMD_BLT:
+            Blt(c);
+            break;
+        case A740_CMD_FILL:
+            Fill(c);
+            break;
+        case A740_CMD_PG_FILL:
+            PagingFill(c);
+            break;
+        default:
+            break;
+        }
+    }
+}
+
+static KSTART_ROUTINE EngThread;
+static VOID EngThread(PVOID Ctx)
+{
+    PVOID objs[2] = { &g_Kick, &g_Stop };
+    KIRQL irql;
+    NTSTATUS st;
+
+    UNREFERENCED_PARAMETER(Ctx);
+    KeSetPriorityThread(KeGetCurrentThread(), LOW_REALTIME_PRIORITY);
+    for (;;) {
+        st = KeWaitForMultipleObjects(2, objs, WaitAny, Executive, KernelMode, FALSE, NULL, NULL);
+        for (;;) {
+            ENG_ITEM *it = NULL;
+            KeAcquireSpinLock(&g_QueueLock, &irql);
+            it = DequeueHighestPrioLocked();
+            if (it != NULL) {
+                InterlockedDecrement(&g_QueueDepth);
+            }
+            KeReleaseSpinLock(&g_QueueLock, irql);
+            if (it == NULL) {
+                break;
+            }
+            if (it->IsPreempt) {
+                ULONG fence = it->Fence;
+                ULONG node = it->NodeOrdinal;
+                HwTriggerPreempt(0u);
+                if (it->IsStatic) {
+                    KeAcquireSpinLock(&g_QueueLock, &irql);
+                    it->IsStatic = FALSE;
+                    if (AllQueuesEmptyLocked()) {
+                        InterlockedExchange(&g_AbortStall, 0);
+                    }
+                    KeReleaseSpinLock(&g_QueueLock, irql);
+                } else {
+                    if (InterlockedCompareExchange(&g_QueueDepth, 0, 0) == 0) {
+                        InterlockedExchange(&g_AbortStall, 0);
+                    }
+                    ExFreePoolWithTag(it, A740_POOL_TAG);
+                }
+                g_Done(g_DoneCtx, node, fence, TRUE);
+                continue;
+            }
+            Execute(it);
+            /* Synchronize on genuine in-flight Adreno 740 hardware fence via GIC_SPI 300 IRQ
+             * (instant <10 us wake via HwWaitFenceEx instead of 0.5 ms polling slices!). */
+            if (!it->IsPaging && it->Bytes == 0u && it->HwFence != 0u &&
+                InterlockedCompareExchange(&g_AbortStall, 0, 0) == 0 &&
+                InterlockedCompareExchange(&g_QueueDepth, 0, 0) == 0) {
+                (void)HwWaitFenceEx(it->HwFence, 25u, FALSE);
+            } else if (it->IsPaging && InterlockedCompareExchange(&g_QueueDepth, 0, 0) == 0) {
+                InterlockedExchange(&g_AbortStall, 0);
+            }
+            g_Done(g_DoneCtx, it->NodeOrdinal, it->Fence, FALSE);
+            if (it->IsStatic) {
+                KeAcquireSpinLock(&g_QueueLock, &irql);
+                it->IsStatic = FALSE;
+                KeReleaseSpinLock(&g_QueueLock, irql);
+            } else {
+                ExFreePoolWithTag(it, A740_POOL_TAG);
+            }
+        }
+        if (InterlockedExchange(&g_ScanKick, 0)) {
+            DispScanoutWork();
+        }
+        {
+            LONG targetF = InterlockedExchange(&g_FStatePending, -1);
+            if (targetF >= 0) {
+                (void)HwSetPowerFState((UINT)targetF);
+            }
+        }
+        if (st == STATUS_WAIT_1) {
+            break;
+        }
+    }
+    PsTerminateSystemThread(STATUS_SUCCESS);
+}
+
+NTSTATUS EngStart(A740_FENCE_DONE Done, PVOID Ctx)
+{
+    HANDLE th = NULL;
+    NTSTATUS st;
+
+    if (g_Thread != NULL) {
+        return STATUS_SUCCESS;
+    }
+    for (ULONG r = 0; r < A740_NR_RINGS; r++) {
+        InitializeListHead(&g_PrioQueues[r]);
+    }
+    KeInitializeSpinLock(&g_QueueLock);
+    KeInitializeEvent(&g_Kick, SynchronizationEvent, FALSE);
+    KeInitializeEvent(&g_Stop, NotificationEvent, FALSE);
+    g_Done = Done;
+    g_DoneCtx = Ctx;
+    g_ScanKick = 0;
+    g_FStatePending = -1;
+    g_AbortStall = 0;
+    g_QueueDepth = 0;
+    RtlZeroMemory(g_PreemptSlots, sizeof(g_PreemptSlots));
+    RtlZeroMemory(g_RenderSlots, sizeof(g_RenderSlots));
+    st = PsCreateSystemThread(&th, THREAD_ALL_ACCESS, NULL, NULL, NULL, EngThread, NULL);
+    if (!NT_SUCCESS(st)) {
+        return st;
+    }
+    st = ObReferenceObjectByHandle(th, SYNCHRONIZE, *PsThreadType, KernelMode, (PVOID *)&g_Thread, NULL);
+    ZwClose(th);
+    if (!NT_SUCCESS(st)) {
+        g_Thread = NULL;
+    }
+    return st;
+}
+
+VOID EngStop(VOID)
+{
+    if (g_Thread == NULL) {
+        return;
+    }
+    InterlockedExchange(&g_AbortStall, 1);
+    KeSetEvent(&g_Stop, IO_NO_INCREMENT, FALSE);
+    KeWaitForSingleObject(g_Thread, Executive, KernelMode, FALSE, NULL);
+    ObDereferenceObject(g_Thread);
+    g_Thread = NULL;
+    for (ULONG r = 0; r < A740_NR_RINGS; r++) {
+        while (!IsListEmpty(&g_PrioQueues[r])) {
+            ENG_ITEM *it = CONTAINING_RECORD(RemoveHeadList(&g_PrioQueues[r]), ENG_ITEM, Link);
+            if (it->IsStatic) {
+                it->IsStatic = FALSE;
+            } else {
+                ExFreePoolWithTag(it, A740_POOL_TAG);
+            }
+        }
+    }
+    g_QueueDepth = 0;
+    g_AbortStall = 0;
+    g_FStatePending = -1;
+}
+
+NTSTATUS EngSubmitNodePrio(ULONG NodeOrdinal, const VOID *Cmds, ULONG Bytes, ULONG Fence, BOOLEAN IsPaging, ULONG Prio)
+{
+    ENG_ITEM *it = NULL;
+    KIRQL irql;
+    ULONG node = (NodeOrdinal < A740_NUM_NODES) ? NodeOrdinal : 0u;
+    ULONG ring = A740SchedClampPrio(IsPaging ? 0u : Prio);
+    ULONG hwFence = (!IsPaging && Bytes == 0u) ? HwLastSubmittedFence() : 0u;
+
+    if (g_Thread == NULL) {
+        return STATUS_DEVICE_NOT_READY;
+    }
+    if (IsPaging || ring == 0u) {
+        InterlockedExchange(&g_AbortStall, 1);
+    }
+    if (Bytes == 0u) {
+        KeAcquireSpinLock(&g_QueueLock, &irql);
+        for (ULONG i = 0; i < RTL_NUMBER_OF(g_RenderSlots); i++) {
+            if (!g_RenderSlots[i].IsStatic) {
+                it = &g_RenderSlots[i];
+                it->IsStatic = TRUE;
+                break;
+            }
+        }
+        if (it != NULL) {
+            it->NodeOrdinal = node;
+            it->Fence = Fence;
+            it->HwFence = hwFence;
+            it->Bytes = 0u;
+            it->Prio = ring;
+            it->IsPaging = IsPaging;
+            it->IsPreempt = FALSE;
+            InsertTailList(&g_PrioQueues[ring], &it->Link);
+            InterlockedIncrement(&g_QueueDepth);
+            KeReleaseSpinLock(&g_QueueLock, irql);
+            KeSetEvent(&g_Kick, IO_NO_INCREMENT, FALSE);
+            return STATUS_SUCCESS;
+        }
+        KeReleaseSpinLock(&g_QueueLock, irql);
+    }
+    it = (ENG_ITEM *)ExAllocatePool2(POOL_FLAG_NON_PAGED,
+                                     FIELD_OFFSET(ENG_ITEM, Cmds) + (SIZE_T)Bytes + 1u,
+                                     A740_POOL_TAG);
+    if (it == NULL) {
+        return STATUS_NO_MEMORY;
+    }
+    it->NodeOrdinal = node;
+    it->Fence = Fence;
+    it->HwFence = hwFence;
+    it->Bytes = Bytes;
+    it->Prio = ring;
+    it->IsPaging = IsPaging;
+    it->IsPreempt = FALSE;
+    it->IsStatic = FALSE;
+    if (Bytes != 0u && Cmds != NULL) {
+        RtlCopyMemory(it->Cmds, Cmds, Bytes);
+    }
+    KeAcquireSpinLock(&g_QueueLock, &irql);
+    InsertTailList(&g_PrioQueues[ring], &it->Link);
+    InterlockedIncrement(&g_QueueDepth);
+    KeReleaseSpinLock(&g_QueueLock, irql);
+    KeSetEvent(&g_Kick, IO_NO_INCREMENT, FALSE);
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS EngSubmit(const VOID *Cmds, ULONG Bytes, ULONG Fence, BOOLEAN IsPaging)
+{
+    return EngSubmitNodePrio(IsPaging ? A740_NODE_PAGING : A740_NODE_3D, Cmds, Bytes, Fence, IsPaging, IsPaging ? 0u : 2u);
+}
+
+NTSTATUS EngPreemptNode(ULONG NodeOrdinal, ULONG PreemptFence)
+{
+    ENG_ITEM *it = NULL;
+    KIRQL irql;
+    ULONG node = (NodeOrdinal < A740_NUM_NODES) ? NodeOrdinal : 0u;
+
+    if (g_Thread == NULL) {
+        return STATUS_DEVICE_NOT_READY;
+    }
+    InterlockedExchange(&g_AbortStall, 1);
+    KeAcquireSpinLock(&g_QueueLock, &irql);
+    for (ULONG i = 0; i < RTL_NUMBER_OF(g_PreemptSlots); i++) {
+        if (!g_PreemptSlots[i].IsStatic) {
+            it = &g_PreemptSlots[i];
+            it->IsStatic = TRUE;
+            break;
+        }
+    }
+    if (it != NULL) {
+        it->NodeOrdinal = node;
+        it->Fence = PreemptFence;
+        it->Bytes = 0;
+        it->Prio = 0u;
+        it->IsPaging = TRUE;
+        it->IsPreempt = TRUE;
+        InsertHeadList(&g_PrioQueues[0], &it->Link);
+        InterlockedIncrement(&g_QueueDepth);
+        KeReleaseSpinLock(&g_QueueLock, irql);
+        KeSetEvent(&g_Kick, IO_NO_INCREMENT, FALSE);
+        return STATUS_SUCCESS;
+    }
+    KeReleaseSpinLock(&g_QueueLock, irql);
+
+    it = (ENG_ITEM *)ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*it), A740_POOL_TAG);
+    if (it == NULL) {
+        return STATUS_NO_MEMORY;
+    }
+    it->NodeOrdinal = node;
+    it->Fence = PreemptFence;
+    it->Bytes = 0;
+    it->Prio = 0u;
+    it->IsPaging = TRUE;
+    it->IsPreempt = TRUE;
+    it->IsStatic = FALSE;
+    KeAcquireSpinLock(&g_QueueLock, &irql);
+    InsertHeadList(&g_PrioQueues[0], &it->Link);
+    InterlockedIncrement(&g_QueueDepth);
+    KeReleaseSpinLock(&g_QueueLock, irql);
+    KeSetEvent(&g_Kick, IO_NO_INCREMENT, FALSE);
+    return STATUS_SUCCESS;
+}
+
+VOID EngKickScanout(VOID)
+{
+    if (g_Thread != NULL) {
+        InterlockedExchange(&g_ScanKick, 1);
+        KeSetEvent(&g_Kick, IO_NO_INCREMENT, FALSE);
+    }
+}
+
+VOID EngNotifyFState(UINT FState)
+{
+    if (g_Thread != NULL) {
+        InterlockedExchange(&g_FStatePending, (LONG)FState);
+        KeSetEvent(&g_Kick, IO_NO_INCREMENT, FALSE);
+    }
+}
