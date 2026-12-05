@@ -190,7 +190,7 @@ static BOOLEAN IsG116GateOpenQuiet(volatile UCHAR *Cc)
             (cfgGdscr & 0x00018000u) == 0x00010000u) ? TRUE : FALSE;
 }
 
-static VOID DispRevertToSplashFb(VOID)
+static VOID DispRevertToSplashFbEx(BOOLEAN WaitLatch, A740_ALLOCATION *ExpectedAlloc)
 {
     BOOLEAN reverted = FALSE;
     if (g_MdpVa != NULL && g_LastDirectPa != 0ULL && g_DispCcVa != NULL && IsG116GateOpen(g_DispCcVa, FALSE)) {
@@ -199,24 +199,33 @@ static VOID DispRevertToSplashFb(VOID)
         while (InterlockedCompareExchange(&g_DirectFlipBusy, 1, 0) != 0) {
             KeStallExecutionProcessor(1u);
         }
-        if (g_LastDirectPa != 0ULL) {
+        if (g_LastDirectPa != 0ULL &&
+            (ExpectedAlloc == NULL ||
+             InterlockedCompareExchangePointer((PVOID volatile *)&g_FlipAlloc, NULL, NULL) == ExpectedAlloc)) {
             MmioW32(g_MdpVa, g_LeftSsppOff + DPU_SSPP_SRC0_ADDR, fbPa);
             MmioW32(g_MdpVa, g_LeftSsppOff + DPU_SSPP_SRC_YSTRIDE0, g_PostInfo.Pitch);
             MmioW32(g_MdpVa, g_RightSsppOff + DPU_SSPP_SRC0_ADDR, rightPa);
             MmioW32(g_MdpVa, g_RightSsppOff + DPU_SSPP_SRC_YSTRIDE0, g_PostInfo.Pitch);
             MmioW32(g_MdpVa, g_ActiveCtlOff + DPU_CTL_FLUSH, g_ActiveFlushMask);
             g_LastDirectPa = 0ULL;
-            g_ShadowDirty = TRUE;
+            if (ExpectedAlloc == NULL) {
+                g_ShadowDirty = TRUE;
+            }
             reverted = TRUE;
         }
         InterlockedExchange(&g_DirectFlipBusy, 0);
         /* Wait >1 VSync (8.33 ms @ 120 Hz) so DPU9 latches splash FB before caller frees/unmaps old BO */
-        if (reverted && KeGetCurrentIrql() == PASSIVE_LEVEL) {
+        if (WaitLatch && reverted && KeGetCurrentIrql() == PASSIVE_LEVEL) {
             LARGE_INTEGER latchDelay;
             latchDelay.QuadPart = -100000LL; /* 10 ms */
             KeDelayExecutionThread(KernelMode, FALSE, &latchDelay);
         }
     }
+}
+
+static VOID DispRevertToSplashFb(VOID)
+{
+    DispRevertToSplashFbEx(TRUE, NULL);
 }
 
 static VOID DispRestoreMdssSmmu(VOID)
@@ -1530,12 +1539,10 @@ VOID DispScanoutWork(VOID)
                 if (sizeH < copyH) copyH = sizeH;
 
                 if (copyW > 0u && copyH > 0u) {
-                    if (g_LastDirectPa != 0ULL) {
-                        DispRevertToSplashFb();
-                    }
                     LARGE_INTEGER freq = {0}, t0, t1;
                     ULONG us = 0, row, dirtyRows = 0;
-                    BOOLEAN forceAll = g_ShadowDirty;
+                    BOOLEAN needRevert = (BOOLEAN)(g_LastDirectPa != 0ULL);
+                    BOOLEAN forceAll = (BOOLEAN)(g_ShadowDirty || needRevert);
                     BOOLEAN isRgba = (al->Desc.format == 32u);
                     SIZE_T rowBytes = (SIZE_T)copyW * 4u;
 
@@ -1569,6 +1576,13 @@ VOID DispScanoutWork(VOID)
                         }
                     }
                     t1 = KeQueryPerformanceCounter(NULL);
+                    /* Flip DPU9 back to splash FB ONLY AFTER the full new frame is written to WC
+                     * memory (and only if no newer zero-copy DispTryImmediateDirectFlip superseded
+                     * 'al'), avoiding a 10 ms flash of the stale splash FB + mid-copy tearing. */
+                    if (g_LastDirectPa != 0ULL) {
+                        KeMemoryBarrier();
+                        DispRevertToSplashFbEx(FALSE, al);
+                    }
                     g_CommittedFlipAddr = addr;
                     g_ScanCount++;
                     g_ScanWinCount++;
