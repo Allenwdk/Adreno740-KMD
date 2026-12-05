@@ -1,5 +1,8 @@
 # Adreno740-KMD
 
+> [!CAUTION]
+> **分发声明：请勿将本项目及其发布文件发布或转载至酷安，严禁使用任何中国的网盘进行分发。**
+
 Native WDDM 2.7 Kernel-Mode Display and 3D Driver (`Adreno740.sys`, v2.13.4-v278) for Qualcomm Adreno 740 (`GEN7_2_1`, SM8550 / Kailua) on Windows 11 ARM64 (Xiaomi Pad 6S Pro 12.4 `sheng`).
 
 ## Architecture & Current Implementation
