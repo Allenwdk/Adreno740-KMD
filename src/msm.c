@@ -210,19 +210,46 @@ static A740_BO_VMA *BoFindVmaLocked(A740_BO *Bo, A740_AS *As)
     return NULL;
 }
 
+static volatile LONG g_CleanupDummyOk = 0;
+static volatile LONG g_CleanupDummyFail = 0;
+
 /* Unmap a detached list of A740_MAP entries cleanly (safe to call OUTSIDE g_BoLock!) */
-static VOID BoUnmapDetachedMaps(PLIST_ENTRY MapList, PMDL Mdl)
+static VOID BoUnmapDetachedMaps(PLIST_ENTRY MapList, PMDL Mdl, SIZE_T Size, BOOLEAN ReplaceWithDummy)
 {
     while (!IsListEmpty(MapList)) {
         PLIST_ENTRY e = RemoveHeadList(MapList);
         A740_MAP *m = CONTAINING_RECORD(e, A740_MAP, Link);
-        if (Mdl != NULL && m->UserVa != NULL) {
-            if (m->Process == PsGetCurrentProcess()) {
-                MmUnmapLockedPages(m->UserVa, Mdl);
-            } else if (m->Process != NULL) {
-                KAPC_STATE apc;
+        if (Mdl != NULL && m->UserVa != NULL && m->Process != NULL) {
+            BOOLEAN sameProc = (BOOLEAN)(m->Process == PsGetCurrentProcess());
+            KAPC_STATE apc;
+            if (!sameProc) {
                 KeStackAttachProcess((PRKPROCESS)m->Process, &apc);
-                MmUnmapLockedPages(m->UserVa, Mdl);
+            }
+            MmUnmapLockedPages(m->UserVa, Mdl);
+            /* On forced adapter stop/restart (TgDestroyDevice/MsmCleanup while user process is still
+             * alive), Turnip/DXVK threads (dwm.exe, Explorer, Edge, OneDrive, TextInputHost) may still
+             * emit into already-mapped command-stream BOs before observing DXGI_ERROR_DEVICE_REMOVED.
+             * Re-back the unmapped UserVa with a demand-zero PAGE_READWRITE dummy region (matching
+             * WDDM VidMm dummy-page semantics) so stale writes never fault with 0xC0000005.
+             * Normal vkDestroyDevice unmaps all BOs via TOPAZGPU_NR_MUNMAP before TgDestroyDevice,
+             * so this path only triggers on forced live-process teardown. */
+            if (ReplaceWithDummy && Size > 0 && Size <= (16ULL * 1024ULL * 1024ULL) &&
+                PsGetProcessExitStatus(m->Process) == STATUS_PENDING) {
+                PVOID baseAddr = m->UserVa;
+                SIZE_T regionSize = (Size + (PAGE_SIZE - 1u)) & ~((SIZE_T)(PAGE_SIZE - 1u));
+                NTSTATUS zst = ZwAllocateVirtualMemory(ZwCurrentProcess(), &baseAddr, 0, &regionSize,
+                                                       MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+                if (NT_SUCCESS(zst)) {
+                    InterlockedIncrement(&g_CleanupDummyOk);
+                } else {
+                    LONG fails = InterlockedIncrement(&g_CleanupDummyFail);
+                    if (fails <= 16) {
+                        LogPrint("msm: dummy VA replace failed va=%p sz=%llu st=0x%08x\n",
+                                 m->UserVa, (ULONGLONG)regionSize, zst);
+                    }
+                }
+            }
+            if (!sameProc) {
                 KeUnstackDetachProcess(&apc);
             }
         }
@@ -312,7 +339,7 @@ static VOID MsmSleepUs(ULONG Us);
 
 /* Free BO whose Refs reached 0. Called with g_BoLock HELD; temporarily releases g_BoLock
  * for fence wait, SMMU unmaps, user unmaps, and physical page free (fine-grained locking!). */
-static VOID BoFreeLocked(A740_BO *Bo, BOOLEAN ForceCleanup)
+static VOID BoFreeLockedEx(A740_BO *Bo, BOOLEAN ForceCleanup, BOOLEAN ReplaceWithDummy)
 {
     LIST_ENTRY localMaps, localVmas;
     PMDL mdl;
@@ -370,9 +397,10 @@ static VOID BoFreeLocked(A740_BO *Bo, BOOLEAN ForceCleanup)
     }
     ExFreePoolWithTag(Bo, A740_POOL_TAG);
 
-    /* Perform all expensive unmap + physical free operations OUTSIDE g_BoLock */
+    /* Perform all expensive unmap + physical free operations OUTSIDE g_BoLock.
+     * ReplaceWithDummy is TRUE only for forced teardown (MsmReleaseOwner / MsmCleanup). */
     KeReleaseMutex(&g_BoLock, FALSE);
-    BoUnmapDetachedMaps(&localMaps, mdl);
+    BoUnmapDetachedMaps(&localMaps, mdl, size, ReplaceWithDummy);
     BoUnmapDetachedVmas(&localVmas, size);
     if (mdl != NULL) {
         if (contig) {
@@ -382,6 +410,11 @@ static VOID BoFreeLocked(A740_BO *Bo, BOOLEAN ForceCleanup)
         }
     }
     KeWaitForSingleObject(&g_BoLock, Executive, KernelMode, FALSE, NULL);
+}
+
+static VOID BoFreeLocked(A740_BO *Bo, BOOLEAN ForceCleanup)
+{
+    BoFreeLockedEx(Bo, ForceCleanup, ForceCleanup);
 }
 
 /* Ensure Bo is mapped into As (lazily creating a per-process VMA for FLINK/GEM_OPEN shared BOs).
@@ -557,6 +590,7 @@ static BOOLEAN OwnProcessStillHoldsLocked(PEPROCESS Proc, ULONG Handle)
 }
 
 static VOID BoFreeLocked(A740_BO *Bo, BOOLEAN ForceCleanup);
+static VOID BoFreeLockedEx(A740_BO *Bo, BOOLEAN ForceCleanup, BOOLEAN ReplaceWithDummy);
 
 static VOID MsmSleepUs(ULONG Us)
 {
@@ -661,7 +695,7 @@ VOID MsmReleaseOwner(PVOID Owner)
         A740_BO *bo = BoGet(handle);
         if (bo != NULL) {
             if (--bo->Refs == 0) {
-                BoFreeLocked(bo, FALSE);
+                BoFreeLockedEx(bo, FALSE, TRUE);
                 if (BoGet(handle) == NULL) {
                     freed++;
                 }
@@ -691,11 +725,11 @@ VOID MsmReleaseOwner(PVOID Owner)
                 if (!IsListEmpty(&procMaps) || !IsListEmpty(&devVmas)) {
                     bo->Refs++;
                     KeReleaseMutex(&g_BoLock, FALSE);
-                    BoUnmapDetachedMaps(&procMaps, mdl);
+                    BoUnmapDetachedMaps(&procMaps, mdl, sz, TRUE);
                     BoUnmapDetachedVmas(&devVmas, sz);
                     KeWaitForSingleObject(&g_BoLock, Executive, KernelMode, FALSE, NULL);
                     if (--bo->Refs == 0) {
-                        BoFreeLocked(bo, FALSE);
+                        BoFreeLockedEx(bo, FALSE, TRUE);
                         if (BoGet(handle) == NULL) {
                             freed++;
                         }
@@ -746,17 +780,26 @@ VOID MsmReleaseOwner(PVOID Owner)
     ULONGLONG dnSnap = g_DontNeedBytes;
     KeReleaseMutex(&g_BoLock, FALSE);
     if (g_SyncObjs != NULL) {
+        BOOLEAN woke = FALSE;
         KeWaitForSingleObject(&g_SyncLock, Executive, KernelMode, FALSE, NULL);
-        for (ULONG si = 1u; si < SYNCOBJ_MAX; si++) {
-            if (g_SyncObjs[si].Active && g_SyncObjs[si].Owner == Owner) {
-                RtlZeroMemory(&g_SyncObjs[si], sizeof(g_SyncObjs[si]));
+        if (g_SyncObjs != NULL) {
+            for (ULONG si = 1u; si < SYNCOBJ_MAX; si++) {
+                if (g_SyncObjs[si].Active && g_SyncObjs[si].Owner == Owner) {
+                    RtlZeroMemory(&g_SyncObjs[si], sizeof(g_SyncObjs[si]));
+                    woke = TRUE;
+                }
+            }
+            if (woke) {
+                KeSetEvent(&g_SyncEvent, IO_NO_INCREMENT, FALSE);
             }
         }
         KeReleaseMutex(&g_SyncLock, FALSE);
     }
     if (n != 0) {
-        LogPrint("msm: device %p released (%u refs, %u freed, %u BOs / %llu KB live, %llu KB dontneed)\n",
-                 Owner, n, freed, boCountSnap, boBytesSnap / 1024, dnSnap / 1024);
+        LogPrint("msm: device %p released (%u refs, %u freed, %u BOs / %llu KB live, %llu KB dontneed, dummyVa=%ld/%ld)\n",
+                 Owner, n, freed, boCountSnap, boBytesSnap / 1024, dnSnap / 1024,
+                 InterlockedCompareExchange(&g_CleanupDummyOk, 0, 0),
+                 InterlockedCompareExchange(&g_CleanupDummyFail, 0, 0));
     }
 }
 
@@ -844,7 +887,7 @@ SIZE_T MsmShrinkPurge(SIZE_T TargetBytes)
         BoAccountSubLocked(victim->OwnerAsid, sz);
 
         KeReleaseMutex(&g_BoLock, FALSE);
-        BoUnmapDetachedMaps(&localMaps, mdl);
+        BoUnmapDetachedMaps(&localMaps, mdl, sz, FALSE);
         BoUnmapDetachedVmas(&localVmas, sz);
         if (contig) {
             TgFreeContiguousMdl(mdl, kva, sz);
@@ -1819,6 +1862,10 @@ static NTSTATUS SyncobjWaitArray(const __u32 *Handles, const __u64 *Points, ULON
         BOOLEAN hasFirst = FALSE;
 
         KeWaitForSingleObject(&g_SyncLock, Executive, KernelMode, FALSE, NULL);
+        if (g_SyncObjs == NULL) {
+            KeReleaseMutex(&g_SyncLock, FALSE);
+            return STATUS_DEVICE_REMOVED;
+        }
         for (ULONG i = 0u; i < Count; i++) {
             ULONG h = Handles[i];
             if (h == 0u || h >= SYNCOBJ_MAX || !g_SyncObjs[h].Active) {
@@ -2921,7 +2968,7 @@ NTSTATUS MsmEscape(struct topazgpu_escape *E, PVOID Owner)
                 if (!IsListEmpty(&procMaps) || !IsListEmpty(&devVmas)) {
                     bo->Refs++;
                     KeReleaseMutex(&g_BoLock, FALSE);
-                    BoUnmapDetachedMaps(&procMaps, mdl);
+                    BoUnmapDetachedMaps(&procMaps, mdl, sz, FALSE);
                     BoUnmapDetachedVmas(&devVmas, sz);
                     KeWaitForSingleObject(&g_BoLock, Executive, KernelMode, FALSE, NULL);
                     if (--bo->Refs == 0) {
@@ -3070,6 +3117,7 @@ VOID MsmCleanup(VOID)
         if (g_SyncObjs != NULL) {
             ExFreePoolWithTag(g_SyncObjs, A740_POOL_TAG);
             g_SyncObjs = NULL;
+            KeSetEvent(&g_SyncEvent, IO_NO_INCREMENT, FALSE);
         }
         KeReleaseMutex(&g_SyncLock, FALSE);
     }
