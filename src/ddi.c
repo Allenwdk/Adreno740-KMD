@@ -1164,8 +1164,14 @@ static NTSTATUS APIENTRY TgDescribeAllocation(const HANDLE hAdapter, DXGKARG_DES
     A->Format = al->Desc.format != 0 ? (D3DDDIFORMAT)al->Desc.format : D3DDDIFMT_X8R8G8B8;
     A->MultisampleMethod.NumSamples = 0;
     A->MultisampleMethod.NumQualityLevels = 0;
-    A->RefreshRate.Numerator = 120;
-    A->RefreshRate.Denominator = 1;
+    if (al->Desc.kind == D3DKMDT_STANDARDALLOCATION_SHAREDPRIMARYSURFACE &&
+        al->Desc.reserved[1] != 0u && al->Desc.reserved[2] != 0u) {
+        A->RefreshRate.Numerator = al->Desc.reserved[1];
+        A->RefreshRate.Denominator = al->Desc.reserved[2];
+    } else {
+        A->RefreshRate.Numerator = DispGetTargetHz();
+        A->RefreshRate.Denominator = 1;
+    }
     A->PrivateDriverFormatAttribute = 0;
     A->Rotation = D3DDDI_ROTATION_IDENTITY;
     return STATUS_SUCCESS;
@@ -1187,6 +1193,8 @@ static NTSTATUS APIENTRY TgGetStandardAllocationDriverData(const HANDLE hAdapter
         d.format = A->pCreateSharedPrimarySurfaceData->Format;
         d.vidpn = A->pCreateSharedPrimarySurfaceData->VidPnSourceId;
         d.flags = TOPAZGPU_ALLOC_F_PRIMARY;
+        d.reserved[1] = A->pCreateSharedPrimarySurfaceData->RefreshRate.Numerator;
+        d.reserved[2] = A->pCreateSharedPrimarySurfaceData->RefreshRate.Denominator;
         break;
     case D3DKMDT_STANDARDALLOCATION_SHADOWSURFACE:
         d.width = A->pCreateShadowSurfaceData->Width;
