@@ -831,6 +831,116 @@ static VOID DpKernelIoClose(DP_KERNEL_IO_CTX *k)
     k->Se0ClockLive = FALSE;
 }
 
+static BOOLEAN DpConfigureFsa4480(A740_DP_ORIENTATION orient, A740_DP_PIN_ASSIGN pin)
+{
+    UCHAR curEn = 0, en = FSA4480_ENABLE_DEVICE | FSA4480_ENABLE_USB;
+    UCHAR sel = FSA4480_SEL_USB;
+    UCHAR rbEn = 0, rbSel = 0, rbSt = 0;
+
+    if (pin != A740_DP_PIN_NONE) {
+        en |= FSA4480_ENABLE_SBU;
+        if (orient == A740_DP_ORIENT_REVERSE) {
+            sel |= FSA4480_SEL_SBU_REVERSE;
+        }
+    }
+
+    /* Exact 1:1 Linux drivers/usb/typec/mux/fsa4480.c fsa4480_set() */
+    if (DispI2cHub2ReadReg(SHENG_FSA4480_I2C_ADDR, FSA4480_REG_SWITCH_ENABLE, &curEn) &&
+        (curEn & FSA4480_ENABLE_SBU) != 0U) {
+        (VOID)DispI2cHub2WriteReg(SHENG_FSA4480_I2C_ADDR, FSA4480_REG_SWITCH_ENABLE,
+                                  (UCHAR)(curEn & ~FSA4480_ENABLE_SBU));
+        KeStallExecutionProcessor(50u);
+    }
+
+    if (!DispI2cHub2WriteReg(SHENG_FSA4480_I2C_ADDR, FSA4480_REG_SWITCH_SELECT, sel) ||
+        !DispI2cHub2WriteReg(SHENG_FSA4480_I2C_ADDR, FSA4480_REG_SWITCH_ENABLE, en)) {
+        LogPrint("dp: WARNING FSA4480 @0x42 I2C write failed (orient=%u pin=%u)\n",
+                 (ULONG)orient, (ULONG)pin);
+        return FALSE;
+    }
+
+    if ((en & FSA4480_ENABLE_SBU) != 0U) {
+        KeStallExecutionProcessor(50u);
+    }
+
+    (VOID)DispI2cHub2ReadReg(SHENG_FSA4480_I2C_ADDR, FSA4480_REG_SWITCH_ENABLE, &rbEn);
+    (VOID)DispI2cHub2ReadReg(SHENG_FSA4480_I2C_ADDR, FSA4480_REG_SWITCH_SELECT, &rbSel);
+    (VOID)DispI2cHub2ReadReg(SHENG_FSA4480_I2C_ADDR, FSA4480_REG_SWITCH_STATUS1, &rbSt);
+    LogPrint("dp: FSA4480 orient=%u pin=%u -> en=0x%02x(rb=0x%02x) sel=0x%02x(rb=0x%02x) st1=0x%02x\n",
+             (ULONG)orient, (ULONG)pin, (ULONG)en, (ULONG)rbEn, (ULONG)sel, (ULONG)rbSel, (ULONG)rbSt);
+    return TRUE;
+}
+
+static VOID DpEnsurePs5169Init(const A740_DP_HW_IO *io)
+{
+    static const struct { uint8_t reg; uint8_t val; } kInitTbl[] = {
+        { 0x8DU, 0x01U }, { 0x90U, 0x01U },
+        { 0x51U, 0x87U }, { 0x50U, 0x20U }, { 0x54U, 0x11U }, { 0x5DU, 0x66U },
+        { 0x52U, 0x50U }, { 0x55U, 0x00U }, { 0x56U, 0x00U }, { 0x57U, 0x00U },
+        { 0x58U, 0x00U }, { 0x59U, 0x00U }, { 0x5AU, 0x00U }, { 0x5BU, 0x00U },
+        { 0x5EU, 0x06U }, { 0x5FU, 0x00U }, { 0x60U, 0x00U }, { 0x61U, 0x03U },
+        { 0x65U, 0x40U }, { 0x66U, 0x00U }, { 0x67U, 0x03U }, { 0x75U, 0x0CU },
+        { 0x77U, 0x00U }, { 0x78U, 0x7CU },
+    };
+    uint8_t r40 = 0xFFU, r8d = 0xFFU, r90 = 0xFFU, ra0 = 0xFFU, ra1 = 0xFFU;
+
+    if (!io || !io->i2c_read || !io->i2c_write) return;
+    (VOID)io->i2c_read(io->ctx, SHENG_PS5169_I2C_ADDR, 0x40U, &r40);
+    (VOID)io->i2c_read(io->ctx, SHENG_PS5169_I2C_ADDR, 0x8DU, &r8d);
+    (VOID)io->i2c_read(io->ctx, SHENG_PS5169_I2C_ADDR, 0x90U, &r90);
+    (VOID)io->i2c_read(io->ctx, SHENG_PS5169_I2C_ADDR, 0xA0U, &ra0);
+    (VOID)io->i2c_read(io->ctx, SHENG_PS5169_I2C_ADDR, 0xA1U, &ra1);
+
+    if (r8d != 0x01U || r90 != 0x01U) {
+        for (size_t i = 0; i < sizeof(kInitTbl) / sizeof(kInitTbl[0]); i++) {
+            (VOID)io->i2c_write(io->ctx, SHENG_PS5169_I2C_ADDR, kInitTbl[i].reg, kInitTbl[i].val);
+        }
+        LogPrint("dp: PS5169 init applied (was 40=%02x 8d=%02x 90=%02x a0=%02x a1=%02x)\n",
+                 r40, r8d, r90, ra0, ra1);
+    }
+}
+
+static VOID DpEnsureQmpGccClocks(DP_KERNEL_IO_CTX *k)
+{
+    PHYSICAL_ADDRESS pa;
+    if (k->GccVa == NULL) {
+        pa.QuadPart = 0x00100000LL;
+        k->GccVa = (volatile UCHAR *)MmMapIoSpaceEx(pa, 0x60000u, PAGE_READWRITE | PAGE_NOCACHE);
+        if (k->GccVa == NULL) return;
+    }
+
+    ULONG gdscr  = DpRd32(k->GccVa, 0x50018u); /* GCC USB3_PHY_GDSC */
+    ULONG aux    = DpRd32(k->GccVa, 0x39060u); /* GCC_USB3_PRIM_PHY_AUX_CBCR */
+    ULONG comAux = DpRd32(k->GccVa, 0x39064u); /* GCC_USB3_PRIM_PHY_COM_AUX_CBCR */
+    ULONG pipe   = DpRd32(k->GccVa, 0x39068u); /* GCC_USB3_PRIM_PHY_PIPE_CBCR */
+
+    if ((gdscr & 0x80000000u) == 0u) {
+        DpWr32(k->GccVa, 0x50018u, gdscr & ~1u);
+        for (ULONG t = 0; t < 500u; t++) {
+            gdscr = DpRd32(k->GccVa, 0x50018u);
+            if ((gdscr & 0x80000000u) != 0u) break;
+            KeStallExecutionProcessor(10u);
+        }
+    }
+    if ((aux & 0x80000000u) != 0u) {
+        DpWr32(k->GccVa, 0x39060u, aux | 1u);
+        for (ULONG t = 0; t < 200u; t++) {
+            aux = DpRd32(k->GccVa, 0x39060u);
+            if ((aux & 0x80000000u) == 0u) break;
+            KeStallExecutionProcessor(10u);
+        }
+    }
+    if ((comAux & 0x80000000u) != 0u) {
+        DpWr32(k->GccVa, 0x39064u, comAux | 1u);
+        for (ULONG t = 0; t < 200u; t++) {
+            comAux = DpRd32(k->GccVa, 0x39064u);
+            if ((comAux & 0x80000000u) == 0u) break;
+            KeStallExecutionProcessor(10u);
+        }
+    }
+    LogPrint("dp: GCC QMP gdscr=%08x aux=%08x comAux=%08x pipe=%08x\n", gdscr, aux, comAux, pipe);
+}
+
 static VOID DpProcessAltModeEvent(const A740_DP_ALTMODE_EVENT *ev)
 {
     DP_KERNEL_IO_CTX kctx;
@@ -864,7 +974,8 @@ static VOID DpProcessAltModeEvent(const A740_DP_ALTMODE_EVENT *ev)
         } else {
             (void)a740_ps5169_configure(&io, orient, A740_DP_PIN_NONE, 0U);
         }
-        LogPrint("dp: unplugged -> PS5169 USB-only, DP PHY & clocks torn down\n");
+        (VOID)DpConfigureFsa4480(orient, A740_DP_PIN_NONE);
+        LogPrint("dp: unplugged -> PS5169+FSA4480 USB-only, DP PHY & clocks torn down\n");
     } else if (ev->hpd_irq != 0U && wasConnected && g_DpState.link_trained) {
         /* Short HPD IRQ attention: verify link status and retrain if needed */
         uint8_t lstat[6] = { 0 };
@@ -878,16 +989,12 @@ static VOID DpProcessAltModeEvent(const A740_DP_ALTMODE_EVENT *ev)
             }
         }
     } else {
-        /* Connected DP Alt-Mode bring-up (1:1 Linux sequence) */
+        /* Connected DP Alt-Mode bring-up (exact 1:1 Linux sequence:
+         *   DISP_CC AUX clk -> DP ctrl SW_RESET -> DP PHY reset ->
+         *   FSA4480 SBU mux + PS5169 retimer + QMP DP COM/AUX init -> DP AUX init -> train) */
         uint8_t maxPinLanes = (pin == A740_DP_PIN_C_4LANE) ? 4U : 2U;
         g_DpState.orientation = orient;
         g_DpState.pin_assign = pin;
-
-        if (a740_ps5169_configure(&io, orient, pin, 1U) != 0) {
-            LogPrint("dp: WARNING PS5169 I2C write failed (continuing)\n");
-        }
-        (void)a740_qmp_dp_com_init(&io, orient, pin);
-        a740_qmp_v4_dp_aux_init(&io);
 
         if (a740_dispcc_enable_aux_clk(&io) == 0) {
             g_DpState.clocks_active = 1U;
@@ -895,7 +1002,23 @@ static VOID DpProcessAltModeEvent(const A740_DP_ALTMODE_EVENT *ev)
             g_DpState.hw_present = (g_DpState.dp_hw_version != 0U && g_DpState.dp_hw_version != 0xFFFFFFFFU) ? 1U : 0U;
 
             if (g_DpState.hw_present) {
+                /* 1. Reset DP controller and DP PHY BEFORE configuring QMP DP PHY! */
+                a740_dp_ctrl_reset(&io);
                 a740_dp_ctrl_phy_reset(&io);
+
+                /* 2. Enable QMP GCC clocks/GDSC, route SBU AUX (FSA4480) & SS lanes (PS5169) */
+                DpEnsureQmpGccClocks(&kctx);
+                (VOID)DpConfigureFsa4480(orient, pin);
+                DpEnsurePs5169Init(&io);
+                if (a740_ps5169_configure(&io, orient, pin, 1U) != 0) {
+                    LogPrint("dp: WARNING PS5169 I2C write failed (continuing)\n");
+                }
+
+                /* 3. Configure QMP DP_COM + QMP v4/v6 DP AUX PHY (AFTER dp_ctrl_phy_reset!) */
+                (void)a740_qmp_dp_com_init(&io, orient, pin);
+                a740_qmp_v4_dp_aux_init(&io);
+
+                /* 4. Enable DP AUX controller */
                 a740_dp_aux_init_hw(&io);
 
                 int rc = a740_dp_ctrl_train_link(&io, &g_DpState, maxPinLanes);
@@ -925,13 +1048,32 @@ static VOID DpProcessAltModeEvent(const A740_DP_ALTMODE_EVENT *ev)
                     g_DpState.connected = 1U;
                     notifyHpd = TRUE;
                     notifyState = TRUE;
-                    LogPrint("dp: LINK TRAINED rate=0x%02x lanes=%u edid=%uB mode=%ux%u@%uHz audio=%u\n",
+                    LogPrint("dp: LINK TRAINED ver=0x%08x rate=0x%02x lanes=%u edid=%uB mode=%ux%u@%uHz audio=%u\n",
+                             g_DpState.dp_hw_version,
                              g_DpState.active_link_rate, g_DpState.active_lanes, g_DpState.edid_len,
                              g_DpState.active_timing.h_active, g_DpState.active_timing.v_active,
                              g_DpState.active_timing.refresh_hz,
                              (g_DpState.audio_caps.basic_audio || g_DpState.audio_caps.max_lpcm_channels > 0U) ? 1U : 0U);
                 } else {
-                    LogPrint("dp: link training failed rc=%d\n", rc);
+                    uint8_t p40 = 0xFFU, pa0 = 0xFFU, pa1 = 0xFFU;
+                    (VOID)DpKernelI2cRead(&kctx, SHENG_PS5169_I2C_ADDR, 0x40U, &p40);
+                    (VOID)DpKernelI2cRead(&kctx, SHENG_PS5169_I2C_ADDR, 0xA0U, &pa0);
+                    (VOID)DpKernelI2cRead(&kctx, SHENG_PS5169_I2C_ADDR, 0xA1U, &pa1);
+                    LogPrint("dp: link training failed rc=%d ver=%08x intr=%08x auxCtrl=%08x auxSt=%08x auxPhyInt=%08x\n",
+                             rc, g_DpState.dp_hw_version,
+                             DpKernelRd32(&kctx, A740_DP_MMIO_DP, DP_REG_INTR_STATUS),
+                             DpKernelRd32(&kctx, A740_DP_MMIO_DP, SM8550_DP_AUX_OFFSET + DP_AUX_CTRL),
+                             DpKernelRd32(&kctx, A740_DP_MMIO_DP, SM8550_DP_AUX_OFFSET + DP_AUX_STATUS),
+                             DpKernelRd32(&kctx, A740_DP_MMIO_DP, SM8550_DP_AUX_OFFSET + DP_AUX_PHY_INT_STATUS));
+                    LogPrint("dp: diag QMP comMode=%02x typec=%02x rstOvrd=%02x pdCtl=%02x phyMode=%02x phySt=%02x PS5169=%02x/%02x/%02x dpcd=%02x.%02x.%02x\n",
+                             DpKernelRd32(&kctx, A740_DP_MMIO_QMP, QMP_V3_COM_BASE + QPHY_V3_DP_COM_PHY_MODE_CTRL),
+                             DpKernelRd32(&kctx, A740_DP_MMIO_QMP, QMP_V3_COM_BASE + QPHY_V3_DP_COM_TYPEC_CTRL),
+                             DpKernelRd32(&kctx, A740_DP_MMIO_QMP, QMP_V3_COM_BASE + QPHY_V3_DP_COM_RESET_OVRD_CTRL),
+                             DpKernelRd32(&kctx, A740_DP_MMIO_QMP, QMP_V3_DP_PHY_BASE + QSERDES_DP_PHY_PD_CTL),
+                             DpKernelRd32(&kctx, A740_DP_MMIO_QMP, QMP_V3_DP_PHY_BASE + QSERDES_DP_PHY_MODE),
+                             DpKernelRd32(&kctx, A740_DP_MMIO_QMP, QMP_V3_DP_PHY_BASE + QSERDES_V6_DP_PHY_STATUS),
+                             p40, pa0, pa1,
+                             g_DpState.dpcd_raw[0], g_DpState.dpcd_raw[1], g_DpState.dpcd_raw[2]);
                 }
             }
         } else {
@@ -1059,6 +1201,19 @@ VOID DpInitAndProbe(VOID)
             }
         }
         MmUnmapIoSpace((PVOID)gcc, 0x60000u);
+    }
+
+    /* 1b. Probe ON Semi FSA4480 Type-C SBU (DP AUX) Switch on i2c_hub_2 (0x00988000) @ 0x42 */
+    {
+        UCHAR fid = 0xFFu, fen = 0xFFu, fsel = 0xFFu, fst = 0xFFu;
+        BOOLEAN fOk = DispI2cHub2ReadReg(SHENG_FSA4480_I2C_ADDR, FSA4480_REG_DEVICE_ID, &fid);
+        if (fOk) {
+            (VOID)DispI2cHub2ReadReg(SHENG_FSA4480_I2C_ADDR, FSA4480_REG_SWITCH_ENABLE, &fen);
+            (VOID)DispI2cHub2ReadReg(SHENG_FSA4480_I2C_ADDR, FSA4480_REG_SWITCH_SELECT, &fsel);
+            (VOID)DispI2cHub2ReadReg(SHENG_FSA4480_I2C_ADDR, FSA4480_REG_SWITCH_STATUS1, &fst);
+        }
+        LogPrint("dp: probe fsa4480=%u(id=0x%02x en=0x%02x sel=0x%02x st1=0x%02x)\n",
+                 fOk ? 1u : 0u, (ULONG)fid, (ULONG)fen, (ULONG)fsel, (ULONG)fst);
     }
 
     /* 2. Strictly clock-gated read-only probe of DISP_CC (0x0AF00000) using exact AUX_CBCR=0x8058 */

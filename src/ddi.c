@@ -1159,6 +1159,7 @@ static NTSTATUS APIENTRY TgDestroyAllocation(const HANDLE hAdapter, const DXGKAR
 static NTSTATUS APIENTRY TgDescribeAllocation(const HANDLE hAdapter, DXGKARG_DESCRIBEALLOCATION *A)
 {
     A740_ALLOCATION *al = (A740_ALLOCATION *)A->hAllocation;
+    static ULONG descLog = 0;
 
     UNREFERENCED_PARAMETER(hAdapter);
     A->Width = al->Desc.width;
@@ -1166,10 +1167,21 @@ static NTSTATUS APIENTRY TgDescribeAllocation(const HANDLE hAdapter, DXGKARG_DES
     A->Format = al->Desc.format != 0 ? (D3DDDIFORMAT)al->Desc.format : D3DDDIFMT_X8R8G8B8;
     A->MultisampleMethod.NumSamples = 0;
     A->MultisampleMethod.NumQualityLevels = 0;
-    A->RefreshRate.Numerator = 120;
-    A->RefreshRate.Denominator = 1;
+    if (al->Desc.kind == D3DKMDT_STANDARDALLOCATION_SHAREDPRIMARYSURFACE &&
+        al->Desc.reserved[1] != 0u && al->Desc.reserved[2] != 0u) {
+        A->RefreshRate.Numerator = al->Desc.reserved[1];
+        A->RefreshRate.Denominator = al->Desc.reserved[2];
+    } else {
+        A->RefreshRate.Numerator = DispGetSourceRefreshHz(al->Desc.vidpn);
+        A->RefreshRate.Denominator = 1;
+    }
     A->PrivateDriverFormatAttribute = 0;
     A->Rotation = D3DDDI_ROTATION_IDENTITY;
+    if (al->Desc.vidpn == 1u && ++descLog <= 12u) {
+        LogPrint("DescribeAllocation src=1 %ux%u fmt=%u hz=%u/%u kind=%u\n",
+                 A->Width, A->Height, (ULONG)A->Format,
+                 A->RefreshRate.Numerator, A->RefreshRate.Denominator, al->Desc.kind);
+    }
     return STATUS_SUCCESS;
 }
 

@@ -1245,13 +1245,14 @@ static NTSTATUS GemNew(struct drm_msm_gem_new *A, PVOID Owner)
     /* Allocate physical pages OUTSIDE g_BoLock and OUTSIDE g_HwLock!
      * Allocate <4 GiB contiguous WC only when explicitly requested via MSM_BO_SCANOUT
      * (D3D12 primaries / scanout BOs), plus a scoped fallback ONLY for critical compositor
-     * (DWM) full-panel primary sizes because D3D11/DXVK creates DWM's VkImage via Turnip
-     * vkAllocateMemory before TgCreateAllocation sets TOPAZGPU_ALLOC_F_PRIMARY. Regular
-     * app/game ~25 MB buffers always get fast cached-coherent scattered pages. */
+     * (DWM) display primaries (internal 3048x2032 and external DP 1080p..4K up to 36 MiB)
+     * because D3D11/DXVK creates DWM's VkImage via Turnip vkAllocateMemory before
+     * TgCreateAllocation sets TOPAZGPU_ALLOC_F_PRIMARY. Regular app/game buffers always
+     * get fast cached-coherent scattered pages. */
     if (((A->flags & MSM_BO_SCANOUT) != 0u) ||
         (isCritical &&
-         alignedSize >= ROUND_TO_PAGES(3048u * 2032u * 4u) &&
-         alignedSize <= (26ULL * 1024ULL * 1024ULL))) {
+         alignedSize >= ROUND_TO_PAGES(1920u * 1080u * 4u) &&
+         alignedSize <= (36ULL * 1024ULL * 1024ULL))) {
         mdl = TgAllocContiguousMdl(alignedSize, &kva);
         if (mdl != NULL) {
             contig = TRUE;

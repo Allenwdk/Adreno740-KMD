@@ -307,6 +307,18 @@
 #define PS5169_HPD_PLUG_HIGH        0x04U
 #define PS5169_HPD_PLUG_LOW         0x00U
 
+/* ON Semi / Fairchild FSA4480 Type-C SBU (DP AUX) Switch on i2c_hub_2 (0x00988000) @ 0x42 */
+#define SHENG_FSA4480_I2C_ADDR      0x42U
+#define FSA4480_REG_DEVICE_ID       0x00U
+#define FSA4480_REG_SWITCH_ENABLE   0x04U
+#define FSA4480_REG_SWITCH_SELECT   0x05U
+#define FSA4480_REG_SWITCH_STATUS1  0x07U
+#define FSA4480_ENABLE_DEVICE       0x80U
+#define FSA4480_ENABLE_SBU          0x60U
+#define FSA4480_ENABLE_USB          0x18U
+#define FSA4480_SEL_SBU_REVERSE     0x60U
+#define FSA4480_SEL_USB             0x18U
+
 /* DPCD standard addresses */
 #define DPCD_REV                    0x00000U
 #define DPCD_MAX_LINK_RATE          0x00001U
