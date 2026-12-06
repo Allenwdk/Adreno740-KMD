@@ -299,11 +299,131 @@ static void test_submit_phase2b_coalesce_edge_cases(void) {
     printf("[PASS] test_submit_phase2b_coalesce_edge_cases\n");
 }
 
+#include "a740_llcc.h"
+
+typedef struct {
+    uint32_t version;
+    uint32_t status0;
+    uint32_t attr0[32];
+    uint32_t attr1[32];
+    uint32_t attr2[32];
+    uint32_t act_ctrl[32];
+    uint32_t act_clear[32];
+    uint32_t status[32];
+    uint32_t wrsc_en;
+    uint32_t wrsc_cache_en;
+    int      attr_writes;
+    int      act_triggers[32];
+    int      act_clears[32];
+} MockLlcc;
+
+static uint32_t mock_llcc_rd0(void *c, uint32_t off) {
+    MockLlcc *m = (MockLlcc *)c;
+    if (off == LLCC_COMMON_STATUS0) return m->status0;
+    return 0u;
+}
+static uint32_t mock_llcc_rdbc(void *c, uint32_t off) {
+    MockLlcc *m = (MockLlcc *)c;
+    if (off == LLCC_COMMON_HW_INFO) return m->version;
+    if (off == LLCC_TRP_WRSC_EN) return m->wrsc_en;
+    if (off == LLCC_TRP_WRSC_CACHEABLE_EN) return m->wrsc_cache_en;
+    for (uint32_t s = 0; s < 32u; s++) {
+        if (off == LLCC_TRP_STATUSn(s)) return m->status[s];
+        if (off == LLCC_TRP_ATTR0_CFGn(s)) return m->attr0[s];
+        if (off == LLCC_TRP_ATTR1_CFGn(s)) return m->attr1[s];
+        if (off == LLCC_TRP_ATTR2_CFGn(s)) return m->attr2[s];
+    }
+    return 0u;
+}
+static uint32_t mock_llcc_rdand(void *c, uint32_t off) {
+    return mock_llcc_rdbc(c, off);
+}
+static void mock_llcc_wrbc(void *c, uint32_t off, uint32_t val) {
+    MockLlcc *m = (MockLlcc *)c;
+    if (off == LLCC_TRP_WRSC_EN) { m->wrsc_en = val; m->attr_writes++; return; }
+    if (off == LLCC_TRP_WRSC_CACHEABLE_EN) { m->wrsc_cache_en = val; m->attr_writes++; return; }
+    for (uint32_t s = 0; s < 32u; s++) {
+        if (off == LLCC_TRP_ATTR0_CFGn(s)) { m->attr0[s] = val; m->attr_writes++; return; }
+        if (off == LLCC_TRP_ATTR1_CFGn(s)) { m->attr1[s] = val; m->attr_writes++; return; }
+        if (off == LLCC_TRP_ATTR2_CFGn(s)) { m->attr2[s] = val; m->attr_writes++; return; }
+        if (off == LLCC_TRP_ACT_CTRLn(s)) {
+            m->act_ctrl[s] = val;
+            if ((val & LLCC_ACT_CTRL_ACT_TRIG) && (val & LLCC_ACT_CTRL_OPCODE_ACTIVATE)) {
+                m->act_triggers[s]++;
+                m->status[s] = LLCC_STATUS_ACT_COMPLETE | 1u; /* active, DEACTIVATE cleared */
+            }
+            return;
+        }
+        if (off == LLCC_TRP_ACT_CLEARn(s)) {
+            m->act_clear[s] = val;
+            if (val & LLCC_ACT_CLEAR) {
+                m->act_clears[s]++;
+                m->status[s] &= ~LLCC_STATUS_ACT_COMPLETE;
+            }
+            return;
+        }
+    }
+}
+
+static void test_sm8550_llcc_activation(void) {
+    /* Verify exact mainline a7xx_llc_activate GBIF_SCACHE constants */
+    assert(A740LlcGbifCntl0(SM8550_LLCC_SLICE_GPU) == 0x00002500u);
+    assert(A740LlcGbifCntl1(SM8550_LLCC_SLICE_GPU) == 0x1294A529u);
+
+    /* Case 1: XBL pre-programmed ATTRs (must NOT write ATTR registers, must activate slices 9 & 11) */
+    MockLlcc m1;
+    memset(&m1, 0, sizeof(m1));
+    m1.version = 0x04010000u;
+    m1.status0 = (4u << LLCC_LB_CNT_SHIFT);
+    m1.attr1[9] = 0x30600010u; m1.attr2[9] = 0x00FFFFFFu; m1.status[9] = LLCC_STATUS_DEACTIVATE;
+    m1.attr1[11] = 0x08000018u; m1.attr2[11] = 0x00FFFFFFu; m1.status[11] = LLCC_STATUS_DEACTIVATE;
+    A740_LLCC_OPS ops1 = { &m1, mock_llcc_rd0, mock_llcc_rdbc, mock_llcc_wrbc, mock_llcc_rdand, NULL };
+    A740_LLCC_STATE st1;
+    memset(&st1, 0, sizeof(st1));
+    assert(A740LlcInitAndActivate(&ops1, &st1) == 1);
+    assert(st1.NumBanks == 4u && st1.GpuProgrammed == 0 && st1.HtwProgrammed == 0);
+    assert(st1.GpuActive == 1 && st1.HtwActive == 1);
+    assert(m1.attr_writes == 0);
+    assert(m1.act_triggers[9] == 1 && m1.act_clears[9] == 1);
+    assert(m1.act_triggers[11] == 1 && m1.act_clears[11] == 1);
+
+    /* Case 2: Uninitialized SCT (ATTR1/2 == 0) -> programs exact SM8550 3096 KiB / 512 KiB config */
+    MockLlcc m2;
+    memset(&m2, 0, sizeof(m2));
+    m2.version = 0x04010000u;
+    m2.status0 = (4u << LLCC_LB_CNT_SHIFT);
+    m2.status[9] = LLCC_STATUS_DEACTIVATE;
+    m2.status[11] = LLCC_STATUS_DEACTIVATE;
+    A740_LLCC_OPS ops2 = { &m2, mock_llcc_rd0, mock_llcc_rdbc, mock_llcc_wrbc, mock_llcc_rdand, NULL };
+    A740_LLCC_STATE st2;
+    memset(&st2, 0, sizeof(st2));
+    assert(A740LlcInitAndActivate(&ops2, &st2) == 1);
+    assert(st2.GpuProgrammed == 1 && st2.HtwProgrammed == 1);
+    assert(m2.attr1[9] == 0x30600010u && m2.attr2[9] == 0x00FFFFFFu);
+    assert(m2.attr1[11] == 0x08000018u && m2.attr2[11] == 0x00FFFFFFu);
+    assert((m2.wrsc_en & (1u << 9)) != 0u && (m2.wrsc_cache_en & (1u << 9)) != 0u);
+    assert((m2.wrsc_en & (1u << 11)) == 0u);
+
+    /* Case 3: Dead/unclocked 0xFFFFFFFF MMIO -> safe bailout with zero writes */
+    MockLlcc m3;
+    memset(&m3, 0, sizeof(m3));
+    m3.version = 0xFFFFFFFFu;
+    m3.status0 = 0xFFFFFFFFu;
+    A740_LLCC_OPS ops3 = { &m3, mock_llcc_rd0, mock_llcc_rdbc, mock_llcc_wrbc, mock_llcc_rdand, NULL };
+    A740_LLCC_STATE st3;
+    memset(&st3, 0, sizeof(st3));
+    assert(A740LlcInitAndActivate(&ops3, &st3) == 0);
+    assert(m3.attr_writes == 0 && m3.act_triggers[9] == 0);
+
+    printf("[PASS] test_sm8550_llcc_activation\n");
+}
+
 int main(void) {
     test_dcvs_wake_boost_policy();
     test_map_hash_bucket_distribution();
     test_bo_own_and_map_hash_lifecycle();
     test_submit_phase2b_coalesce_edge_cases();
-    printf("ALL 4 mainline_perf HOST SUITES PASSED!\n");
+    test_sm8550_llcc_activation();
+    printf("ALL 5 mainline_perf + LLCC HOST SUITES PASSED!\n");
     return 0;
 }

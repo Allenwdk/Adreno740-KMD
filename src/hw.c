@@ -6,6 +6,7 @@
  * submission, fence completion, hang diagnostics, and clean StopDevice teardown.
  */
 #include "adreno740.h"
+#include "a740_llcc.h"
 
 /* Physical MMIO & carveout bases */
 #define PA_GCC            0x00100000ULL
@@ -202,6 +203,11 @@ static volatile UCHAR * g_Gmu = NULL;
 static volatile UCHAR * g_Kgsl = NULL;
 static volatile UCHAR * g_Tsens2 = NULL;
 static volatile UCHAR * g_Gicd = NULL;
+static volatile UCHAR * g_Llcc0 = NULL;
+static volatile UCHAR * g_LlccBcast = NULL;
+static volatile UCHAR * g_LlccBcastAnd = NULL;
+static BOOLEAN          g_LlccGpuActive = FALSE;
+static BOOLEAN          g_LlccHtwActive = FALSE;
 
 /* Persistent zero-filled 4 KiB PRR page (< 36-bit PA) for sparse NULL / unbacked tiles */
 static PVOID            g_PrrPageVa = NULL;
@@ -1765,6 +1771,57 @@ static const ULONG kA740Preempt[16] = {
     0x0E17u,0x0E01u,0x8E08u,0x8E28u,0x8E50u,0x0E3Au,0x0E19u,0xB604u,
 };
 
+static uint32_t LlccRd0(void *ctx, uint32_t off)   { (void)ctx; return R32(g_Llcc0, off); }
+static uint32_t LlccRdBc(void *ctx, uint32_t off)  { (void)ctx; return R32(g_LlccBcast, off); }
+static void     LlccWrBc(void *ctx, uint32_t off, uint32_t v) { (void)ctx; W32(g_LlccBcast, off, v); }
+static uint32_t LlccRdAnd(void *ctx, uint32_t off) { (void)ctx; return R32(g_LlccBcastAnd, off); }
+static void     LlccStall(void *ctx, uint32_t us)  { (void)ctx; StallUs(us); }
+
+static VOID HwLlcActivateLocked(VOID)
+{
+    A740_LLCC_OPS ops;
+    A740_LLCC_STATE st;
+    ULONG sc0 = 0u, sc1 = 0u;
+
+    if (g_Llcc0 == NULL)        g_Llcc0        = MapIo(A740_PA_LLCC0, A740_SZ_LLCC_MMIO);
+    if (g_LlccBcast == NULL)    g_LlccBcast    = MapIo(A740_PA_LLCC_BCAST, A740_SZ_LLCC_MMIO);
+    if (g_LlccBcastAnd == NULL) g_LlccBcastAnd = MapIo(A740_PA_LLCC_BCAST_AND, A740_SZ_LLCC_MMIO);
+    if (g_Llcc0 == NULL || g_LlccBcast == NULL) {
+        LogPrint("hw: SM8550 LLCC MMIO map failed (llcc0=%p bcast=%p)\n", g_Llcc0, g_LlccBcast);
+        return;
+    }
+
+    ops.Ctx          = NULL;
+    ops.ReadLlcc0    = LlccRd0;
+    ops.ReadBcast    = LlccRdBc;
+    ops.WriteBcast   = LlccWrBc;
+    ops.ReadBcastAnd = (g_LlccBcastAnd != NULL) ? LlccRdAnd : NULL;
+    ops.StallUs      = LlccStall;
+    RtlZeroMemory(&st, sizeof(st));
+
+    if (A740LlcInitAndActivate(&ops, &st)) {
+        KgslW32(A740_REG_GBIF_SCACHE_CNTL1, A740LlcGbifCntl1(SM8550_LLCC_SLICE_GPU));
+        KgslW32(A740_REG_GBIF_SCACHE_CNTL0, A740LlcGbifCntl0(SM8550_LLCC_SLICE_GPU));
+        DsbSy();
+        sc0 = KgslR32(A740_REG_GBIF_SCACHE_CNTL0);
+        sc1 = KgslR32(A740_REG_GBIF_SCACHE_CNTL1);
+        g_LlccGpuActive = TRUE;
+        g_LlccHtwActive = (st.HtwActive != 0) ? TRUE : FALSE;
+    } else {
+        g_LlccGpuActive = FALSE;
+        g_LlccHtwActive = FALSE;
+    }
+
+    LogPrint("hw: SM8550 LLCC ver=0x%08x banks=%u gpu(a0=%x a1=%x a2=%x prog=%d st=%x->%x act=%d) "
+             "htw(a1=%x prog=%d st=%x->%x act=%d) scache=0x%08x/0x%08x\n",
+             st.Version, st.NumBanks,
+             st.GpuAttr0, st.GpuAttr1, st.GpuAttr2, st.GpuProgrammed,
+             st.GpuStatusBefore, st.GpuStatusAfter, st.GpuActive,
+             st.HtwAttr1, st.HtwProgrammed,
+             st.HtwStatusBefore, st.HtwStatusAfter, st.HtwActive,
+             sc0, sc1);
+}
+
 static BOOLEAN ProgramA740AndStartCpLocked(PUCHAR fwBuf)
 {
     ULONG zapLen = 0;
@@ -1779,6 +1836,7 @@ static BOOLEAN ProgramA740AndStartCpLocked(PUCHAR fwBuf)
         KgslW32(0x00AEu, 0x8AA8AA82u);
     }
     for (ULONG i = 0; i < 5u; i++) KgslW32(kA740Gbif[i][0], kA740Gbif[i][1]);
+    HwLlcActivateLocked();
 
     KgslW32(0x0E3Au, 0x010240E0u); KgslW32(0x050Bu, 0xFFFFFFFFu);
     KgslW32(0x0E09u, 0xFFFFF000u); KgslW32(0x0E0Au, 0x0001FFFFu);
@@ -2423,6 +2481,11 @@ static VOID HwStopLockedEx(BOOLEAN PreserveUserAs)
     UnmapIo(&g_Gpucc, SZ_GPUCC);   UnmapIo(&g_Gcc, SZ_GCC);
     UnmapIo(&g_Rsc, SZ_APPS_RSC_DRV2); UnmapIo(&g_CmdDb, SZ_CMD_DB);
     UnmapIo(&g_Tsens2, SZ_TSENS2);     UnmapIo(&g_Gicd, SZ_GICD);
+    UnmapIo(&g_Llcc0, A740_SZ_LLCC_MMIO);
+    UnmapIo(&g_LlccBcast, A740_SZ_LLCC_MMIO);
+    UnmapIo(&g_LlccBcastAnd, A740_SZ_LLCC_MMIO);
+    g_LlccGpuActive = FALSE;
+    g_LlccHtwActive = FALSE;
     g_HwWedged = FALSE;
     KeReleaseMutex(&g_DcvsLock, FALSE);
 }
@@ -2489,7 +2552,8 @@ static BOOLEAN ProgramCb0Locked(BOOLEAN SplitMode)
     ULONGLONG ttbr0 = g_DefaultAs->L1Pa | ((ULONGLONG)A740_ASID_KERNEL_CB0 << 48);
     ULONGLONG ttbr1 = SplitMode ? (g_Cb0KernL1Pa | ((ULONGLONG)A740_ASID_KERNEL_CB0 << 48))
                                 : ((ULONGLONG)A740_ASID_KERNEL_CB0 << 48);
-    ULONG actlr = 0x00000301u;
+    /* Mainline arm-smmu-qcom.c: PREFETCH_DEEP (3<<8) | CPRE (1<<1) | CMTLB (1<<0) = 0x303 */
+    ULONG actlr = 0x00000303u;
 
     g_PrrHwActive = FALSE;
     if (g_PrrPagePa != 0ULL) {
@@ -2705,9 +2769,10 @@ static BOOLEAN HwStartLocked(VOID)
         ULONGLONG gRouter = 0ULL;
         HwReadGicSpiState(A740_GIC_INTID_GPU, &g300En, &g300P, &g300A);
         HwReadGicSpiDetail(A740_GIC_INTID_GPU, &gCtlr, &gGrp, &gPrio, &gCfg, &gRouter);
-        LogPrint("hw: Adreno 740 READY (CHIP_ID=%llx CB0(%s)+CB2+GMU+SQE+ZAP hw_rings=%u preempt=4x4192KB prr=%u ifpc=%u gic300=%u/%u/%u ctlr=0x%x grp=%u prio=0x%02x cfg=%u router=0x%llx)\n",
+        LogPrint("hw: Adreno 740 READY (CHIP_ID=%llx CB0(%s)+CB2+GMU+SQE+ZAP hw_rings=%u preempt=4x4192KB prr=%u ifpc=%u llcc=%u/%u gic300=%u/%u/%u ctlr=0x%x grp=%u prio=0x%02x cfg=%u router=0x%llx)\n",
                  A740_CHIP_ID, g_SplitPagetables ? "split-TTBR0/TTBR1" : "legacy-TTBR0",
                  g_ActiveRings, g_PrrHwActive ? 1u : 0u, g_IfpcEnabled ? 1u : 0u,
+                 g_LlccGpuActive ? 1u : 0u, g_LlccHtwActive ? 1u : 0u,
                  g300En, g300P, g300A, gCtlr, gGrp, gPrio, gCfg, gRouter);
     }
 
