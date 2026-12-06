@@ -142,6 +142,7 @@ static volatile LONG            g_Tgt0SrcId = 0;
 static volatile LONG            g_Tgt1SrcId = -1;
 static volatile LONG            g_SrcWidth[2] = { SHENG_FB_WIDTH, 0 };
 static volatile LONG            g_SrcHeight[2] = { SHENG_FB_HEIGHT, 0 };
+static volatile LONG            g_PostCommitDiag = 0;
 static ULONG                    g_ScaleRowBuf[4096];
 static ULONG                    g_ScaleXMap[4096];
 
@@ -2076,8 +2077,20 @@ VOID DispScanoutWork(VOID)
     ULONG srcPitch, copyW, copyH;
 
     if (!g_DispStarted || g_FbVa == NULL ||
-        InterlockedCompareExchange(&g_DisplayBlank, 0, 0) != 0 ||
         InterlockedCompareExchange(&g_Tgt0SrcId, 0, 0) < 0) {
+        return;
+    }
+    if (InterlockedCompareExchange(&g_DisplayBlank, 0, 0) != 0) {
+        /* Never starve Target 0's VSync flip/PresentId completion while SetVidPnSourceVisibility(0)
+         * is active during a mode or Clone switch; record the committed flip without touching FB. */
+        KeWaitForSingleObject(&g_ScanLock, Executive, KernelMode, FALSE, NULL);
+        al = g_FlipAlloc;
+        addr = g_FlipAddr;
+        pendingId = (ULONGLONG)InterlockedCompareExchange64(&g_MpoPendingPresentId, 0, 0);
+        if (al != NULL || pendingId != 0ULL) {
+            DispRecordCommittedFlip(addr, pendingId, FALSE, 0u, 0u, FALSE);
+        }
+        KeReleaseMutex(&g_ScanLock, FALSE);
         return;
     }
 
@@ -2159,7 +2172,11 @@ VOID DispScanoutWork(VOID)
                     }
                     DispRecordCommittedFlip(addr, pendingId, needRevert, revertFrame, revertCtlFlush, g_IntfTimingValid);
                     g_ScanCount++;
-                    if (g_ScanCount <= 10u || (g_ScanCount % 120u) == 0u) {
+                    if (g_ScanCount <= 10u || (g_ScanCount % 120u) == 0u ||
+                        InterlockedCompareExchange(&g_PostCommitDiag, 0, 0) > 0) {
+                        if (InterlockedCompareExchange(&g_PostCommitDiag, 0, 0) > 0) {
+                            InterlockedDecrement(&g_PostCommitDiag);
+                        }
                         LogPrint("disp: scaled/clone scanout #%u (%ux%u->%ux%u pitch=%u pid=%llu)\n",
                                  g_ScanCount, rawW, rawH, fbW, fbH, srcPitch, pendingId);
                     }
@@ -2801,12 +2818,17 @@ NTSTATUS DispSetSourceAddress(const DXGKARG_SETVIDPNSOURCEADDRESS *A)
         }
     }
     if (forTgt0) {
+        /* Legacy SetVidPnSourceAddress MUST clear g_MpoActive so VsyncNotifyRoutine delivers
+         * DXGK_INTERRUPT_CRTC_VSYNC (not stale MPO2 with old PresentId) during Clone/mode switches! */
+        InterlockedExchange(&g_MpoActive, 0);
         InterlockedIncrement(&g_FlipCount);
         g_FlipAddr = A->PrimaryAddress;
         if (A->hAllocation != NULL) {
             InterlockedExchangePointer((PVOID volatile *)&g_FlipAlloc, A->hAllocation);
         }
-        if (KeGetCurrentIrql() == PASSIVE_LEVEL && ++flipLog <= 16) {
+        if (KeGetCurrentIrql() <= DISPATCH_LEVEL &&
+            (++flipLog <= 16 || InterlockedCompareExchange(&g_PostCommitDiag, 0, 0) > 0)) {
+            if (flipLog > 16) InterlockedDecrement(&g_PostCommitDiag);
             LogPrint("disp: SetVidPnSourceAddress src=%u alloc=%p addr=0x%llx flags=0x%x irql=%u\n",
                      A->VidPnSourceId, A->hAllocation, (ULONGLONG)A->PrimaryAddress.QuadPart,
                      A->Flags.Value, KeGetCurrentIrql());
@@ -3373,6 +3395,7 @@ NTSTATUS DispCommitVidPn(PDXGKRNL_INTERFACE Dxgk, const DXGKARG_COMMITVIDPN *A)
     }
 
     /* Update live topology mapping (supports PC-only, Second-only, Extend, and Clone!) */
+    InterlockedExchange(&g_PostCommitDiag, 10);
     InterlockedExchange(&g_Tgt0SrcId, hasTgt0 ? tgt0Src : -1);
     InterlockedExchange(&g_Tgt1SrcId, hasTgt1 ? tgt1Src : -1);
     if (srcW[0] > 0u && srcH[0] > 0u) {
@@ -3412,6 +3435,13 @@ NTSTATUS DispCommitVidPn(PDXGKRNL_INTERFACE Dxgk, const DXGKARG_COMMITVIDPN *A)
         if (matchTgt0 || matchTgt1) {
             KeWaitForSingleObject(&g_ScanLock, Executive, KernelMode, FALSE, NULL);
             if (matchTgt0) {
+                /* Reset stale MPO state across mode/topology switches so Target 0 & Target 1
+                 * start on identical VSync notification semantics (especially in Clone mode). */
+                InterlockedExchange(&g_MpoActive, 0);
+                InterlockedExchange(&g_MpoFlushPendingSeq, 0);
+                InterlockedExchange64(&g_MpoPendingPresentId, 0);
+                InterlockedExchange64(&g_MpoCommittedPresentId, 0);
+                InterlockedExchange64(&g_MpoLatchedPresentId, 0);
                 g_FlipAlloc = (A740_ALLOCATION *)A->hPrimaryAllocation;
                 g_ShadowDirty = TRUE;
                 if (A->hPrimaryAllocation != NULL) {
@@ -3785,11 +3815,19 @@ NTSTATUS DispEnumCofuncModality(PDXGKRNL_INTERFACE Dxgk, const DXGKARG_ENUMVIDPN
                  A->EnumPivot.VidPnSourceId != path->VidPnSourceId ||
                  A->EnumPivot.VidPnTargetId != path->VidPnTargetId) &&
                 path->ContentTransformation.Scaling == D3DKMDT_VPPS_UNPINNED) {
+                BOOLEAN isDedicatedDp = (BOOLEAN)(path->VidPnTargetId == 1u &&
+                                                  path->VidPnSourceId < 2u &&
+                                                  srcTgtMask[path->VidPnSourceId] == (1u << 1));
                 RtlZeroMemory(&p.ContentTransformation.ScalingSupport, sizeof(p.ContentTransformation.ScalingSupport));
                 p.ContentTransformation.ScalingSupport.Identity = 1;
-                p.ContentTransformation.ScalingSupport.Centered = 1;
-                p.ContentTransformation.ScalingSupport.Stretched = 1;
-                p.ContentTransformation.ScalingSupport.AspectRatioCenteredMax = 1;
+                if (!isDedicatedDp) {
+                    /* Keep aspect-preserving scaling for Target 0 & Clone topologies; dedicated DP
+                     * (Extend / Second-only) advertises Identity-only so Windows switches native DP
+                     * signal timing (e.g. 1080p@240Hz / 1440p@144Hz zero-copy) instead of CPU-scaling to 4K! */
+                    p.ContentTransformation.ScalingSupport.Centered = 1;
+                    p.ContentTransformation.ScalingSupport.Stretched = 1;
+                    p.ContentTransformation.ScalingSupport.AspectRatioCenteredMax = 1;
+                }
                 changed = TRUE;
             }
             if ((A->EnumPivotType != D3DKMDT_EPT_ROTATION ||
