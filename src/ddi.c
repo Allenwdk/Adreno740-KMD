@@ -1167,20 +1167,21 @@ static NTSTATUS APIENTRY TgDescribeAllocation(const HANDLE hAdapter, DXGKARG_DES
     A->Format = al->Desc.format != 0 ? (D3DDDIFORMAT)al->Desc.format : D3DDDIFMT_X8R8G8B8;
     A->MultisampleMethod.NumSamples = 0;
     A->MultisampleMethod.NumQualityLevels = 0;
-    if (al->Desc.kind == D3DKMDT_STANDARDALLOCATION_SHAREDPRIMARYSURFACE &&
-        al->Desc.reserved[1] != 0u && al->Desc.reserved[2] != 0u) {
+    if (al->Desc.reserved[1] != 0u && al->Desc.reserved[2] != 0u) {
         A->RefreshRate.Numerator = al->Desc.reserved[1];
         A->RefreshRate.Denominator = al->Desc.reserved[2];
     } else {
-        A->RefreshRate.Numerator = DispGetSourceRefreshHz(al->Desc.vidpn);
-        A->RefreshRate.Denominator = 1;
+        UINT hz = DispGetSourceRefreshHz(al->Desc.vidpn);
+        A->RefreshRate.Numerator = hz ? hz : 60u;
+        A->RefreshRate.Denominator = 1u;
     }
     A->PrivateDriverFormatAttribute = 0;
     A->Rotation = D3DDDI_ROTATION_IDENTITY;
-    if (al->Desc.vidpn == 1u && ++descLog <= 12u) {
-        LogPrint("DescribeAllocation src=1 %ux%u fmt=%u hz=%u/%u kind=%u\n",
-                 A->Width, A->Height, (ULONG)A->Format,
-                 A->RefreshRate.Numerator, A->RefreshRate.Denominator, al->Desc.kind);
+    if ((al->Desc.flags & TOPAZGPU_ALLOC_F_PRIMARY) != 0u && ++descLog <= 20u) {
+        LogPrint("DescribeAllocation src=%u %ux%u fmt=%u hz=%u/%u kind=%u fl=0x%x\n",
+                 al->Desc.vidpn, A->Width, A->Height, (ULONG)A->Format,
+                 A->RefreshRate.Numerator, A->RefreshRate.Denominator,
+                 al->Desc.kind, A->Flags.Value);
     }
     return STATUS_SUCCESS;
 }
@@ -2310,6 +2311,9 @@ static NTSTATUS APIENTRY TgQueryVidPnHWCapability(const HANDLE hAdapter, DXGKARG
 {
     UNREFERENCED_PARAMETER(hAdapter);
     RtlZeroMemory(&A->VidPnHWCaps, sizeof(A->VidPnHWCaps));
+    A->VidPnHWCaps.DriverRotation = 1u;
+    A->VidPnHWCaps.DriverScaling  = 1u;
+    A->VidPnHWCaps.DriverCloning  = 1u;
     return STATUS_SUCCESS;
 }
 

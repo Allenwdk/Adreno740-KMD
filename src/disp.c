@@ -1672,30 +1672,34 @@ static VOID DispBlitScaledAspect(PUCHAR Dst, ULONG DstW, ULONG DstH, ULONG DstPi
         RtlZeroMemory(&g_ScaleRowBuf[outX + outW], (SIZE_T)(DstW - (outX + outW)) * 4u);
     }
 
+    ULONG prevSy = ~0u;
     for (ULONG y = 0u; y < outH; y++) {
         ULONG sy = (ULONG)(((ULONGLONG)y * (ULONGLONG)SrcH) / (ULONGLONG)outH);
         if (sy >= SrcH) sy = SrcH - 1u;
-        const ULONG *srcRow = (const ULONG *)(Src + (SIZE_T)sy * SrcPitch);
-        ULONG *rowOut = &g_ScaleRowBuf[outX];
-        if (!IsRgba && !UseLut) {
-            for (ULONG x = 0u; x < outW; x++) {
-                rowOut[x] = srcRow[g_ScaleXMap[x]];
+        if (sy != prevSy) {
+            const ULONG *srcRow = (const ULONG *)(Src + (SIZE_T)sy * SrcPitch);
+            ULONG *rowOut = &g_ScaleRowBuf[outX];
+            if (!IsRgba && !UseLut) {
+                for (ULONG x = 0u; x < outW; x++) {
+                    rowOut[x] = srcRow[g_ScaleXMap[x]];
+                }
+            } else if (IsRgba && !UseLut) {
+                for (ULONG x = 0u; x < outW; x++) {
+                    ULONG p = srcRow[g_ScaleXMap[x]];
+                    rowOut[x] = (p & 0xFF00FF00u) | ((p & 0x00FF0000u) >> 16) | ((p & 0x000000FFu) << 16);
+                }
+            } else if (!IsRgba && UseLut) {
+                for (ULONG x = 0u; x < outW; x++) {
+                    ULONG p = srcRow[g_ScaleXMap[x]];
+                    rowOut[x] = 0xFF000000u | g_LutR[(p >> 16) & 0xFFu] | g_LutG[(p >> 8) & 0xFFu] | g_LutB[p & 0xFFu];
+                }
+            } else {
+                for (ULONG x = 0u; x < outW; x++) {
+                    ULONG p = srcRow[g_ScaleXMap[x]];
+                    rowOut[x] = 0xFF000000u | g_LutR[p & 0xFFu] | g_LutG[(p >> 8) & 0xFFu] | g_LutB[(p >> 16) & 0xFFu];
+                }
             }
-        } else if (IsRgba && !UseLut) {
-            for (ULONG x = 0u; x < outW; x++) {
-                ULONG p = srcRow[g_ScaleXMap[x]];
-                rowOut[x] = (p & 0xFF00FF00u) | ((p & 0x00FF0000u) >> 16) | ((p & 0x000000FFu) << 16);
-            }
-        } else if (!IsRgba && UseLut) {
-            for (ULONG x = 0u; x < outW; x++) {
-                ULONG p = srcRow[g_ScaleXMap[x]];
-                rowOut[x] = 0xFF000000u | g_LutR[(p >> 16) & 0xFFu] | g_LutG[(p >> 8) & 0xFFu] | g_LutB[p & 0xFFu];
-            }
-        } else {
-            for (ULONG x = 0u; x < outW; x++) {
-                ULONG p = srcRow[g_ScaleXMap[x]];
-                rowOut[x] = 0xFF000000u | g_LutR[p & 0xFFu] | g_LutG[(p >> 8) & 0xFFu] | g_LutB[(p >> 16) & 0xFFu];
-            }
+            prevSy = sy;
         }
         RtlCopyMemory(Dst + (SIZE_T)(outY + y) * DstPitch, g_ScaleRowBuf, (SIZE_T)DstW * 4u);
     }
@@ -2152,7 +2156,7 @@ VOID DispScanoutWork(VOID)
                 if (swRot == 0u && rawW > 0u && rawH > 0u && (rawW != fbW || rawH != fbH)) {
                     /* Scaled / Clone mode: aspect-ratio-preserving centered blit into panel FB */
                     BOOLEAN needRevert = (BOOLEAN)(g_LastDirectPa != 0ULL);
-                    BOOLEAN clearBorders = (BOOLEAN)(g_ShadowDirty || needRevert ||
+                    BOOLEAN clearBorders = (BOOLEAN)(needRevert ||
                                                      g_Tgt0LastScaledSrcW != rawW || g_Tgt0LastScaledSrcH != rawH);
                     BOOLEAN isRgba = (al->Desc.format == 32u);
                     DispBlitScaledAspect((PUCHAR)g_FbVa, fbW, fbH, g_PostInfo.Pitch,
@@ -2989,14 +2993,23 @@ UINT DispGetSourceRefreshHz(UINT SrcId)
 {
     LONG t0 = InterlockedCompareExchange(&g_Tgt0SrcId, 0, 0);
     LONG t1 = InterlockedCompareExchange(&g_Tgt1SrcId, 0, 0);
+    if (t0 >= 0 && t1 >= 0 && t0 == t1 && (LONG)SrcId == t0) {
+        /* Clone mode: one VidPnSource drives both internal panel and external DP.
+         * Report min(tgt0Hz, dpHz) (never 0/0, which dxgkrnl CheckDisplayMode rejects)
+         * so DWM's Clone primary passes SetDisplayMode validation cleanly. */
+        UINT hz0 = 120u;
+        UINT hz1 = (g_DpCommitTiming.refresh_hz >= 24u && g_DpCommitTiming.refresh_hz <= 360u)
+                 ? g_DpCommitTiming.refresh_hz : 60u;
+        return (hz0 < hz1) ? hz0 : hz1;
+    }
     if ((LONG)SrcId == t1 && (LONG)SrcId != t0) {
-        if (g_DpCommitTiming.refresh_hz >= 24u && g_DpCommitTiming.refresh_hz <= 240u) {
+        if (g_DpCommitTiming.refresh_hz >= 24u && g_DpCommitTiming.refresh_hz <= 360u) {
             return g_DpCommitTiming.refresh_hz;
         }
         {
             A740_DP_TIMING t;
             DpGetPreferredTiming(&t);
-            if (t.refresh_hz >= 24u && t.refresh_hz <= 240u) {
+            if (t.refresh_hz >= 24u && t.refresh_hz <= 360u) {
                 return t.refresh_hz;
             }
         }
