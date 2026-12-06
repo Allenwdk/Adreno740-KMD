@@ -300,7 +300,6 @@ VOID     MsmRemapAllBos(VOID);
 A740_BO *MsmBoAcquire(ULONG Name);
 VOID     MsmBoRelease(A740_BO *Bo);
 PVOID    MsmBoMapKernelVa(A740_BO *Bo);
-ULONG    MsmBoMaxInFlightFence(A740_BO *Bo);
 SIZE_T   MsmShrinkPurge(SIZE_T TargetBytes);
 VOID     MsmGetMemoryStats(PULONG OutBoCount, PULONGLONG OutBoBytes, PULONGLONG OutDontNeedBytes);
 ULONG    MsmReadIovaDwords(ULONGLONG Ttbr0Pa, ULONGLONG Iova, PULONG OutDwords, ULONG MaxDwords);

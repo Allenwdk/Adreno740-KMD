@@ -3152,21 +3152,6 @@ VOID MsmBoRelease(A740_BO *Bo)
     KeReleaseMutex(&g_BoLock, FALSE);
 }
 
-ULONG MsmBoMaxInFlightFence(A740_BO *Bo)
-{
-    ULONG fence = 0u;
-    if (Bo == NULL) {
-        return 0u;
-    }
-    if (KeGetCurrentIrql() != PASSIVE_LEVEL) {
-        return Bo->LastFence;
-    }
-    KeWaitForSingleObject(&g_BoLock, Executive, KernelMode, FALSE, NULL);
-    fence = BoMaxInFlightFenceLocked(Bo);
-    KeReleaseMutex(&g_BoLock, FALSE);
-    return fence;
-}
-
 /* Lazy KernelVa mapping for WDDM scanout/Blt BOs only (avoids burning 1.4+ GB of Kernel System PTEs
  * on pure-GPU textures/shaders/buffers that the kernel never accesses via CPU). */
 PVOID MsmBoMapKernelVa(A740_BO *Bo)
