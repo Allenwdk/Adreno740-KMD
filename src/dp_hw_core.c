@@ -1208,6 +1208,9 @@ void a740_qmp_dp_power_off(const A740_DP_HW_IO *io)
     if (!io) return;
     hw_wr32(io, A740_DP_MMIO_QMP, QMP_V3_DP_PHY_BASE + QSERDES_DP_PHY_PD_CTL,
             DP_PHY_PD_CTL_PSR_PWRDN);
+    /* Return shared QMP Combo PHY mux cleanly to USB3 mode so USB/charging works after DP unplug */
+    hw_wr32(io, A740_DP_MMIO_QMP, QMP_V3_COM_BASE + QPHY_V3_DP_COM_PHY_MODE_CTRL,
+            QMP_DP_COM_USB3_MODE);
 }
 
 void a740_qmp_dp_aux_calibrate(const A740_DP_HW_IO *io, uint32_t step)
@@ -1345,9 +1348,21 @@ void a740_dispcc_disable_dp_clks(const A740_DP_HW_IO *io, uint8_t disable_aux)
         return;
     }
     dispcc_cbcr_disable_wait(io, DISP_CC_MDSS_DPTX0_PIXEL0_CBCR);
+    /* Park shared PIXEL0_RCGR safely onto BI_TCXO (src_sel=0) BEFORE QMP DP PHY PLL powers off
+     * (1:1 Linux clk_rcg2_shared_disable), preventing DISP_CC deadlock on unplug/replug! */
+    hw_wr32(io, A740_DP_MMIO_DISPCC, DISP_CC_MDSS_DPTX0_PIXEL0_RCGR + 0x08U, 0U);
+    hw_wr32(io, A740_DP_MMIO_DISPCC, DISP_CC_MDSS_DPTX0_PIXEL0_RCGR + 0x0CU, 0U);
+    hw_wr32(io, A740_DP_MMIO_DISPCC, DISP_CC_MDSS_DPTX0_PIXEL0_RCGR + 0x10U, 0U);
+    hw_wr32(io, A740_DP_MMIO_DISPCC, DISP_CC_MDSS_DPTX0_PIXEL0_RCGR + 0x04U, 0U);
+    (void)dispcc_rcg_update(io, DISP_CC_MDSS_DPTX0_PIXEL0_RCGR);
+
     dispcc_cbcr_disable(io, DISP_CC_MDSS_DPTX0_CRYPTO_CBCR);
     dispcc_cbcr_disable_wait(io, DISP_CC_MDSS_DPTX0_LINK_INTF_CBCR);
     dispcc_cbcr_disable_wait(io, DISP_CC_MDSS_DPTX0_LINK_CBCR);
+    /* Park shared LINK_RCGR safely onto BI_TCXO (src_sel=0) BEFORE QMP DP PHY PLL powers off */
+    hw_wr32(io, A740_DP_MMIO_DISPCC, DISP_CC_MDSS_DPTX0_LINK_RCGR + 0x04U, 0U);
+    (void)dispcc_rcg_update(io, DISP_CC_MDSS_DPTX0_LINK_RCGR);
+
     if (disable_aux) {
         dispcc_cbcr_disable_wait(io, DISP_CC_MDSS_DPTX0_AUX_CBCR);
     }
@@ -2166,7 +2181,7 @@ int a740_dpu9_dp_setup_pipeline(const A740_DP_HW_IO *io, const A740_DP_TIMING *t
 
     w = timing->h_active;
     h = timing->v_active;
-    dual_lm = (w > DPU9_MAX_MIXER_WIDTH) ? 1 : 0;
+    dual_lm = a740_dpu9_dp_needs_dual_lm(timing);
     left_w = dual_lm ? (w / 2U) : w;
     right_w = dual_lm ? (w - left_w) : 0U;
 
@@ -2296,16 +2311,23 @@ int a740_dpu9_dp_setup_pipeline(const A740_DP_HW_IO *io, const A740_DP_TIMING *t
 
 void a740_dpu9_dp_flip(const A740_DP_HW_IO *io, uint32_t fb_pa_32, uint32_t stride_bytes)
 {
-    a740_dpu9_dp_flip_ex(io, fb_pa_32, stride_bytes, 0U);
+    a740_dpu9_dp_flip_dual(io, fb_pa_32, stride_bytes, 0U, 0);
 }
 
 void a740_dpu9_dp_flip_ex(const A740_DP_HW_IO *io, uint32_t fb_pa_32, uint32_t stride_bytes,
                           uint32_t active_width)
 {
+    a740_dpu9_dp_flip_dual(io, fb_pa_32, stride_bytes, active_width,
+                           (active_width > DPU9_MAX_MIXER_WIDTH) ? 1 : 0);
+}
+
+void a740_dpu9_dp_flip_dual(const A740_DP_HW_IO *io, uint32_t fb_pa_32, uint32_t stride_bytes,
+                            uint32_t active_width, int dual_lm)
+{
     if (!io || fb_pa_32 == 0U || stride_bytes == 0U) return;
     hw_wr32(io, A740_DP_MMIO_MDP, DPU9_SSPP_VIG2_OFFSET + DPU9_SSPP_SRC0_ADDR, fb_pa_32);
     hw_wr32(io, A740_DP_MMIO_MDP, DPU9_SSPP_VIG2_OFFSET + DPU9_SSPP_SRC_YSTRIDE0, stride_bytes);
-    if (active_width > DPU9_MAX_MIXER_WIDTH) {
+    if (dual_lm && active_width >= 2U) {
         uint32_t right_pa = fb_pa_32 + ((active_width / 2U) * 4U);
         hw_wr32(io, A740_DP_MMIO_MDP, DPU9_SSPP_VIG3_OFFSET + DPU9_SSPP_SRC0_ADDR, right_pa);
         hw_wr32(io, A740_DP_MMIO_MDP, DPU9_SSPP_VIG3_OFFSET + DPU9_SSPP_SRC_YSTRIDE0, stride_bytes);

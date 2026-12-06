@@ -329,10 +329,22 @@ int a740_dp_ctrl_on_stream(const A740_DP_HW_IO *io, A740_DP_STATE *st,
                            const A740_DP_TIMING *timing);
 void a740_dp_ctrl_teardown(const A740_DP_HW_IO *io, A740_DP_STATE *st);
 
-/* 5. SM8550 DPU 9.0 INTF_0 Pipeline (VIG2[+VIG3] -> LM2[+LM3] -> PP2[+PP3] -> [MERGE_3D_1] -> INTF_0 -> CTL_2) */
+/* 5. SM8550 DPU 9.0 INTF_0 Pipeline (VIG2[+VIG3] -> LM2[+LM3] -> PP2[+PP3] -> [MERGE_3D_1] -> INTF_0 -> CTL_2)
+ * Split into dual-LM whenever width > max_mixer_width (2560) OR pixel clock > 360 MHz
+ * (e.g. 1920x1080@240Hz = 594 MHz or 2560x1440@144Hz = 583 MHz exceeds single-pipe MDP_CLK!). */
+static inline int a740_dpu9_dp_needs_dual_lm(const A740_DP_TIMING *timing)
+{
+    if (!timing || timing->h_active == 0U || (timing->h_active & 1U) != 0U) {
+        return 0;
+    }
+    return (timing->h_active > DPU9_MAX_MIXER_WIDTH || timing->pixel_clk_khz > 360000U) ? 1 : 0;
+}
+
 int a740_dpu9_dp_setup_pipeline(const A740_DP_HW_IO *io, const A740_DP_TIMING *timing,
                                 uint32_t fb_pa_32, uint32_t stride_bytes);
 void a740_dpu9_dp_flip(const A740_DP_HW_IO *io, uint32_t fb_pa_32, uint32_t stride_bytes);
 void a740_dpu9_dp_flip_ex(const A740_DP_HW_IO *io, uint32_t fb_pa_32, uint32_t stride_bytes,
                           uint32_t active_width);
+void a740_dpu9_dp_flip_dual(const A740_DP_HW_IO *io, uint32_t fb_pa_32, uint32_t stride_bytes,
+                            uint32_t active_width, int dual_lm);
 void a740_dpu9_dp_disable(const A740_DP_HW_IO *io);

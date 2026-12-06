@@ -1006,7 +1006,33 @@ static void test_dpu9_intf0_pipeline(void)
         assert(hw.mdp_target0_writes == 0U);
     }
 
-    printf("[PASS] Test 6: DPU 9.0 INTF_0 (1080p single-LM + 4K60 dual-LM 3DMux + SW_PIX_EXT) + Target 0 isolation\n");
+    /* 1080p@240Hz (594 MHz > 360 MHz single-pipe MDP_CLK) MUST split into Dual-LM (960+960) */
+    {
+        A740_DP_TIMING t240 = { 1920U, 280U, 88U, 44U, 1080U, 45U, 4U, 5U, 594000U, 240U, 1U, 1U };
+        assert(a740_dpu9_dp_needs_dual_lm(&t240) == 1);
+        assert(a740_dpu9_dp_setup_pipeline(&io, &t240, 0xD0000000U, 1920U * 4U) == 0);
+        assert(hw.mdp[(DPU9_SSPP_VIG2_OFFSET + DPU9_SSPP_OUT_SIZE) / 4U] == ((1080U << 16) | 960U));
+        assert(hw.mdp[(DPU9_SSPP_VIG3_OFFSET + DPU9_SSPP_OUT_SIZE) / 4U] == ((1080U << 16) | 960U));
+        assert(hw.mdp[(DPU9_SSPP_VIG3_OFFSET + DPU9_SSPP_SRC0_ADDR) / 4U] == (0xD0000000U + 960U * 4U));
+        assert(hw.mdp[(DPU9_MERGE_3D_1_OFFSET + DPU9_MERGE_3D_MODE) / 4U] == 0x3U);
+        a740_dpu9_dp_flip_dual(&io, 0xD1000000U, 1920U * 4U, 1920U, 1);
+        assert(hw.mdp[(DPU9_SSPP_VIG2_OFFSET + DPU9_SSPP_SRC0_ADDR) / 4U] == 0xD1000000U);
+        assert(hw.mdp[(DPU9_SSPP_VIG3_OFFSET + DPU9_SSPP_SRC0_ADDR) / 4U] == (0xD1000000U + 960U * 4U));
+        assert(hw.mdp[(DPU9_CTL2_OFFSET + DPU9_CTL_FLUSH) / 4U] == ((1U << 2) | (1U << 18)));
+        a740_dpu9_dp_disable(&io);
+        assert(hw.mdp_target0_writes == 0U);
+    }
+
+    /* Verify DISP_CC disable parks PIXEL0_RCGR & LINK_RCGR on BI_TCXO (0) and QMP restores USB3 mode */
+    {
+        a740_dispcc_disable_dp_clks(&io, 0U);
+        assert(hw.dispcc[(DISP_CC_MDSS_DPTX0_PIXEL0_RCGR + 0x04U) / 4U] == 0U);
+        assert(hw.dispcc[(DISP_CC_MDSS_DPTX0_LINK_RCGR + 0x04U) / 4U] == 0U);
+        a740_qmp_dp_power_off(&io);
+        assert(hw.qmp[(QMP_V3_COM_BASE + QPHY_V3_DP_COM_PHY_MODE_CTRL) / 4U] == QMP_DP_COM_USB3_MODE);
+    }
+
+    printf("[PASS] Test 6: DPU 9.0 INTF_0 (1080p single-LM + 4K60/1080p240 dual-LM + RCG park) + Target 0 isolation\n");
 }
 
 static void test_dp_high_hz_edid_cap(void)

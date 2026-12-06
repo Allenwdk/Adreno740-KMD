@@ -394,7 +394,7 @@ static NTSTATUS QueryAdapterInfoInner(const A740_ADAPTER *A, const DXGKARG_QUERY
             c->InternalGpuVirtualAddressRangeEnd = 0;
         }
         if ((SIZE_T)Q->OutputDataSize >= FIELD_OFFSET(DXGK_DRIVERCAPS, MiscCaps) + sizeof(c->MiscCaps)) {
-            c->MiscCaps.IndependentVidPnVSyncControl = 0u;
+            c->MiscCaps.IndependentVidPnVSyncControl = 1u;
         }
         return STATUS_SUCCESS;
     }
@@ -1981,8 +1981,9 @@ static NTSTATUS APIENTRY TgControlInterrupt3(const HANDLE hAdapter, const DXGKAR
                  (ULONG)A->InterruptType, (ULONG)A->CrtcVsyncState, (ULONG)A->VidPnSourceId);
     }
     if (A->InterruptType == DXGK_INTERRUPT_CRTC_VSYNC ||
-        A->InterruptType == DXGK_INTERRUPT_CRTC_VSYNC_WITH_MULTIPLANE_OVERLAY) {
-        DispVsyncEnable(A->CrtcVsyncState == DXGK_VSYNC_ENABLE);
+        A->InterruptType == DXGK_INTERRUPT_CRTC_VSYNC_WITH_MULTIPLANE_OVERLAY ||
+        A->InterruptType == DXGK_INTERRUPT_CRTC_VSYNC_WITH_MULTIPLANE_OVERLAY2) {
+        DispVsyncEnableSource(A->VidPnSourceId, A->CrtcVsyncState == DXGK_VSYNC_ENABLE);
     }
     return STATUS_SUCCESS;
 }
@@ -2425,9 +2426,9 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
     d.DxgkDdiCollectDbgInfo = TgCollectDbgInfo;
     d.DxgkDdiQueryCurrentFence = TgQueryCurrentFence;
     d.DxgkDdiControlInterrupt = TgControlInterrupt;
+    /* WDDM 2.7 IndependentVidPnVSyncControl=1 -> expose ControlInterrupt3 alongside ControlInterrupt2 */
     d.DxgkDdiControlInterrupt2 = TgControlInterrupt2;
-    /* IndependentVidPnVSyncControl=0 -> opt out of ControlInterrupt3 per WDDM 2.7 spec so OS uses ControlInterrupt2 cleanly */
-    d.DxgkDdiControlInterrupt3 = NULL;
+    d.DxgkDdiControlInterrupt3 = TgControlInterrupt3;
     d.DxgkDdiValidateSubmitCommand = TgValidateSubmitCommand;
     d.DxgkDdiGetNodeMetadata = TgGetNodeMetadata;
     d.DxgkDdiCancelCommand = TgCancelCommand;

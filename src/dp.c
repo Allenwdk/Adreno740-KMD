@@ -1196,6 +1196,31 @@ static VOID DpProcessAltModeEvent(const A740_DP_ALTMODE_EVENT *ev)
                 notifyHpd = TRUE;
                 notifyState = FALSE;
             }
+        } else {
+            /* Link stayed trained, but Dual-Mode monitors (e.g. 4K160 <-> 1080p320) can change EDID
+             * across a short HPD IRQ: re-read EDID and bounce HPD if the EDID changed! */
+            uint8_t newEdid[256];
+            uint32_t newLen = 0U;
+            RtlZeroMemory(newEdid, sizeof(newEdid));
+            if (a740_dp_edid_read(&io, newEdid, sizeof(newEdid), &newLen) == 0 && newLen >= 128U) {
+                if (newLen != g_DpState.edid_len ||
+                    RtlCompareMemory(newEdid, g_DpState.edid, newLen) != newLen) {
+                    RtlCopyMemory(g_DpState.edid, newEdid, newLen);
+                    g_DpState.edid_len = newLen;
+                    (void)a740_dp_parse_edid_audio(g_DpState.edid, newLen, &g_DpState.audio_caps);
+                    g_DpState.supported_mode_count = a740_dp_build_supported_modes(
+                        g_DpState.edid, g_DpState.edid_len,
+                        g_DpState.active_link_rate, g_DpState.active_lanes,
+                        g_DpState.supported_modes, A740_DP_MAX_MODES);
+                    g_DpState.active_timing = g_DpState.supported_modes[0];
+                    notifyHpd = TRUE;
+                    notifyState = TRUE;
+                    LogPrint("dp: short HPD IRQ -> EDID changed (%uB modes=%u pref=%ux%u@%uHz), bouncing HPD\n",
+                             newLen, g_DpState.supported_mode_count,
+                             g_DpState.active_timing.h_active, g_DpState.active_timing.v_active,
+                             g_DpState.active_timing.refresh_hz);
+                }
+            }
         }
     } else {
         /* Connected DP Alt-Mode bring-up (INTF_0 already quiesced above!) */
