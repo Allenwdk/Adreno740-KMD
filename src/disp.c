@@ -774,7 +774,7 @@ static BOOLEAN VsyncNotifyRoutine(PVOID Ctx)
     return TRUE;
 }
 
-static LONGLONG DispComputeNextVsyncDelay100ns(LONG Hz)
+static LONGLONG DispComputeNextVsyncDelay100ns(LONG Hz, BOOLEAN InitialSnap)
 {
     LONGLONG basePeriod = (Hz >= 100) ? 83333LL : 166667LL; /* exact 120.000 Hz / 60.000 Hz */
 
@@ -786,14 +786,31 @@ static LONGLONG DispComputeNextVsyncDelay100ns(LONG Hz)
         if (vtotal > vAct && vtotal <= 6000u) {
             ULONG curLine = MmioR32(g_MdpVa, DPU_INTF1_OFFSET + DPU_INTF_LINE_COUNT_REG);
             if (curLine < vtotal) {
-                ULONG linesRem = (curLine < vAct) ? (vAct - curLine) : (vtotal - curLine + vAct);
-                if (linesRem < (vtotal / 8u)) {
-                    linesRem += vtotal;
+                /* Lock software VSync to line 120 inside VBP (hardware VSync edge & CTL_FLUSH
+                 * latch occur at line 0; active scanout starts at line 140). Firing ~0.45 ms
+                 * after line 0 keeps curLine > 0 even under +/-0.35 ms OS timer jitter while
+                 * still completing before active scanout, and the continuous signed phase loop
+                 * eliminates the discontinuous vtotal/8 cliff stutter. */
+                const ULONG targetLine = 120u;
+                if (InitialSnap) {
+                    ULONG linesRem = (curLine < targetLine)
+                                   ? (targetLine - curLine)
+                                   : (vtotal - curLine + targetLine);
+                    if (linesRem < (vtotal / 4u)) {
+                        linesRem += vtotal;
+                    }
+                    return ((LONGLONG)linesRem * basePeriod) / (LONGLONG)vtotal;
                 }
-                LONGLONG delay = ((LONGLONG)linesRem * basePeriod) / (LONGLONG)vtotal;
-                if (delay < (basePeriod / 2LL)) delay = basePeriod / 2LL;
-                if (delay > ((basePeriod * 3LL) / 2LL)) delay = (basePeriod * 3LL) / 2LL;
-                return delay;
+                LONG errLines = (LONG)curLine - (LONG)targetLine;
+                LONG halfV = (LONG)(vtotal / 2u);
+                if (errLines > halfV) errLines -= (LONG)vtotal;
+                if (errLines < -halfV) errLines += (LONG)vtotal;
+                LONGLONG err100ns = ((LONGLONG)errLines * basePeriod) / (LONGLONG)vtotal;
+                LONGLONG corr = err100ns / 2LL; /* smooth K=0.5 proportional phase lock */
+                LONGLONG maxCorr = basePeriod / 12LL; /* +/-8.3% max slew */
+                if (corr > maxCorr) corr = maxCorr;
+                if (corr < -maxCorr) corr = -maxCorr;
+                return basePeriod - corr;
             }
         }
     }
@@ -820,7 +837,7 @@ static VOID VsyncTimerCb(PEX_TIMER Timer, PVOID Ctx)
     if (g_DispStarted && g_VsyncTimer != NULL && InterlockedCompareExchange(&g_VsyncEnabled, 0, 0) != 0) {
         EXT_SET_PARAMETERS params;
         LONG hz = InterlockedCompareExchange(&g_TargetHz, 0, 0);
-        LONGLONG delay100ns = DispComputeNextVsyncDelay100ns(hz);
+        LONGLONG delay100ns = DispComputeNextVsyncDelay100ns(hz, FALSE);
         ExInitializeSetTimerParameters(&params);
         params.NoWakeTolerance = 0;
         (void)ExSetTimer(g_VsyncTimer, -delay100ns, 0, &params);
@@ -1233,7 +1250,7 @@ VOID DispVsyncEnable(BOOLEAN Enable)
         if (Enable) {
             EXT_SET_PARAMETERS params;
             LONG hz = InterlockedCompareExchange(&g_TargetHz, 0, 0);
-            LONGLONG delay100ns = DispComputeNextVsyncDelay100ns(hz);
+            LONGLONG delay100ns = DispComputeNextVsyncDelay100ns(hz, TRUE);
             ExInitializeSetTimerParameters(&params);
             params.NoWakeTolerance = 0;
             (void)ExSetTimer(g_VsyncTimer, -delay100ns, 0, &params);
@@ -3127,8 +3144,10 @@ NTSTATUS DispGetScanLine(DXGKARG_GETSCANLINE *A)
         UINT vAct = g_PostInfo.Height ? g_PostInfo.Height : SHENG_FB_HEIGHT;
         ULONG curLine = MmioR32(g_MdpVa, DPU_INTF1_OFFSET + DPU_INTF_LINE_COUNT_REG);
         if (curLine < g_IntfVtotal) {
-            A->InVerticalBlank = (curLine >= vAct) ? TRUE : FALSE;
-            A->ScanLine = (curLine < vAct) ? curLine : 0u;
+            const ULONG vStart = 140u;
+            BOOLEAN inVb = (curLine < vStart || curLine >= (vStart + vAct)) ? TRUE : FALSE;
+            A->InVerticalBlank = inVb;
+            A->ScanLine = inVb ? 0u : (curLine - vStart);
             return STATUS_SUCCESS;
         }
     }
