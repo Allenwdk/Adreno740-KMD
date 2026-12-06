@@ -3538,15 +3538,13 @@ NTSTATUS DispCommitVidPn(PDXGKRNL_INTERFACE Dxgk, const DXGKARG_COMMITVIDPN *A)
 
     /* Update live topology mapping (supports PC-only, Second-only, Extend, and Clone!) */
     InterlockedExchange(&g_PostCommitDiag, 10);
-    {
-        LONG oldT0 = InterlockedExchange(&g_Tgt0SrcId, hasTgt0 ? tgt0Src : -1);
-        LONG oldT1 = InterlockedExchange(&g_Tgt1SrcId, hasTgt1 ? tgt1Src : -1);
-        if (oldT0 != (hasTgt0 ? tgt0Src : -1) || oldT1 != (hasTgt1 ? tgt1Src : -1)) {
-            KIRQL vsIrql;
-            KeAcquireSpinLock(&g_VsyncLock, &vsIrql);
-            DispVsyncRecomputeLocked(TRUE);
-            KeReleaseSpinLock(&g_VsyncLock, vsIrql);
-        }
+    LONG prevTgt0Src = InterlockedExchange(&g_Tgt0SrcId, hasTgt0 ? tgt0Src : -1);
+    LONG prevTgt1Src = InterlockedExchange(&g_Tgt1SrcId, hasTgt1 ? tgt1Src : -1);
+    if (prevTgt0Src != (hasTgt0 ? tgt0Src : -1) || prevTgt1Src != (hasTgt1 ? tgt1Src : -1)) {
+        KIRQL vsIrql;
+        KeAcquireSpinLock(&g_VsyncLock, &vsIrql);
+        DispVsyncRecomputeLocked(TRUE);
+        KeReleaseSpinLock(&g_VsyncLock, vsIrql);
     }
     if (srcW[0] > 0u && srcH[0] > 0u) {
         InterlockedExchange(&g_SrcWidth[0], (LONG)srcW[0]);
@@ -3614,6 +3612,49 @@ NTSTATUS DispCommitVidPn(PDXGKRNL_INTERFACE Dxgk, const DXGKARG_COMMITVIDPN *A)
         if (kick) {
             DispKickScanout();
         }
+    }
+
+    /* Target 0 (Internal Dual-DSI Panel): blank framebuffer & power off KTZ8866 backlight when
+     * removed from active topology (e.g. "Second screen only") or powered off; restore when back! */
+    if (!hasTgt0 || A->Flags.PathPoweredOff) {
+        if (prevTgt0Src >= 0 || InterlockedCompareExchange(&g_AppliedDbv, 0, 0) != 0) {
+            InterlockedExchange(&g_DisplayBlank, 1);
+            InterlockedExchange(&g_TargetDbv, 0);
+            if (KeGetCurrentIrql() == PASSIVE_LEVEL) {
+                if (g_ScanLockInit && g_FbVa != NULL && g_FbBytes > 0u) {
+                    KeWaitForSingleObject(&g_ScanLock, Executive, KernelMode, FALSE, NULL);
+                    g_FlipAlloc = NULL;
+                    DispRevertToSplashFb();
+                    RtlZeroMemory(g_FbVa, g_FbBytes);
+                    g_ShadowDirty = TRUE;
+                    KeReleaseMutex(&g_ScanLock, FALSE);
+                }
+                if (DispHwSetDbv(0u)) {
+                    InterlockedExchange(&g_AppliedDbv, 0);
+                }
+                LogPrint("disp: CommitVidPn Target 0 OFF (hasTgt0=%u pwrOff=%u) -> FB blanked & backlight=0\n",
+                         hasTgt0 ? 1u : 0u, A->Flags.PathPoweredOff);
+            } else if (g_BrightThread != NULL) {
+                KeSetEvent(&g_BrightKick, IO_NO_INCREMENT, FALSE);
+            }
+        }
+    } else if (prevTgt0Src < 0 || InterlockedCompareExchange(&g_AppliedDbv, 0, 0) == 0) {
+        LONG pct = InterlockedCompareExchange(&g_BrightnessPct, 0, 0);
+        if (pct < 0) pct = 0;
+        if (pct > 100) pct = 100;
+        USHORT dbv = g_PctToDbv[pct];
+        InterlockedExchange(&g_DisplayBlank, 0);
+        InterlockedExchange(&g_TargetDbv, (LONG)dbv);
+        g_ShadowDirty = TRUE;
+        if (KeGetCurrentIrql() == PASSIVE_LEVEL) {
+            if (DispHwSetDbv(dbv)) {
+                InterlockedExchange(&g_AppliedDbv, (LONG)dbv);
+            }
+            LogPrint("disp: CommitVidPn Target 0 ON -> restored backlight pct=%ld dbv=0x%03x\n", pct, dbv);
+        } else if (g_BrightThread != NULL) {
+            KeSetEvent(&g_BrightKick, IO_NO_INCREMENT, FALSE);
+        }
+        DispKickScanout();
     }
 
     /* Target 1 (External DisplayPort): start/reconfigure or tear down DPU9 INTF_0 + DP video */
