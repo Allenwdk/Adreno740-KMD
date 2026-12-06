@@ -1131,6 +1131,44 @@ static VOID VsyncTimerCb(PEX_TIMER Timer, PVOID Ctx)
 
 static volatile LONG g_DispLowPower = 0;
 static PVOID g_DispPowerCbReg = NULL;
+/* Shared internal-panel / external-DP state broadcast -> NovatekTouch (\Callback\WinShengPanelState):
+ * bits [31:24] = 0x50 ('P') magic, bit 0 = internal panel ON, bit 1 = external DP active.
+ * Enables NovatekTouch to switch seamlessly into 12.4" Windows Precision Touchpad mode during Second-screen-only! */
+#define WINSHENG_PANEL_STATE_MAGIC  0x50u
+#define WINSHENG_PANEL_STATE_PACK(_panelOn, _dpOn) \
+    (((ULONG)WINSHENG_PANEL_STATE_MAGIC << 24) | ((_panelOn) ? 1u : 0u) | ((_dpOn) ? 2u : 0u))
+static PCALLBACK_OBJECT g_PanelStateCbObj = NULL;
+static PCALLBACK_OBJECT g_PanelStateReqObj = NULL;
+static PVOID            g_PanelStateReqReg = NULL;
+static volatile LONG    g_LastPanelStatePacked = 0;
+
+static VOID DispPublishPanelState(BOOLEAN Force)
+{
+    LONG t0Src = InterlockedCompareExchange(&g_Tgt0SrcId, 0, 0);
+    LONG t1Src = InterlockedCompareExchange(&g_Tgt1SrcId, 0, 0);
+    BOOLEAN tgt0InTopo = (BOOLEAN)(t0Src >= 0);
+    BOOLEAN dpLive     = (BOOLEAN)(t1Src >= 0 && InterlockedCompareExchange(&g_DpActive, 0, 0) != 0);
+    BOOLEAN panelOn    = (BOOLEAN)(tgt0InTopo && InterlockedCompareExchange(&g_DisplayBlank, 0, 0) == 0);
+    /* STRICT: bit 1 (Precision Touchpad trigger) is ONLY set in Second-screen-only (!tgt0InTopo && dpLive) —
+     * NEVER in PC-only, Extend, Clone, or sleep! */
+    BOOLEAN secondOnly = (BOOLEAN)(!tgt0InTopo && dpLive);
+    ULONG packed = WINSHENG_PANEL_STATE_PACK(panelOn, secondOnly);
+    LONG prev = InterlockedExchange(&g_LastPanelStatePacked, (LONG)packed);
+    if ((Force || (ULONG)prev != packed) && g_PanelStateCbObj != NULL) {
+        ExNotifyCallback(g_PanelStateCbObj, (PVOID)(ULONG_PTR)packed, NULL);
+        LogPrint("disp: PanelState -> panelOn=%u secondOnly=%u (t0=%ld t1=%ld dpAct=%ld packed=0x%08x)\n",
+                 panelOn ? 1u : 0u, secondOnly ? 1u : 0u, t0Src, t1Src,
+                 InterlockedCompareExchange(&g_DpActive, 0, 0), packed);
+    }
+}
+
+static VOID DispPanelStateReqCb(PVOID CallbackContext, PVOID Argument1, PVOID Argument2)
+{
+    UNREFERENCED_PARAMETER(CallbackContext);
+    UNREFERENCED_PARAMETER(Argument1);
+    UNREFERENCED_PARAMETER(Argument2);
+    DispPublishPanelState(TRUE);
+}
 /* GUID_CONSOLE_DISPLAY_STATE = {6fe69556-704a-47a0-8f24-c28d936fda47} */
 static const GUID kDispGuidConsoleDisplayState = {
     0x6fe69556u, 0x704au, 0x47a0u,
@@ -1400,6 +1438,19 @@ NTSTATUS DispStart(PDXGKRNL_INTERFACE Dxgk)
             NULL, &kDispGuidConsoleDisplayState, DispConsoleDisplayCb, NULL, &g_DispPowerCbReg);
         LogPrint("disp: PoRegisterPowerSettingCallback(CONSOLE_DISPLAY_STATE) -> 0x%08x\n", pst);
     }
+    if (g_PanelStateCbObj == NULL) {
+        UNICODE_STRING pubName, reqName;
+        OBJECT_ATTRIBUTES oa;
+        RtlInitUnicodeString(&pubName, L"\\Callback\\WinShengPanelState");
+        InitializeObjectAttributes(&oa, &pubName, OBJ_CASE_INSENSITIVE | OBJ_PERMANENT, NULL, NULL);
+        (void)ExCreateCallback(&g_PanelStateCbObj, &oa, TRUE, TRUE);
+        RtlInitUnicodeString(&reqName, L"\\Callback\\WinShengPanelStateReq");
+        InitializeObjectAttributes(&oa, &reqName, OBJ_CASE_INSENSITIVE | OBJ_PERMANENT, NULL, NULL);
+        if (NT_SUCCESS(ExCreateCallback(&g_PanelStateReqObj, &oa, TRUE, TRUE)) && g_PanelStateReqObj != NULL) {
+            g_PanelStateReqReg = ExRegisterCallback(g_PanelStateReqObj, DispPanelStateReqCb, NULL);
+        }
+        DispPublishPanelState(TRUE);
+    }
 
     LogPrint("disp: started %ux%u @ %uHz (fb=0x%llx->%p shadow=%p bytes=%llu hiResVsync=1 scanThread=%u brightAsync=1 dp=target1)\n",
              g_PostInfo.Width, g_PostInfo.Height,
@@ -1421,6 +1472,18 @@ VOID DispStop(VOID)
     if (g_DispPowerCbReg != NULL) {
         (void)PoUnregisterPowerSettingCallback(g_DispPowerCbReg);
         g_DispPowerCbReg = NULL;
+    }
+    if (g_PanelStateReqReg != NULL) {
+        ExUnregisterCallback(g_PanelStateReqReg);
+        g_PanelStateReqReg = NULL;
+    }
+    if (g_PanelStateReqObj != NULL) {
+        ObDereferenceObject(g_PanelStateReqObj);
+        g_PanelStateReqObj = NULL;
+    }
+    if (g_PanelStateCbObj != NULL) {
+        ObDereferenceObject(g_PanelStateCbObj);
+        g_PanelStateCbObj = NULL;
     }
     /* MUST stop DPU9 INTF_0 (VIG2->LM2->PP2->CTL2) and let 1 frame drain BEFORE DpStop()
      * gates DISP_CC DPTX0 pixel/link clocks, otherwise MDSS hangs on gated INTF_0! */
@@ -2588,6 +2651,7 @@ VOID DispDpQuiescePipelineBeforeClockGate(VOID)
     KeReleaseMutex(&g_ScanLock, FALSE);
     if (wasActive) {
         LARGE_INTEGER dt;
+        DispPublishPanelState(FALSE);
         dt.QuadPart = -250000LL; /* 25 ms (> 1 full frame at 60 Hz) */
         KeDelayExecutionThread(KernelMode, FALSE, &dt);
     }
@@ -3115,6 +3179,7 @@ NTSTATUS DispSetPowerState(ULONG Uid, DEVICE_POWER_STATE Ps)
             }
         }
     }
+    DispPublishPanelState(FALSE);
     return STATUS_SUCCESS;
 }
 
@@ -3676,6 +3741,7 @@ NTSTATUS DispCommitVidPn(PDXGKRNL_INTERFACE Dxgk, const DXGKARG_COMMITVIDPN *A)
         }
     }
 
+    DispPublishPanelState(FALSE);
     return STATUS_SUCCESS;
 }
 
