@@ -596,11 +596,19 @@ static BOOLEAN DpGeniI2cReadReg(volatile UCHAR *Se, UCHAR Addr, UCHAR Reg, UCHAR
     return TRUE;
 }
 
+#ifdef ADRENO_TARGET_UKE
+#define DISP_CC_DPTX0_AUX_CBCR 0x8058u /* SM7675 dispcc-pineapple.c */
+#else
+#define DISP_CC_DPTX0_AUX_CBCR 0x805Cu /* SM8550 dispcc-sm8550.c */
+#endif
+
 VOID DpInitAndProbe(VOID)
 {
     PHYSICAL_ADDRESS pa;
+#ifndef ADRENO_TARGET_UKE
     volatile UCHAR *gcc = NULL;
     volatile UCHAR *se0 = NULL;
+#endif
     volatile UCHAR *cc  = NULL;
     volatile UCHAR *dp  = NULL;
 
@@ -609,6 +617,7 @@ VOID DpInitAndProbe(VOID)
         return;
     }
 
+#ifndef ADRENO_TARGET_UKE
     /* 1. Probe Parade PS5169 Type-C DP Alt-Mode Retimer on QUP1 SE0 (0x00A80000) @ 0x28 */
     pa.QuadPart = 0x00100000LL;
     gcc = (volatile UCHAR *)MmMapIoSpaceEx(pa, 0x60000u, PAGE_READWRITE | PAGE_NOCACHE);
@@ -641,6 +650,7 @@ VOID DpInitAndProbe(VOID)
         }
         MmUnmapIoSpace((PVOID)gcc, 0x60000u);
     }
+#endif
 
     /* 2. Strictly clock-gated probe of SM8550 DP Controller (0x0AE90000) via DISP_CC (0x0AF00000).
      * Per Linux dispcc-sm8550.c / dp_ctrl.c, DP AHB + AUX + HPD only require MDSS GDSC + AHB + DPTX0_AUX
@@ -648,10 +658,10 @@ VOID DpInitAndProbe(VOID)
     pa.QuadPart = 0x0AF00000LL;
     cc = (volatile UCHAR *)MmMapIoSpaceEx(pa, 0x10000u, PAGE_READWRITE | PAGE_NOCACHE);
     if (cc != NULL) {
-        ULONG gdscr  = DpRd32(cc, 0x9000u);  /* DISP_CC_MDSS_CORE_GDSCR */
-        ULONG ahb    = DpRd32(cc, 0x80A4u);  /* DISP_CC_MDSS_AHB_CBCR */
-        ULONG dpAux  = DpRd32(cc, 0x805Cu);  /* DISP_CC_MDSS_DPTX0_AUX_CLK_CBCR */
-        ULONG dpLink = DpRd32(cc, 0x8040u);  /* DISP_CC_MDSS_DPTX0_LINK_CLK_CBCR */
+        ULONG gdscr  = DpRd32(cc, 0x9000u);                /* DISP_CC_MDSS_CORE_GDSCR */
+        ULONG ahb    = DpRd32(cc, 0x80A4u);                /* DISP_CC_MDSS_AHB_CBCR */
+        ULONG dpAux  = DpRd32(cc, DISP_CC_DPTX0_AUX_CBCR); /* DISP_CC_MDSS_DPTX0_AUX_CLK_CBCR */
+        ULONG dpLink = DpRd32(cc, 0x8040u);                /* DISP_CC_MDSS_DPTX0_LINK_CLK_CBCR */
         /* STRICTLY read-only clock gate: NEVER force-enable DPTX0_AUX_CLK_CBCR or read 0x0AE90000
          * when DPTX0_LINK_CLK is gated (SM8550 mdss_dp0 AHB hangs the NoC without PHY/LINK clocks!). */
         if ((gdscr & 0x80000007u) == 0x80000000u &&
@@ -688,10 +698,10 @@ static BOOLEAN DpVerifyDispCcClocksLive(BOOLEAN RequireLinkBranch)
     pa.QuadPart = 0x0AF00000LL;
     cc = (volatile UCHAR *)MmMapIoSpaceEx(pa, 0x10000u, PAGE_READWRITE | PAGE_NOCACHE);
     if (cc != NULL) {
-        ULONG gdscr  = DpRd32(cc, 0x9000u);  /* DISP_CC_MDSS_CORE_GDSCR */
-        ULONG ahb    = DpRd32(cc, 0x80A4u);  /* DISP_CC_MDSS_AHB_CBCR */
-        ULONG dpAux  = DpRd32(cc, 0x805Cu);  /* DISP_CC_MDSS_DPTX0_AUX_CLK_CBCR */
-        ULONG dpLink = DpRd32(cc, 0x8040u);  /* DISP_CC_MDSS_DPTX0_LINK_CLK_CBCR */
+        ULONG gdscr  = DpRd32(cc, 0x9000u);                /* DISP_CC_MDSS_CORE_GDSCR */
+        ULONG ahb    = DpRd32(cc, 0x80A4u);                /* DISP_CC_MDSS_AHB_CBCR */
+        ULONG dpAux  = DpRd32(cc, DISP_CC_DPTX0_AUX_CBCR); /* DISP_CC_MDSS_DPTX0_AUX_CLK_CBCR */
+        ULONG dpLink = DpRd32(cc, 0x8040u);                /* DISP_CC_MDSS_DPTX0_LINK_CLK_CBCR */
         BOOLEAN linkOk = RequireLinkBranch
             ? ((dpLink & 0x80000001u) == 1u)
             : TRUE;

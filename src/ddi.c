@@ -215,13 +215,8 @@ static NTSTATUS TgStartDevice(const PVOID Ctx, PDXGK_START_INFO StartInfo, PDXGK
         *NumSources = 0;
         *NumChildren = 0;
     } else {
-#ifdef ADRENO_TARGET_UKE
-        *NumSources = 1;
-        *NumChildren = 1;
-#else
         *NumSources = 2;
         *NumChildren = 2;
-#endif
     }
     a->Started = TRUE;
 #ifdef ADRENO_TARGET_UKE
@@ -1180,7 +1175,7 @@ static NTSTATUS APIENTRY TgDescribeAllocation(const HANDLE hAdapter, DXGKARG_DES
     A->Format = al->Desc.format != 0 ? (D3DDDIFORMAT)al->Desc.format : D3DDDIFMT_X8R8G8B8;
     A->MultisampleMethod.NumSamples = 0;
     A->MultisampleMethod.NumQualityLevels = 0;
-    A->RefreshRate.Numerator = 120;
+    A->RefreshRate.Numerator = DispGetCurrentRefreshHz();
     A->RefreshRate.Denominator = 1;
     A->PrivateDriverFormatAttribute = 0;
     A->Rotation = D3DDDI_ROTATION_IDENTITY;

@@ -14,7 +14,11 @@
 #define A740_NR_RINGS            4u
 #define A740_MAX_SUBMITQUEUES    1024u
 #define A740_PREEMPT_MAGIC       0xAE399D6Eu /* Exact Linux A6XX_PREEMPT_RECORD_MAGIC */
+#ifdef ADRENO_TARGET_UKE
+#define A740_PREEMPT_RECORD_SIZE (2196u * 1024u) /* Exact Linux/UniXNU A732 gen7_11_0 (0x225000 = 549 pages) */
+#else
 #define A740_PREEMPT_RECORD_SIZE (4192u * 1024u) /* Exact Linux a7xx_catalog.c A740 (0x43050a01) */
+#endif
 #define A740_PREEMPT_SMMU_SIZE   4096u
 #define A740_SMMU_INFO_MAGIC     0x241350D5u /* Exact Linux GEN7_CP_SMMU_INFO_MAGIC */
 #define A740_RB_CNTL_DEFAULT     0x0000020Cu /* 32 KiB ring (8192 dwords), RPTR_WR_EN=1, BUFSZ=12 */

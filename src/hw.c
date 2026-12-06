@@ -2819,10 +2819,7 @@ static BOOLEAN HwStartLocked(VOID)
     g_PwrupVa     = g_SysPoolVa + (33u * PAGE_SIZE) / 4u;
     g_PostambleVa = g_SysPoolVa + (35u * PAGE_SIZE) / 4u;
 
-    /* Allocate 4 x 4192 KiB (1048 pages each) real hardware preemption records (non-contiguous MDLs) */
-#ifdef ADRENO_TARGET_UKE
-    BOOLEAN preemptAllocOk = FALSE;
-#else
+    /* Allocate 4 real hardware preemption records (non-contiguous MDLs: 4192 KiB A740 / 2196 KiB A732) */
     BOOLEAN preemptAllocOk = TRUE;
     for (ULONG r = 0; r < A740_NR_RINGS; r++) {
         PHYSICAL_ADDRESS lo = { 0 }, hi, skip = { 0 };
@@ -2841,7 +2838,6 @@ static BOOLEAN HwStartLocked(VOID)
         }
         RtlZeroMemory(g_PreemptRecVa[r], A740_PREEMPT_RECORD_SIZE);
     }
-#endif
 
     /* Mainline arm-smmu-qcom.c: try Split TTBR1 (kernel global) + TTBR0 (per-process) first */
     g_SplitPagetables = TRUE;
