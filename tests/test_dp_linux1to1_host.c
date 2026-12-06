@@ -898,6 +898,14 @@ static void test_dpu9_intf0_pipeline(void)
     assert(hw.mdp[(DPU9_CTL2_OFFSET + DPU9_CTL_INTF_ACTIVE) / 4U] == 1U);
     assert(hw.mdp[(DPU9_CTL2_OFFSET + DPU9_CTL_START) / 4U] == 1U);
 
+    /* Verify SW_PIX_EXT (non-zero REQ_PIXELS!) & SM8550 QoS LUT on VIG2 */
+    assert(hw.mdp[(DPU9_SSPP_VIG2_OFFSET + DPU9_SSPP_SW_PIX_EXT_C0_REQ_PIXELS) / 4U] == ((1080U << 16) | 1920U));
+    assert(hw.mdp[(DPU9_SSPP_VIG2_OFFSET + DPU9_SSPP_SW_PIX_EXT_C1C2_REQ_PIXELS) / 4U] == ((1080U << 16) | 1920U));
+    assert(hw.mdp[(DPU9_SSPP_VIG2_OFFSET + DPU9_SSPP_SW_PIX_EXT_C3_REQ_PIXELS) / 4U] == ((1080U << 16) | 1920U));
+    assert(hw.mdp[(DPU9_SSPP_VIG2_OFFSET + DPU9_SSPP_DANGER_LUT) / 4U] == 0x0003FFFFU);
+    assert(hw.mdp[(DPU9_SSPP_VIG2_OFFSET + DPU9_SSPP_QOS_CTRL) / 4U] == 0x00000001U);
+    assert(hw.mdp[(DPU9_MERGE_3D_1_OFFSET + DPU9_MERGE_3D_MODE) / 4U] == 0U); /* single LM */
+
     /* Flip VIG2 */
     a740_dpu9_dp_flip(&io, 0xA1000000U, 7680U);
     assert(hw.mdp[(DPU9_SSPP_VIG2_OFFSET + DPU9_SSPP_SRC0_ADDR) / 4U] == 0xA1000000U);
@@ -910,7 +918,56 @@ static void test_dpu9_intf0_pipeline(void)
     assert(hw.mdp[(DPU9_CTL2_OFFSET + DPU9_CTL_INTF_ACTIVE) / 4U] == 0U);
     assert(hw.mdp_target0_writes == 0U);
 
-    printf("[PASS] Test 6: DPU 9.0 INTF_0 (VIG2->LM2->PP2->CTL2) + Target 0 zero-touch isolation\n");
+    /* 4K60 Dual-LM 3DMux split (w=3840 > DPU9_MAX_MIXER_WIDTH=2560):
+     * VIG2(1920x2160) -> LM2 -> PP2 + VIG3(1920x2160) -> LM3 -> PP3 -> MERGE_3D_1 -> INTF_0 -> CTL_2 */
+    {
+        A740_DP_TIMING t4k = {
+            3840U, 560U, 176U, 88U,
+            2160U, 90U,  8U,   10U,
+            594000U, 60U, 1U, 1U
+        };
+        mock_hw_init(&hw, &io);
+        assert(a740_dpu9_dp_setup_pipeline(&io, &t4k, 0xB0000000U, 3840U * 4U) == 0);
+        assert(hw.mdp_target0_writes == 0U);
+
+        /* Left half VIG2 + LM2 */
+        assert(hw.mdp[(DPU9_SSPP_VIG2_OFFSET + DPU9_SSPP_SRC0_ADDR) / 4U] == 0xB0000000U);
+        assert(hw.mdp[(DPU9_SSPP_VIG2_OFFSET + DPU9_SSPP_OUT_SIZE) / 4U] == ((2160U << 16) | 1920U));
+        assert(hw.mdp[(DPU9_SSPP_VIG2_OFFSET + DPU9_SSPP_SW_PIX_EXT_C0_REQ_PIXELS) / 4U] == ((2160U << 16) | 1920U));
+        assert(hw.mdp[(DPU9_LM2_OFFSET + DPU9_LM_OUT_SIZE) / 4U] == ((2160U << 16) | 1920U));
+        assert(hw.mdp[(DPU9_LM2_OFFSET + DPU9_LM_OP_MODE) / 4U] == 0U);
+
+        /* Right half VIG3 + LM3 (PA offset = 1920 * 4 = 7680) */
+        assert(hw.mdp[(DPU9_SSPP_VIG3_OFFSET + DPU9_SSPP_SRC0_ADDR) / 4U] == (0xB0000000U + 1920U * 4U));
+        assert(hw.mdp[(DPU9_SSPP_VIG3_OFFSET + DPU9_SSPP_OUT_SIZE) / 4U] == ((2160U << 16) | 1920U));
+        assert(hw.mdp[(DPU9_SSPP_VIG3_OFFSET + DPU9_SSPP_SW_PIX_EXT_C0_REQ_PIXELS) / 4U] == ((2160U << 16) | 1920U));
+        assert(hw.mdp[(DPU9_LM3_OFFSET + DPU9_LM_OUT_SIZE) / 4U] == ((2160U << 16) | 1920U));
+        assert(hw.mdp[(DPU9_LM3_OFFSET + DPU9_LM_OP_MODE) / 4U] == (1U << 31)); /* SPLIT_LEFT_RIGHT */
+
+        /* MERGE_3D_1 + CTL_2 dual-LM routing */
+        assert(hw.mdp[(DPU9_MERGE_3D_1_OFFSET + DPU9_MERGE_3D_MODE) / 4U] == 0x3U); /* BLEND_3D_H_ROW_INT */
+        assert(hw.mdp[(DPU9_CTL2_OFFSET + DPU9_CTL_MERGE_3D_ACTIVE) / 4U] == (1U << 1));
+        assert(hw.mdp[(DPU9_CTL2_OFFSET + DPU9_CTL_FETCH_PIPE_ACTIVE) / 4U] == ((1U << 18) | (1U << 19)));
+        assert(hw.mdp[(DPU9_CTL2_OFFSET + DPU9_CTL_LAYER_LM2) / 4U] == ((1U << 24) | (1U << 6)));
+        assert(hw.mdp[(DPU9_CTL2_OFFSET + DPU9_CTL_LAYER_LM3) / 4U] == ((1U << 24) | (1U << 26)));
+
+        /* Flip 4K dual-LM (updates BOTH VIG2 and VIG3 + flushes bits 2 & 18) */
+        a740_dpu9_dp_flip_ex(&io, 0xC0000000U, 3840U * 4U, 3840U);
+        assert(hw.mdp[(DPU9_SSPP_VIG2_OFFSET + DPU9_SSPP_SRC0_ADDR) / 4U] == 0xC0000000U);
+        assert(hw.mdp[(DPU9_SSPP_VIG3_OFFSET + DPU9_SSPP_SRC0_ADDR) / 4U] == (0xC0000000U + 1920U * 4U));
+        assert(hw.mdp[(DPU9_CTL2_OFFSET + DPU9_CTL_FLUSH) / 4U] == ((1U << 2) | (1U << 18)));
+        assert(hw.mdp_target0_writes == 0U);
+
+        /* Clean disable tears down MERGE_3D_1 + LM3 + VIG3 + INTF_0 */
+        a740_dpu9_dp_disable(&io);
+        assert(hw.mdp[(DPU9_MERGE_3D_1_OFFSET + DPU9_MERGE_3D_MODE) / 4U] == 0U);
+        assert(hw.mdp[(DPU9_CTL2_OFFSET + DPU9_CTL_MERGE_3D_ACTIVE) / 4U] == 0U);
+        assert(hw.mdp[(DPU9_CTL2_OFFSET + DPU9_CTL_LAYER_LM3) / 4U] == 0U);
+        assert(hw.mdp[(DPU9_LM3_OFFSET + DPU9_LM_OP_MODE) / 4U] == 0U);
+        assert(hw.mdp_target0_writes == 0U);
+    }
+
+    printf("[PASS] Test 6: DPU 9.0 INTF_0 (1080p single-LM + 4K60 dual-LM 3DMux + SW_PIX_EXT) + Target 0 isolation\n");
 }
 
 int main(void)
