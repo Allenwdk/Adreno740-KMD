@@ -65,27 +65,27 @@ static inline int a740_rot_is_portrait(uint32_t vppr)
 
 /*
  * Determine which source mode orientations are cofunctional with PathRot.
+ * Per Microsoft WDDM KMDOD (bdd_dmm.cxx) and WDDM 1.2+ Smooth Rotation spec,
+ * VidPN source modes stay in native panel dimensions (3048x2032) across all
+ * path rotations (0/90/180/270) while dxgkrnl/Win32 exposes rotated 2032x3048
+ * modes automatically via RotationSupport.{Identity,Rotate90,Rotate180,Rotate270}.
  */
 static inline uint32_t a740_rot_source_mode_mask(uint32_t path_rot)
 {
-    if (!a740_rot_is_pinned(path_rot)) {
-        return A740_SRC_MODE_BOTH;
-    }
-    return a740_rot_is_portrait(path_rot) ? A740_SRC_MODE_PORTRAIT : A740_SRC_MODE_LANDSCAPE;
+    (void)path_rot;
+    return A740_SRC_MODE_LANDSCAPE;
 }
 
 /*
  * Determine which RotationSupport flags are cofunctional with a (possibly pinned) source mode.
+ * Always advertise all 4 rotations (0/90/180/270) for native panel source modes per bdd_dmm.cxx.
  */
 static inline uint32_t a740_rot_support_mask(int has_pinned_src, uint32_t src_w, uint32_t src_h)
 {
-    if (!has_pinned_src || src_w == 0u || src_h == 0u) {
-        return A740_ROT_SUP_ALL;
-    }
-    if (src_w < src_h) {
-        return (A740_ROT_SUP_90 | A740_ROT_SUP_270);
-    }
-    return (A740_ROT_SUP_IDENTITY | A740_ROT_SUP_180);
+    (void)has_pinned_src;
+    (void)src_w;
+    (void)src_h;
+    return A740_ROT_SUP_ALL;
 }
 
 /*

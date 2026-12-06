@@ -2655,11 +2655,17 @@ NTSTATUS DispCommitVidPn(PDXGKRNL_INTERFACE Dxgk, const DXGKARG_COMMITVIDPN *A)
             LogPrint("disp: CommitVidPn rotation %ld -> %u\n", prevRot, tgt0Rot);
         }
     }
-    LogPrint("disp: CommitVidPn src=%u prim=%p pwr=(%u,%u) tgt0=%u(hz=%u rot=%u) tgt1=%u(%ux%u@%u)\n",
-             A->AffectedVidPnSourceId, A->hPrimaryAllocation,
-             A->Flags.PathPowerTransition, A->Flags.PathPoweredOff,
-             hasTgt0 ? 1u : 0u, hz, tgt0Rot, hasTgt1 ? 1u : 0u,
-             dpTiming.h_active, dpTiming.v_active, dpTiming.refresh_hz);
+    {
+        A740_ALLOCATION *primAl = (A740_ALLOCATION *)A->hPrimaryAllocation;
+        LogPrint("disp: CommitVidPn src=%u prim=%p(%ux%u p=%u) pwr=(%u,%u) tgt0=%u(hz=%u rot=%u) tgt1=%u(%ux%u@%u)\n",
+                 A->AffectedVidPnSourceId, A->hPrimaryAllocation,
+                 primAl ? primAl->Desc.width : 0u,
+                 primAl ? primAl->Desc.height : 0u,
+                 primAl ? primAl->Desc.pitch : 0u,
+                 A->Flags.PathPowerTransition, A->Flags.PathPoweredOff,
+                 hasTgt0 ? 1u : 0u, hz, tgt0Rot, hasTgt1 ? 1u : 0u,
+                 dpTiming.h_active, dpTiming.v_active, dpTiming.refresh_hz);
+    }
 
     if (hasTgt0 && (hz == 60u || hz == 120u)) {
         LONG prev = InterlockedExchange(&g_TargetHz, (LONG)hz);

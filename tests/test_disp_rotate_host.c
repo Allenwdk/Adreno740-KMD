@@ -31,18 +31,18 @@ static void test_enum_and_cofunc(void)
     assert(a740_rot_normalize(7u) == A740_ROT_180);
     assert(a740_rot_normalize(8u) == A740_ROT_270);
 
-    /* Cofunctional source mode masks */
-    assert(a740_rot_source_mode_mask(A740_ROT_UNPINNED) == A740_SRC_MODE_BOTH);
-    assert(a740_rot_source_mode_mask(A740_ROT_UNINITIALIZED) == A740_SRC_MODE_BOTH);
+    /* Cofunctional source mode masks (bdd_dmm.cxx: native landscape source mode across all rotations) */
+    assert(a740_rot_source_mode_mask(A740_ROT_UNPINNED) == A740_SRC_MODE_LANDSCAPE);
+    assert(a740_rot_source_mode_mask(A740_ROT_UNINITIALIZED) == A740_SRC_MODE_LANDSCAPE);
     assert(a740_rot_source_mode_mask(A740_ROT_IDENTITY) == A740_SRC_MODE_LANDSCAPE);
     assert(a740_rot_source_mode_mask(A740_ROT_180) == A740_SRC_MODE_LANDSCAPE);
-    assert(a740_rot_source_mode_mask(A740_ROT_90) == A740_SRC_MODE_PORTRAIT);
-    assert(a740_rot_source_mode_mask(A740_ROT_270) == A740_SRC_MODE_PORTRAIT);
+    assert(a740_rot_source_mode_mask(A740_ROT_90) == A740_SRC_MODE_LANDSCAPE);
+    assert(a740_rot_source_mode_mask(A740_ROT_270) == A740_SRC_MODE_LANDSCAPE);
 
-    /* Cofunctional rotation support masks */
+    /* Cofunctional rotation support masks (all 4 rotations cofunctional with native panel mode) */
     assert(a740_rot_support_mask(0, 0, 0) == A740_ROT_SUP_ALL);
-    assert(a740_rot_support_mask(1, 3048, 2032) == (A740_ROT_SUP_IDENTITY | A740_ROT_SUP_180));
-    assert(a740_rot_support_mask(1, 2032, 3048) == (A740_ROT_SUP_90 | A740_ROT_SUP_270));
+    assert(a740_rot_support_mask(1, 3048, 2032) == A740_ROT_SUP_ALL);
+    assert(a740_rot_support_mask(1, 2032, 3048) == A740_ROT_SUP_ALL);
 
     /* Pre-rotated vs unrotated detection */
     assert(a740_rot_needs_sw_transform(A740_ROT_IDENTITY, 3048, 2032, 3048, 2032) == 0u);
