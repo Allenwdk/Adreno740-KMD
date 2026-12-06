@@ -92,9 +92,11 @@ static inline uint32_t a740_rot_support_mask(int has_pinned_src, uint32_t src_w,
  * Decide whether KMD must apply software pixel rotation before scanning out to the
  * native landscape panel framebuffer (panel_w x panel_h, e.g. 3048x2032).
  *
- * Returns 0 if no rotation is needed (either IDENTITY, or DWM already pre-rotated
- * a 90/270 desktop into a panel_w x panel_h landscape primary surface).
- * Otherwise returns A740_ROT_90 / A740_ROT_180 / A740_ROT_270.
+ * Under WDDM 1.2+ SupportSmoothRotation with DWM active, DWM pre-rotates all
+ * 90/180/270 orientations into the native landscape primary (panel_w x panel_h),
+ * allowing all 4 orientations to use zero-copy 120 Hz DPU9 direct flip without
+ * double-rotating. Software 32x32 tiled rotation is engaged only when a non-DWM
+ * unrotated portrait primary (e.g. 2032x3048) arrives.
  */
 static inline uint32_t a740_rot_needs_sw_transform(
     uint32_t active_rot,
@@ -108,16 +110,10 @@ static inline uint32_t a740_rot_needs_sw_transform(
     if (r == A740_ROT_IDENTITY) {
         return 0u;
     }
-    if (r == A740_ROT_90 || r == A740_ROT_270) {
-        /* If primary dimensions already match native landscape panel (and panel is non-square),
-         * DWM pre-rotated into panel orientation: scan out directly without double-rotating. */
-        if (panel_w != panel_h && src_w == panel_w && src_h == panel_h) {
-            return 0u;
-        }
-        return r;
+    if (src_w == panel_w && src_h == panel_h) {
+        return 0u;
     }
-    /* A740_ROT_180 */
-    return A740_ROT_180;
+    return r;
 }
 
 static inline uint32_t a740_rot_map_pixel(

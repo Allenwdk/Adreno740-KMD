@@ -48,10 +48,10 @@ static void test_enum_and_cofunc(void)
     assert(a740_rot_needs_sw_transform(A740_ROT_IDENTITY, 3048, 2032, 3048, 2032) == 0u);
     assert(a740_rot_needs_sw_transform(A740_ROT_90, 2032, 3048, 3048, 2032) == A740_ROT_90);
     assert(a740_rot_needs_sw_transform(A740_ROT_270, 2032, 3048, 3048, 2032) == A740_ROT_270);
-    /* DWM pre-rotated into panel landscape dimensions -> zero-copy direct flip */
+    /* DWM pre-rotated into panel landscape dimensions -> zero-copy direct flip for all 4 angles */
     assert(a740_rot_needs_sw_transform(A740_ROT_90, 3048, 2032, 3048, 2032) == 0u);
+    assert(a740_rot_needs_sw_transform(A740_ROT_180, 3048, 2032, 3048, 2032) == 0u);
     assert(a740_rot_needs_sw_transform(A740_ROT_270, 3048, 2032, 3048, 2032) == 0u);
-    assert(a740_rot_needs_sw_transform(A740_ROT_180, 3048, 2032, 3048, 2032) == A740_ROT_180);
 }
 
 static void test_rot_exact(uint32_t fb_w, uint32_t fb_h, uint32_t rot)
