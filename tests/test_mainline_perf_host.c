@@ -4,6 +4,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include "../src/a740_sched.h"
+#include "../mdp_scanout.h"
 
 /* Minimal doubly-linked list matching Windows LIST_ENTRY for ASan/UBSan verification */
 typedef struct _HLIST {
@@ -31,31 +32,40 @@ static void hl_remove(HLIST *e) {
 #define HRECORD(ptr, type, field) ((type *)((char *)(ptr) - __builtin_offsetof(type, field)))
 
 static void test_dcvs_wake_boost_policy(void) {
+    /* Verify responsive 120 Hz DCVS tuning constants */
+    assert(A740_DEVFREQ_POLL_MS == 20u);
+    assert(A740_INACTIVE_PERIOD_MS == 600u);
+    assert(A740_DFSO_UPTHRESHOLD == 28ULL);
+    assert(A740_DFSO_DOWNDIFFERENTIAL == 10ULL);
+    assert(A740_DCVS_WAKE_BOOST_OPP_IDX == 4u);
+    assert(A740_DCVS_WAKE_BOOST_MS == 120u);
+    assert(A740_ASID_TABLE_SIZE == 1280u);
+
     /* Deep idle (gpu_inactive=1) always boosts regardless of OPP or gap */
-    assert(A740DcvsShouldWakeBoost(1, 0u, 0ULL, 50u) == 1);
-    assert(A740DcvsShouldWakeBoost(1, 5u, 0ULL, 50u) == 1);
-    assert(A740DcvsShouldWakeBoost(1, 9u, 0ULL, 50u) == 1);
+    assert(A740DcvsShouldWakeBoost(1, 0u, 0ULL, A740_DEVFREQ_POLL_MS) == 1);
+    assert(A740DcvsShouldWakeBoost(1, 5u, 0ULL, A740_DEVFREQ_POLL_MS) == 1);
+    assert(A740DcvsShouldWakeBoost(1, 9u, 0ULL, A740_DEVFREQ_POLL_MS) == 1);
 
-    /* Active GPU at low OPP (< 4, i.e. 220..401 MHz) after idle gap >= poll_ms (50 ms):
-     * e.g., desktop blinking cursor prevented 250ms deep-idle, then user drags Mica window -> BOOST! */
-    assert(A740DcvsShouldWakeBoost(0, 0u, 50ULL, 50u) == 1);
-    assert(A740DcvsShouldWakeBoost(0, 1u, 120ULL, 50u) == 1);
-    assert(A740DcvsShouldWakeBoost(0, 3u, 60ULL, 50u) == 1);
+    /* Active GPU at low OPP (< 4, i.e. 220..401 MHz) after idle gap >= poll_ms (20 ms):
+     * e.g., desktop blinking cursor prevented 600ms deep-idle, then user drags Mica window -> BOOST! */
+    assert(A740DcvsShouldWakeBoost(0, 0u, 20ULL, A740_DEVFREQ_POLL_MS) == 1);
+    assert(A740DcvsShouldWakeBoost(0, 1u, 120ULL, A740_DEVFREQ_POLL_MS) == 1);
+    assert(A740DcvsShouldWakeBoost(0, 3u, 25ULL, A740_DEVFREQ_POLL_MS) == 1);
 
-    /* Continuous 120 Hz frames (8 ms gap < 50 ms poll_ms) at low OPP -> NO spurious wake-boost */
-    assert(A740DcvsShouldWakeBoost(0, 0u, 8ULL, 50u) == 0);
-    assert(A740DcvsShouldWakeBoost(0, 2u, 49ULL, 50u) == 0);
+    /* Continuous 120 Hz frames (8 ms gap < 20 ms poll_ms) at low OPP -> NO spurious wake-boost */
+    assert(A740DcvsShouldWakeBoost(0, 0u, 8ULL, A740_DEVFREQ_POLL_MS) == 0);
+    assert(A740DcvsShouldWakeBoost(0, 2u, 19ULL, A740_DEVFREQ_POLL_MS) == 0);
 
     /* Already at mid-high OPP (>= 4, >= 475 MHz) -> NO redundant wake-boost */
-    assert(A740DcvsShouldWakeBoost(0, 4u, 200ULL, 50u) == 0);
-    assert(A740DcvsShouldWakeBoost(0, 9u, 200ULL, 50u) == 0);
+    assert(A740DcvsShouldWakeBoost(0, 4u, 200ULL, A740_DEVFREQ_POLL_MS) == 0);
+    assert(A740DcvsShouldWakeBoost(0, 9u, 200ULL, A740_DEVFREQ_POLL_MS) == 0);
 
     /* Zero poll_ms guard */
     assert(A740DcvsShouldWakeBoost(0, 0u, 100ULL, 0u) == 0);
 
-    /* 2x boost frequency floor check (SM8550 OPPs: 220/315/350/401/475/540/600/650/680 MHz) */
+    /* 2x boost frequency floor check (OPP4 = 475 MHz floor) */
     assert(A740DcvsWakeBoostMinHz(220000000ULL, 475000000ULL) == 475000000ULL);
-    assert(A740DcvsWakeBoostMinHz(315000000ULL, 475000000ULL) == 630000000ULL);
+    assert(A740DcvsWakeBoostMinHz(295000000ULL, 475000000ULL) == 590000000ULL);
     assert(A740DcvsWakeBoostMinHz(401000000ULL, 475000000ULL) == 802000000ULL);
     assert(A740DcvsWakeBoostMinHz(0ULL, 475000000ULL) == 475000000ULL);
 
@@ -418,12 +428,105 @@ static void test_sm8550_llcc_activation(void) {
     printf("[PASS] test_sm8550_llcc_activation\n");
 }
 
+static void test_gmu_bw_tbl_vote_x_and_acd(void) {
+    /* 1. Verify BCM_TCS_CMD bitfield packing & 14-bit saturation (mainline tcs.h) */
+    assert(A740BcmTcsCmd(1, 0, 0u, 0u) == 0x40000000u);
+    assert(A740BcmTcsCmd(1, 1, 0u, 8u) == 0x60000008u);
+    assert(A740BcmTcsCmd(1, 1, 0x3FFFu, 0x3FFFu) == 0x6FFFFFFFu);
+    assert(A740BcmTcsCmd(1, 1, 0x5555u, 0x5555u) == 0x6FFFFFFFu); /* clamped, never overflows into VALID/COMMIT */
+    assert(A740BcmTcsCmd(0, 1, 123u, 456u) == (0x20000000u | (123u << 14) | 456u));
+
+    /* 2. Verify all 10 SM8550 DDR BW levels populate BOTH vote_x (AB) & vote_y (IB) on A740 */
+    static const uint32_t kBwKbps[10] = {
+        0u, 2136718u, 3000000u, 6074218u, 6671875u,
+        8171875u, 10687500u, 12449218u, 14398437u, 16500000u
+    };
+    static const uint32_t kExpVote[10] = {
+        0u, 2034u, 2857u, 5784u, 6354u, 7782u, 10178u, 11856u, 13712u, 15714u
+    };
+    for (uint32_t i = 0u; i < 10u; i++) {
+        uint32_t cmds[3];
+        A740BuildDdrBwEntry(kBwKbps[i], 1050000u, 16u, 0u, 1050000u, 4u, 1u, 2u, cmds);
+        if (i == 0u) {
+            assert(cmds[0] == 0x40000000u && cmds[1] == 0x40000000u && cmds[2] == 0x40000000u);
+        } else {
+            uint32_t expShMc = 0x60000000u | (kExpVote[i] << 14) | kExpVote[i];
+            assert(cmds[0] == expShMc);
+            assert(cmds[1] == expShMc);
+            assert(((cmds[0] >> 14) & 0x3FFFu) == kExpVote[i]); /* vote_x populated */
+            assert((cmds[0] & 0x3FFFu) == kExpVote[i]);         /* vote_y populated */
+            /* ACV perfmode=BIT(3) ONLY on level 9 (16500000 kBps) */
+            assert(cmds[2] == ((i == 9u) ? 0x60000008u : 0x60000000u));
+        }
+    }
+
+    /* 3. Verify independent SH0 vs MC0 buswidth scaling when cmd_db reports different aux ratios */
+    {
+        uint32_t cmds[3];
+        /* SH0: width=8/buswidth=16 (0.5x), MC0: width=4/buswidth=4 (1.0x), same VCD on SH0/MC0 -> commit0=0 */
+        A740BuildDdrBwEntry(6074218u, 1050000u, 8u, 5u, 1050000u, 4u, 5u, 6u, cmds);
+        assert((cmds[0] & A740_BCM_TCS_COMMIT_BIT) == 0u);
+        assert((cmds[1] & A740_BCM_TCS_COMMIT_BIT) != 0u);
+        assert(((cmds[0] >> 14) & 0x3FFFu) == 2892u && (cmds[0] & 0x3FFFu) == 2892u);
+        assert(((cmds[1] >> 14) & 0x3FFFu) == 5784u && (cmds[1] & 0x3FFFu) == 5784u);
+    }
+
+    /* 4. Verify mainline sm8550.dtsi HFI_H2F_MSG_ACD (msg 7) & HFI_FEATURE_ACD (12) payload */
+    assert(A740_HFI_H2F_MSG_ACD == 7u);
+    assert(A740_HFI_H2F_MSG_FEATURE_CTRL == 11u);
+    assert(A740_HFI_FEATURE_ACD == 12u);
+    {
+        uint32_t pay[A740_HFI_ACD_PAYLOAD_DWORDS];
+        A740BuildSm8550AcdPayload(pay);
+        assert(pay[0] == 1u);          /* version */
+        assert(pay[1] == 0x000003FCu); /* enable_by_level: PERF_TBL bits 2..9 */
+        assert(pay[2] == 1u);          /* stride */
+        assert(pay[3] == 8u);          /* num_levels */
+        assert(pay[4]  == 0xC02F5FFDu); /* 220 MHz */
+        assert(pay[5]  == 0xE02D5FFDu); /* 295 MHz */
+        assert(pay[6]  == 0xE02B5FFDu); /* 348 MHz */
+        assert(pay[7]  == 0xC02A5FFDu); /* 401 MHz */
+        assert(pay[8]  == 0xE0285FFDu); /* 475 MHz */
+        assert(pay[9]  == 0xE0285FFDu); /* 550 MHz */
+        assert(pay[10] == 0xA82F5FFDu); /* 615 MHz */
+        assert(pay[11] == 0x882E5FFDu); /* 680 MHz */
+        for (uint32_t i = 12u; i < A740_HFI_ACD_PAYLOAD_DWORDS; i++) {
+            assert(pay[i] == 0u);
+        }
+    }
+
+    printf("[PASS] test_gmu_bw_tbl_vote_x_and_acd\n");
+}
+
+static void test_dpu9_sspp_unpack_pattern(void) {
+    /* Mainline dpu_hw_sspp.c:32 SSPP_SRC_UNPACK_PATTERN == 0x34 */
+    assert(DPU_SSPP_SRC_UNPACK_PATTERN == 0x0034u);
+    /* C0_G_Y=0, C1_B_Cb=1, C2_R_Cr=2, C3_ALPHA=3 */
+    assert(DPU_SSPP_UNPACK_BGRA == 0x03020001u); /* [B,G,R,A] */
+    assert(DPU_SSPP_UNPACK_RGBA == 0x03010002u); /* [R,G,B,A] */
+
+    /* RGBA (32) and RGBX (33) swap R and B while preserving G (byte 1) and A (byte 3) */
+    assert(mdp_sspp_unpack_for_format(32u, 0x03020001u) == 0x03010002u);
+    assert(mdp_sspp_unpack_for_format(33u, 0x03020001u) == 0x03010002u);
+
+    /* BGRA (21) / BGRX (22) / default (0) restore ABL's original unpack register verbatim */
+    assert(mdp_sspp_unpack_for_format(21u, 0x03020001u) == 0x03020001u);
+    assert(mdp_sspp_unpack_for_format(22u, 0x03020001u) == 0x03020001u);
+    assert(mdp_sspp_unpack_for_format(0u,  0x03020001u) == 0x03020001u);
+    assert(mdp_sspp_unpack_for_format(21u, 0x00020001u) == 0x00020001u); /* preserves custom ABL orig */
+    assert(mdp_sspp_unpack_for_format(21u, 0u)          == 0x03020001u); /* fallback if orig=0 */
+
+    printf("[PASS] test_dpu9_sspp_unpack_pattern\n");
+}
+
 int main(void) {
     test_dcvs_wake_boost_policy();
     test_map_hash_bucket_distribution();
     test_bo_own_and_map_hash_lifecycle();
     test_submit_phase2b_coalesce_edge_cases();
     test_sm8550_llcc_activation();
-    printf("ALL 5 mainline_perf + LLCC HOST SUITES PASSED!\n");
+    test_gmu_bw_tbl_vote_x_and_acd();
+    test_dpu9_sspp_unpack_pattern();
+    printf("ALL 7 mainline_perf + LLCC + GMU BW/ACD + SSPP HOST SUITES PASSED!\n");
     return 0;
 }

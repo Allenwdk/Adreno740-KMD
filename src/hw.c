@@ -415,6 +415,39 @@ static PVOID AllocContig36(SIZE_T bytes, PULONGLONG paOut)
     return va;
 }
 
+/* Coherent WBWA cached <36-bit page-table allocator for SM8550 SMMU CB0 (TCR=0xB5193519 ISH WBWA).
+ * Eliminates uncached DRAM page-table writes during BO map/unmap & VM_BIND; callers issue DmbSy()
+ * before publishing PTEs or issuing TLBI. */
+static PVOID AllocContig36Cached(SIZE_T bytes, PULONGLONG paOut)
+{
+    PHYSICAL_ADDRESS lo, hi, bound;
+    PVOID va;
+    ULONGLONG pa;
+
+    lo.QuadPart = 0;
+    hi.QuadPart = A740_SMMU_PA_LIMIT;
+    bound.QuadPart = 0;
+    va = MmAllocateContiguousMemorySpecifyCache(bytes, lo, hi, bound, MmCached);
+    if (va == NULL) {
+        return NULL;
+    }
+    pa = (ULONGLONG)MmGetPhysicalAddress(va).QuadPart;
+    if ((pa & (PAGE_SIZE - 1)) != 0 || pa + bytes > (1ULL << 36)) {
+        MmFreeContiguousMemorySpecifyCache(va, bytes, MmCached);
+        return NULL;
+    }
+    RtlZeroMemory(va, bytes);
+    *paOut = pa;
+    return va;
+}
+
+static VOID FreeContig36Cached(PVOID va, SIZE_T bytes)
+{
+    if (va != NULL) {
+        MmFreeContiguousMemorySpecifyCache(va, bytes, MmCached);
+    }
+}
+
 /* PM4 helpers */
 static ULONG Pm4Parity(ULONG v)
 {
@@ -557,6 +590,56 @@ static BOOLEAN CmdDbLookupArc(PCSTR name, CMD_DB_ARC *out)
                         if (idx > 0 && out->Vlvls[idx - 1] != 0 && aux[idx] == 0) break;
                         out->NumVlvls = idx + 1;
                     }
+                }
+                return TRUE;
+            }
+        }
+    }
+    return FALSE;
+}
+
+typedef struct {
+    ULONG  Addr;
+    ULONG  Unit;
+    USHORT Width;
+    UCHAR  Vcd;
+} CMD_DB_BCM;
+
+/* Mainline drivers/soc/qcom/cmd-db.c + a6xx_gmu.c struct bcm_db lookup */
+static BOOLEAN CmdDbLookupBcm(PCSTR name, CMD_DB_BCM *out)
+{
+    RtlZeroMemory(out, sizeof(*out));
+    if (g_CmdDb == NULL || g_CmdDb[4] != 0xDB || g_CmdDb[5] != 0x30 ||
+        g_CmdDb[6] != 0x03 || g_CmdDb[7] != 0x0C) {
+        return FALSE;
+    }
+    SIZE_T nlen = strlen(name);
+    if (nlen > 8) nlen = 8;
+    for (ULONG i = 0; i < 8u; i++) {
+        const volatile UCHAR *r = g_CmdDb + 8u + 16u * i;
+        USHORT slv = *(const volatile USHORT *)(r + 0);
+        USHORT hOff = *(const volatile USHORT *)(r + 2);
+        USHORT dOff = *(const volatile USHORT *)(r + 4);
+        USHORT cnt = *(const volatile USHORT *)(r + 6);
+        if (slv == 0) break;
+        if (144u + hOff + 24u * cnt > SZ_CMD_DB) continue;
+        const volatile UCHAR *e = g_CmdDb + 144u + hOff;
+        for (ULONG j = 0; j < cnt; j++, e += 24u) {
+            BOOLEAN m = TRUE;
+            for (ULONG k = 0; k < 8u; k++) {
+                UCHAR c = (k < nlen) ? (UCHAR)name[k] : 0;
+                if (e[k] != c) { m = FALSE; break; }
+            }
+            if (m) {
+                out->Addr = *(const volatile ULONG *)(e + 16);
+                USHORT alen = *(const volatile USHORT *)(e + 20);
+                USHORT aoff = *(const volatile USHORT *)(e + 22);
+                ULONG absOff = 144u + dOff + aoff;
+                if (alen >= 8u && absOff + 8u <= SZ_CMD_DB) {
+                    const volatile UCHAR *aux = g_CmdDb + absOff;
+                    out->Unit  = *(const volatile ULONG *)(aux + 0);
+                    out->Width = *(const volatile USHORT *)(aux + 4);
+                    out->Vcd   = *(const volatile UCHAR *)(aux + 6);
                 }
                 return TRUE;
             }
@@ -928,10 +1011,10 @@ static VOID Cb0TlbInvalidateAsid(USHORT Asid)
     KeReleaseMutex(&g_TlbLock, FALSE);
 }
 
-static VOID AsUnmapRangeLocked(A740_AS *As, ULONGLONG Va, SIZE_T Pages, BOOLEAN FlushTlb);
+static BOOLEAN AsUnmapRangeLocked(A740_AS *As, ULONGLONG Va, SIZE_T Pages, BOOLEAN FlushTlb);
 
-static BOOLEAN AsMapRangeLocked(A740_AS *As, ULONGLONG Va, const PFN_NUMBER *Pfns, ULONGLONG ContigPa,
-                                SIZE_T Pages, ULONGLONG Attr)
+static BOOLEAN AsMapRangeLockedEx(A740_AS *As, ULONGLONG Va, const PFN_NUMBER *Pfns, ULONGLONG ContigPa,
+                                  SIZE_T Pages, ULONGLONG Attr, BOOLEAN FlushTlb, PBOOLEAN OutNeedFlush)
 {
     BOOLEAN overwrote = FALSE;
     SIZE_T newlyMapped = 0;
@@ -944,20 +1027,20 @@ static BOOLEAN AsMapRangeLocked(A740_AS *As, ULONGLONG Va, const PFN_NUMBER *Pfn
         ULONG l3i = (ULONG)((cur >> 12) & 0x1FFu);
 
         if (l1i >= A740_AS_L1_SLOTS || pa + PAGE_SIZE > (1ULL << 36)) {
-            if (p > 0) AsUnmapRangeLocked(As, Va, p, TRUE);
+            if (p > 0) (void)AsUnmapRangeLocked(As, Va, p, TRUE);
             return FALSE;
         }
         A740_L2_TABLE *t2 = As->L2[l1i];
         if (t2 == NULL) {
             t2 = (A740_L2_TABLE *)ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(A740_L2_TABLE), A740_POOL_TAG);
             if (t2 == NULL) {
-                if (p > 0) AsUnmapRangeLocked(As, Va, p, TRUE);
+                if (p > 0) (void)AsUnmapRangeLocked(As, Va, p, TRUE);
                 return FALSE;
             }
-            t2->Va = (volatile ULONGLONG *)AllocContig36(PAGE_SIZE, &t2->Pa);
+            t2->Va = (volatile ULONGLONG *)AllocContig36Cached(PAGE_SIZE, &t2->Pa);
             if (t2->Va == NULL) {
                 ExFreePoolWithTag(t2, A740_POOL_TAG);
-                if (p > 0) AsUnmapRangeLocked(As, Va, p, TRUE);
+                if (p > 0) (void)AsUnmapRangeLocked(As, Va, p, TRUE);
                 return FALSE;
             }
             DmbSy();
@@ -966,9 +1049,9 @@ static BOOLEAN AsMapRangeLocked(A740_AS *As, ULONGLONG Va, const PFN_NUMBER *Pfn
         }
         if (t2->L3Va[l2i] == NULL) {
             ULONGLONG l3Pa = 0;
-            volatile ULONGLONG *l3 = (volatile ULONGLONG *)AllocContig36(PAGE_SIZE, &l3Pa);
+            volatile ULONGLONG *l3 = (volatile ULONGLONG *)AllocContig36Cached(PAGE_SIZE, &l3Pa);
             if (l3 == NULL) {
-                if (p > 0) AsUnmapRangeLocked(As, Va, p, TRUE);
+                if (p > 0) (void)AsUnmapRangeLocked(As, Va, p, TRUE);
                 return FALSE;
             }
             DmbSy();
@@ -984,16 +1067,25 @@ static BOOLEAN AsMapRangeLocked(A740_AS *As, ULONGLONG Va, const PFN_NUMBER *Pfn
         t2->L3Va[l2i][l3i] = pa | Attr;
     }
     DmbSy(); /* ARMv8 SMMU never caches invalid PTEs (mainline io-pgtable-arm.c:612 wmb()) */
-    if (overwrote) {
+    if (OutNeedFlush != NULL && overwrote) {
+        *OutNeedFlush = TRUE;
+    }
+    if (FlushTlb && overwrote) {
         Cb0TlbInvalidateAsid(As->Asid);
     }
     As->MappedBytes += (ULONGLONG)newlyMapped * PAGE_SIZE;
     return TRUE;
 }
 
+static BOOLEAN AsMapRangeLocked(A740_AS *As, ULONGLONG Va, const PFN_NUMBER *Pfns, ULONGLONG ContigPa,
+                                SIZE_T Pages, ULONGLONG Attr)
+{
+    return AsMapRangeLockedEx(As, Va, Pfns, ContigPa, Pages, Attr, TRUE, NULL);
+}
+
 /* Map a single repeated physical page (e.g. hardware PRR zero page) across [Va, Va + Pages*4K) */
-static BOOLEAN AsMapRepeatPageLocked(A740_AS *As, ULONGLONG Va, ULONGLONG SinglePa,
-                                     SIZE_T Pages, ULONGLONG Attr)
+static BOOLEAN AsMapRepeatPageLockedEx(A740_AS *As, ULONGLONG Va, ULONGLONG SinglePa,
+                                       SIZE_T Pages, ULONGLONG Attr, BOOLEAN FlushTlb, PBOOLEAN OutNeedFlush)
 {
     BOOLEAN overwrote = FALSE;
     SIZE_T newlyMapped = 0;
@@ -1007,20 +1099,20 @@ static BOOLEAN AsMapRepeatPageLocked(A740_AS *As, ULONGLONG Va, ULONGLONG Single
         ULONG l3i = (ULONG)((cur >> 12) & 0x1FFu);
 
         if (l1i >= A740_AS_L1_SLOTS) {
-            if (p > 0) AsUnmapRangeLocked(As, Va, p, TRUE);
+            if (p > 0) (void)AsUnmapRangeLocked(As, Va, p, TRUE);
             return FALSE;
         }
         A740_L2_TABLE *t2 = As->L2[l1i];
         if (t2 == NULL) {
             t2 = (A740_L2_TABLE *)ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(A740_L2_TABLE), A740_POOL_TAG);
             if (t2 == NULL) {
-                if (p > 0) AsUnmapRangeLocked(As, Va, p, TRUE);
+                if (p > 0) (void)AsUnmapRangeLocked(As, Va, p, TRUE);
                 return FALSE;
             }
-            t2->Va = (volatile ULONGLONG *)AllocContig36(PAGE_SIZE, &t2->Pa);
+            t2->Va = (volatile ULONGLONG *)AllocContig36Cached(PAGE_SIZE, &t2->Pa);
             if (t2->Va == NULL) {
                 ExFreePoolWithTag(t2, A740_POOL_TAG);
-                if (p > 0) AsUnmapRangeLocked(As, Va, p, TRUE);
+                if (p > 0) (void)AsUnmapRangeLocked(As, Va, p, TRUE);
                 return FALSE;
             }
             DmbSy();
@@ -1029,9 +1121,9 @@ static BOOLEAN AsMapRepeatPageLocked(A740_AS *As, ULONGLONG Va, ULONGLONG Single
         }
         if (t2->L3Va[l2i] == NULL) {
             ULONGLONG l3Pa = 0;
-            volatile ULONGLONG *l3 = (volatile ULONGLONG *)AllocContig36(PAGE_SIZE, &l3Pa);
+            volatile ULONGLONG *l3 = (volatile ULONGLONG *)AllocContig36Cached(PAGE_SIZE, &l3Pa);
             if (l3 == NULL) {
-                if (p > 0) AsUnmapRangeLocked(As, Va, p, TRUE);
+                if (p > 0) (void)AsUnmapRangeLocked(As, Va, p, TRUE);
                 return FALSE;
             }
             DmbSy();
@@ -1047,17 +1139,20 @@ static BOOLEAN AsMapRepeatPageLocked(A740_AS *As, ULONGLONG Va, ULONGLONG Single
         t2->L3Va[l2i][l3i] = SinglePa | Attr;
     }
     DmbSy();
-    if (overwrote) {
+    if (OutNeedFlush != NULL && overwrote) {
+        *OutNeedFlush = TRUE;
+    }
+    if (FlushTlb && overwrote) {
         Cb0TlbInvalidateAsid(As->Asid);
     }
     As->MappedBytes += (ULONGLONG)newlyMapped * PAGE_SIZE;
     return TRUE;
 }
 
-static VOID AsUnmapRangeLocked(A740_AS *As, ULONGLONG Va, SIZE_T Pages, BOOLEAN FlushTlb)
+static BOOLEAN AsUnmapRangeLocked(A740_AS *As, ULONGLONG Va, SIZE_T Pages, BOOLEAN FlushTlb)
 {
     SIZE_T unmapped = 0;
-    if (As == NULL) return;
+    if (As == NULL) return FALSE;
     for (SIZE_T p = 0; p < Pages; p++) {
         ULONGLONG cur = Va + (ULONGLONG)p * PAGE_SIZE;
         ULONG l1i = (ULONG)((cur >> 30) & 0x1FFu);
@@ -1080,6 +1175,7 @@ static VOID AsUnmapRangeLocked(A740_AS *As, ULONGLONG Va, SIZE_T Pages, BOOLEAN 
     } else {
         DmbSy();
     }
+    return (unmapped > 0) ? TRUE : FALSE;
 }
 
 static VOID AsFreeTables(A740_AS *As)
@@ -1090,17 +1186,17 @@ static VOID AsFreeTables(A740_AS *As)
         if (t2 == NULL) continue;
         for (ULONG j = 0; j < 512u; j++) {
             if (t2->L3Va[j] != NULL) {
-                MmFreeContiguousMemorySpecifyCache((PVOID)t2->L3Va[j], PAGE_SIZE, MmNonCached);
+                FreeContig36Cached((PVOID)t2->L3Va[j], PAGE_SIZE);
             }
         }
         if (t2->Va != NULL) {
-            MmFreeContiguousMemorySpecifyCache((PVOID)t2->Va, PAGE_SIZE, MmNonCached);
+            FreeContig36Cached((PVOID)t2->Va, PAGE_SIZE);
         }
         ExFreePoolWithTag(t2, A740_POOL_TAG);
         As->L2[i] = NULL;
     }
     if (As->L1Va != NULL) {
-        MmFreeContiguousMemorySpecifyCache((PVOID)As->L1Va, PAGE_SIZE, MmNonCached);
+        FreeContig36Cached((PVOID)As->L1Va, PAGE_SIZE);
         As->L1Va = NULL;
         As->L1Pa = 0ULL;
     }
@@ -1169,7 +1265,7 @@ A740_AS *HwAsCreate(USHORT Asid, ULONG CtxSeqno)
     as->LastSubmitFence = 0u;
     as->ProcessTag = NULL;
     KeInitializeMutex(&as->Lock, 0);
-    as->L1Va = (volatile ULONGLONG *)AllocContig36(PAGE_SIZE, &as->L1Pa);
+    as->L1Va = (volatile ULONGLONG *)AllocContig36Cached(PAGE_SIZE, &as->L1Pa);
     if (as->L1Va == NULL) {
         ExFreePoolWithTag(as, A740_POOL_TAG);
         return NULL;
@@ -1232,13 +1328,13 @@ A740_AS *HwDefaultAs(VOID)
     return g_DefaultAs;
 }
 
-static volatile LONG g_AsidLastFence[256] = {0};
+static volatile LONG g_AsidLastFence[A740_ASID_TABLE_SIZE] = {0};
 
 ULONGLONG HwAsTtbr0Pa(const A740_AS *As)   { return (As != NULL) ? As->L1Pa : 0ULL; }
 USHORT    HwAsId(const A740_AS *As)        { return (As != NULL) ? As->Asid : 0u; }
 PVOID     HwAsProcessTag(const A740_AS *As){ return (As != NULL) ? As->ProcessTag : NULL; }
 ULONG     HwAsLastFence(const A740_AS *As) { return (As != NULL) ? As->LastSubmitFence : 0u; }
-ULONG     HwAsidLastFence(USHORT Asid)     { return (ULONG)InterlockedCompareExchange(&g_AsidLastFence[Asid & 0xFFu], 0, 0); }
+ULONG     HwAsidLastFence(USHORT Asid)     { return (Asid < A740_ASID_TABLE_SIZE) ? (ULONG)InterlockedCompareExchange(&g_AsidLastFence[Asid], 0, 0) : 0u; }
 
 /* Kernel TTBR1 global 3-level table mapper (L1 slot 0 only, covers SQE/RING/MEMPTRS/PWRUP/PREEMPT) */
 static BOOLEAN KernTtbr1MapLocked(ULONGLONG Off, ULONGLONG ContigPa, SIZE_T Pages, ULONGLONG Attr)
@@ -1254,7 +1350,7 @@ static BOOLEAN KernTtbr1MapLocked(ULONGLONG Off, ULONGLONG ContigPa, SIZE_T Page
         if (g_Cb0KernL2 == NULL) {
             g_Cb0KernL2 = (A740_L2_TABLE *)ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(A740_L2_TABLE), A740_POOL_TAG);
             if (g_Cb0KernL2 == NULL) return FALSE;
-            g_Cb0KernL2->Va = (volatile ULONGLONG *)AllocContig36(PAGE_SIZE, &g_Cb0KernL2->Pa);
+            g_Cb0KernL2->Va = (volatile ULONGLONG *)AllocContig36Cached(PAGE_SIZE, &g_Cb0KernL2->Pa);
             if (g_Cb0KernL2->Va == NULL) {
                 ExFreePoolWithTag(g_Cb0KernL2, A740_POOL_TAG);
                 g_Cb0KernL2 = NULL;
@@ -1265,7 +1361,7 @@ static BOOLEAN KernTtbr1MapLocked(ULONGLONG Off, ULONGLONG ContigPa, SIZE_T Page
         }
         if (g_Cb0KernL2->L3Va[l2i] == NULL) {
             ULONGLONG l3Pa = 0;
-            volatile ULONGLONG *l3 = (volatile ULONGLONG *)AllocContig36(PAGE_SIZE, &l3Pa);
+            volatile ULONGLONG *l3 = (volatile ULONGLONG *)AllocContig36Cached(PAGE_SIZE, &l3Pa);
             if (l3 == NULL) return FALSE;
             DmbSy();
             g_Cb0KernL2->Va[l2i] = l3Pa | 3ULL;
@@ -1293,7 +1389,7 @@ static BOOLEAN KernTtbr1MapMdlLocked(ULONGLONG Off, PMDL Mdl, SIZE_T Pages, ULON
         if (g_Cb0KernL2 == NULL) {
             g_Cb0KernL2 = (A740_L2_TABLE *)ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(A740_L2_TABLE), A740_POOL_TAG);
             if (g_Cb0KernL2 == NULL) return FALSE;
-            g_Cb0KernL2->Va = (volatile ULONGLONG *)AllocContig36(PAGE_SIZE, &g_Cb0KernL2->Pa);
+            g_Cb0KernL2->Va = (volatile ULONGLONG *)AllocContig36Cached(PAGE_SIZE, &g_Cb0KernL2->Pa);
             if (g_Cb0KernL2->Va == NULL) {
                 ExFreePoolWithTag(g_Cb0KernL2, A740_POOL_TAG);
                 g_Cb0KernL2 = NULL;
@@ -1304,7 +1400,7 @@ static BOOLEAN KernTtbr1MapMdlLocked(ULONGLONG Off, PMDL Mdl, SIZE_T Pages, ULON
         }
         if (g_Cb0KernL2->L3Va[l2i] == NULL) {
             ULONGLONG l3Pa = 0;
-            volatile ULONGLONG *l3 = (volatile ULONGLONG *)AllocContig36(PAGE_SIZE, &l3Pa);
+            volatile ULONGLONG *l3 = (volatile ULONGLONG *)AllocContig36Cached(PAGE_SIZE, &l3Pa);
             if (l3 == NULL) return FALSE;
             DmbSy();
             g_Cb0KernL2->Va[l2i] = l3Pa | 3ULL;
@@ -1322,17 +1418,17 @@ static VOID KernTtbr1FreeLocked(VOID)
     if (g_Cb0KernL2 != NULL) {
         for (ULONG j = 0; j < 512u; j++) {
             if (g_Cb0KernL2->L3Va[j] != NULL) {
-                MmFreeContiguousMemorySpecifyCache((PVOID)g_Cb0KernL2->L3Va[j], PAGE_SIZE, MmNonCached);
+                FreeContig36Cached((PVOID)g_Cb0KernL2->L3Va[j], PAGE_SIZE);
             }
         }
         if (g_Cb0KernL2->Va != NULL) {
-            MmFreeContiguousMemorySpecifyCache((PVOID)g_Cb0KernL2->Va, PAGE_SIZE, MmNonCached);
+            FreeContig36Cached((PVOID)g_Cb0KernL2->Va, PAGE_SIZE);
         }
         ExFreePoolWithTag(g_Cb0KernL2, A740_POOL_TAG);
         g_Cb0KernL2 = NULL;
     }
     if (g_Cb0KernL1Va != NULL) {
-        MmFreeContiguousMemorySpecifyCache((PVOID)g_Cb0KernL1Va, PAGE_SIZE, MmNonCached);
+        FreeContig36Cached((PVOID)g_Cb0KernL1Va, PAGE_SIZE);
         g_Cb0KernL1Va = NULL;
         g_Cb0KernL1Pa = 0ULL;
     }
@@ -1650,23 +1746,42 @@ static BOOLEAN BootPowerAndGmuLocked(PUCHAR fwBuf)
         return FALSE;
     }
 
-    /* 5 HFI messages: PERF_TBL, BW_TBL, CORE_START, START, DCVS_VOTE */
+    /* HFI startup sequence (exact mainline a6xx_hfi.c: a6xx_hfi_start):
+     * PERF_TBL -> BW_TBL -> ACD (FEATURE_CTRL + MSG_ACD) -> CORE_START -> START -> DCVS_VOTE */
     {
         static const ULONG kGv[10] = { 0u,3408385u,3408385u,3670530u,3932675u,4194820u,5243653u,8389382u,9438215u,12583944u };
         static const ULONG kGk[10] = { 0u,124800u,220000u,295000u,348000u,401000u,475000u,550000u,615000u,680000u };
         static const ULONG kMv[3]  = { 0u,4194818u,8389379u };
-        static const ULONG kMk[3]  = { 0u,220000u,550000u };
-        /* Exact mainline Linux a6xx_gmu.c:1683-1697 + a7xx_catalog.c A740 ACV perfmode:
-         * ACV perfmode=BIT(3) (0x60000008) is ONLY voted when bw >= perfmode_bw (16500000 kBps,
-         * i.e. kDdr[9] @ 680 MHz). All lower levels kDdr[1..8] MUST vote ACV=0x60000000 (perfmode=0)
-         * so DDR/SH0/MC0 are not pinned to high-power perfmode at idle/low-freq OPPs! */
-        static const ULONG kDdr[10][3] = {
-            {1073741824u,1073741824u,1073741824u},{1610614770u,1610614770u,1610612736u},
-            {1610615593u,1610615593u,1610612736u},{1610618520u,1610618520u,1610612736u},
-            {1610619090u,1610619090u,1610612736u},{1610620518u,1610620518u,1610612736u},
-            {1610622914u,1610622914u,1610612736u},{1610624592u,1610624592u,1610612736u},
-            {1610626448u,1610626448u,1610612736u},{1610628450u,1610628450u,1610612744u},
+        /* Mainline sm8550.dtsi gmu_opp_table: {0, 200000, 500000} kHz */
+        static const ULONG kMk[3]  = { 0u,200000u,500000u };
+        /* Mainline sm8550.dtsi opp-peak-kBps + intermediate steps (kBps -> 14-bit BCM vote_x & vote_y) */
+        static const ULONG kBwKbps[10] = {
+            0u, 2136718u, 3000000u, 6074218u, 6671875u,
+            8171875u, 10687500u, 12449218u, 14398437u, 16500000u
         };
+        CMD_DB_BCM bcmSh0, bcmMc0, bcmAcv;
+        ULONG sh0Addr = 327684u, mc0Addr = 327680u, acvAddr = 327784u;
+        ULONG sh0Unit = 1050000u, mc0Unit = 1050000u;
+        USHORT sh0Width = 16u, mc0Width = 4u;
+        UCHAR sh0Vcd = 0u, mc0Vcd = 1u, acvVcd = 2u;
+        ULONG ddrWaitMask = 0u;
+        BOOLEAN acdEnabled = FALSE;
+
+        if (CmdDbLookupBcm("SH0", &bcmSh0) && bcmSh0.Addr != 0u &&
+            bcmSh0.Unit >= 1000u && bcmSh0.Width >= 1u && bcmSh0.Width <= 64u) {
+            sh0Addr = bcmSh0.Addr; sh0Unit = bcmSh0.Unit; sh0Width = bcmSh0.Width; sh0Vcd = bcmSh0.Vcd;
+        }
+        if (CmdDbLookupBcm("MC0", &bcmMc0) && bcmMc0.Addr != 0u &&
+            bcmMc0.Unit >= 1000u && bcmMc0.Width >= 1u && bcmMc0.Width <= 64u) {
+            mc0Addr = bcmMc0.Addr; mc0Unit = bcmMc0.Unit; mc0Width = bcmMc0.Width; mc0Vcd = bcmMc0.Vcd;
+        }
+        if (CmdDbLookupBcm("ACV", &bcmAcv) && bcmAcv.Addr != 0u) {
+            acvAddr = bcmAcv.Addr; acvVcd = bcmAcv.Vcd;
+        }
+        if (sh0Vcd != mc0Vcd) ddrWaitMask |= (1u << 0);
+        if (mc0Vcd != acvVcd) ddrWaitMask |= (1u << 1);
+        ddrWaitMask |= (1u << 2);
+
         RtlZeroMemory(hfiMsg, sizeof(hfiMsg));
         hfiMsg[0] = 10u; hfiMsg[1] = 3u;
         for (ULONG i = 0; i < 10u; i++) {
@@ -1676,37 +1791,65 @@ static BOOLEAN BootPowerAndGmuLocked(PUCHAR fwBuf)
         if (!HfiSendWait(hfiVa, 1u, 4u, hfiMsg, 58u, "PERF_TBL")) return FALSE;
 
         RtlZeroMemory(hfiMsg, sizeof(hfiMsg));
-        hfiMsg[0] = 10u; hfiMsg[1] = 1u; hfiMsg[2] = 3u; hfiMsg[3] = 1u; hfiMsg[4] = 7u;
+        hfiMsg[0] = 10u; hfiMsg[1] = 1u; hfiMsg[2] = 3u; hfiMsg[3] = 1u; hfiMsg[4] = ddrWaitMask;
         hfiMsg[5] = 327736u; hfiMsg[11] = 1073741824u; hfiMsg[17] = 1610612737u;
-        hfiMsg[23] = 327684u; hfiMsg[24] = 327680u; hfiMsg[25] = 327784u;
+        hfiMsg[23] = sh0Addr; hfiMsg[24] = mc0Addr; hfiMsg[25] = acvAddr;
         for (ULONG i = 0; i < 10u; i++) {
-            hfiMsg[31u + 8u * i + 0u] = kDdr[i][0];
-            hfiMsg[31u + 8u * i + 1u] = kDdr[i][1];
-            hfiMsg[31u + 8u * i + 2u] = kDdr[i][2];
+            uint32_t ddrCmds[3];
+            A740BuildDdrBwEntry(kBwKbps[i],
+                                sh0Unit, sh0Width, sh0Vcd,
+                                mc0Unit, mc0Width, mc0Vcd,
+                                acvVcd, ddrCmds);
+            hfiMsg[31u + 8u * i + 0u] = ddrCmds[0];
+            hfiMsg[31u + 8u * i + 1u] = ddrCmds[1];
+            hfiMsg[31u + 8u * i + 2u] = ddrCmds[2];
         }
         if (!HfiSendWait(hfiVa, 2u, 3u, hfiMsg, 159u, "BW_TBL")) return FALSE;
+
+        /* Mainline a6xx_hfi.c:866-889 a6xx_hfi_enable_acd():
+         * 1. HFI_H2F_FEATURE_CTRL (msg 11) with HFI_FEATURE_ACD (12), enable=1, data=0
+         * 2. HFI_H2F_MSG_ACD (msg 7) with 36-word a6xx_hfi_acd_table payload (sm8550.dtsi OPPs 2..9)
+         * Non-fatal fallback if GMU firmware declines ACD on a host without AOSS QMP notification. */
+        hfiMsg[0] = A740_HFI_FEATURE_ACD; hfiMsg[1] = 1u; hfiMsg[2] = 0u;
+        if (HfiSendWait(hfiVa, 3u, A740_HFI_H2F_MSG_FEATURE_CTRL, hfiMsg, 3u, "FEATURE_ACD")) {
+            uint32_t acdPay[A740_HFI_ACD_PAYLOAD_DWORDS];
+            A740BuildSm8550AcdPayload(acdPay);
+            for (ULONG i = 0u; i < A740_HFI_ACD_PAYLOAD_DWORDS; i++) {
+                hfiMsg[i] = acdPay[i];
+            }
+            if (HfiSendWait(hfiVa, 4u, A740_HFI_H2F_MSG_ACD, hfiMsg, A740_HFI_ACD_PAYLOAD_DWORDS, "ACD_TBL")) {
+                acdEnabled = TRUE;
+            } else {
+                LogPrint("hw: HFI ACD_TBL declined by GMU, continuing without ACD\n");
+            }
+        } else {
+            LogPrint("hw: HFI FEATURE_ACD declined by GMU, continuing without ACD\n");
+        }
+
         hfiMsg[0] = 0u;
-        if (!HfiSendWait(hfiVa, 3u, 14u, hfiMsg, 1u, "CORE_START")) return FALSE;
-        if (!HfiSendWait(hfiVa, 4u, 10u, hfiMsg, 0u, "START")) return FALSE;
+        if (!HfiSendWait(hfiVa, 5u, 14u, hfiMsg, 1u, "CORE_START")) return FALSE;
+        if (!HfiSendWait(hfiVa, 6u, 10u, hfiMsg, 0u, "START")) return FALSE;
         hfiMsg[0] = 1u; hfiMsg[1] = 1u; hfiMsg[2] = 1u;
-        if (!HfiSendWait(hfiVa, 5u, 30u, hfiMsg, 3u, "DCVS_VOTE")) return FALSE;
+        if (!HfiSendWait(hfiVa, 7u, 30u, hfiMsg, 3u, "DCVS_VOTE")) return FALSE;
         hfiMsg[0] = 1u; hfiMsg[1] = 9u; hfiMsg[2] = 9u;
-        if (!HfiSendWait(hfiVa, 6u, 30u, hfiMsg, 3u, "DCVS_VOTE_TURBO")) {
+        if (!HfiSendWait(hfiVa, 8u, 30u, hfiMsg, 3u, "DCVS_VOTE_TURBO")) {
             LogPrint("hw: DCVS_VOTE_TURBO(9,9) failed, keeping initial vote\n");
         }
         /* Mainline Linux a7xx_catalog.c (0x43050a01 Adreno 740): ADRENO_QUIRK_IFPC is NOT set.
          * Power savings use HWCG (a740_hwcg) + devfreq simple_ondemand (220..680 MHz) +
-         * 66 ms inactive idle drop (124.8 MHz / bw=1, ACV perfmode=0) + S0ix F2. */
+         * inactive idle drop (124.8 MHz / bw=1, ACV perfmode=0) + S0ix F2. */
         g_IfpcEnabled = FALSE;
         g_HfiVa = hfiVa;
-        g_HfiSeq = 8u;
+        g_HfiSeq = 10u;
         InterlockedExchange(&g_CurrentFState, 0);
         InterlockedExchange64(&g_CurrentFreqHz, (LONGLONG)A740_MAX_FREQ_HZ);
-        LogPrint("hw: GMU PLL0 mode=0x%08x L=0x%08x alpha=0x%08x ifpc=%u hyst=0x%x\n",
+        LogPrint("hw: GMU PLL0 mode=0x%08x L=0x%08x alpha=0x%08x ifpc=%u acd=%u bcm(SH0=%u/%u/%u MC0=%u/%u/%u)\n",
                  R32(g_Gpucc, GPUCC_PLL0_BASE + 0x00u),
                  R32(g_Gpucc, GPUCC_PLL0_BASE + 0x04u),
                  R32(g_Gpucc, GPUCC_PLL0_BASE + 0x08u),
-                 g_IfpcEnabled ? 1u : 0u, A740_GMU_IFPC_HYST_1MS_TICKS);
+                 g_IfpcEnabled ? 1u : 0u, acdEnabled ? 1u : 0u,
+                 sh0Unit, (ULONG)sh0Width, (ULONG)sh0Vcd,
+                 mc0Unit, (ULONG)mc0Width, (ULONG)mc0Vcd);
     }
 
     W32(g_Gmu, GMU_H2G_SET, 1u << 30);
@@ -2621,7 +2764,7 @@ static BOOLEAN HwStartLocked(VOID)
     g_SqePoolVa     = AllocContig36(SQE_POOL_PAGES * PAGE_SIZE, &g_SqePoolPa);
     g_SysPoolVa     = (volatile ULONG *)AllocContig36(SYS_POOL_PAGES * PAGE_SIZE, &g_SysPoolPa);
     g_PreemptSmmuVa = (A740_CP_SMMU_INFO *)AllocContig36(PREEMPT_SMMU_PAGES * PAGE_SIZE, &g_PreemptSmmuPa);
-    g_Cb0KernL1Va   = (volatile ULONGLONG *)AllocContig36(PAGE_SIZE, &g_Cb0KernL1Pa);
+    g_Cb0KernL1Va   = (volatile ULONGLONG *)AllocContig36Cached(PAGE_SIZE, &g_Cb0KernL1Pa);
     if (g_PrrPageVa == NULL) {
         g_PrrPageVa = AllocContig36(PAGE_SIZE, &g_PrrPagePa);
         if (g_PrrPageVa != NULL) {
@@ -2917,12 +3060,14 @@ static volatile LONG g_LastTimeoutCpInt = 0;
 #define A740_RBBM_INT_BASE_MASK   (A740_RBBM_INT_CP_SW | A740_RBBM_INT_ERROR_BITS)
 #define A740_RBBM_INT_ACTIVE_MASK (A740_RBBM_INT_FENCE_BITS | A740_RBBM_INT_BASE_MASK)
 
-/* DIRQL-serialized one-shot arming of BIT(20) CP_CACHE_FLUSH_TS for sleeping fence waiters */
-static BOOLEAN HwArmFenceIrqSyncCb(PVOID Context)
+static VOID HwPreemptTriggerDirql(VOID);
+static BOOLEAN HwAnyOtherRingPendingDirql(VOID);
+
+/* DIRQL-only one-shot arming of BIT(20) CP_CACHE_FLUSH_TS */
+static VOID HwArmFenceIrqDirql(VOID)
 {
-    UNREFERENCED_PARAMETER(Context);
     if (!g_HwReady || g_HwWedged || g_Kgsl == NULL) {
-        return TRUE;
+        return;
     }
     if (InterlockedCompareExchange(&g_FenceIrqArmed, 0, 0) == 0) {
         KgslW32(0x0037u, A740_RBBM_INT_FENCE_BITS);
@@ -2934,22 +3079,36 @@ static BOOLEAN HwArmFenceIrqSyncCb(PVOID Context)
         InterlockedExchange(&g_FenceIrqArmed, 1);
         InterlockedIncrement(&g_FenceIrqArmCount);
     }
+}
+
+/* DIRQL-serialized one-shot arming of BIT(20) CP_CACHE_FLUSH_TS for sleeping fence waiters
+ * and stranded secondary rings (prevents 4-ring preemption + one-shot IRQ starvation). */
+static BOOLEAN HwArmFenceIrqSyncCb(PVOID Context)
+{
+    UNREFERENCED_PARAMETER(Context);
+    if (!g_HwReady || g_HwWedged || g_Kgsl == NULL) {
+        return TRUE;
+    }
+    if (HwAnyOtherRingPendingDirql()) {
+        HwPreemptTriggerDirql();
+    }
+    HwArmFenceIrqDirql();
     return TRUE;
 }
 
 static VOID HwArmFenceIrq(VOID)
 {
-    if (!g_HwReady || g_HwWedged || g_Kgsl == NULL || KeGetCurrentIrql() != PASSIVE_LEVEL) {
+    if (!g_HwReady || g_HwWedged || g_Kgsl == NULL || KeGetCurrentIrql() > DISPATCH_LEVEL) {
         return;
     }
     if (g_DxgkSyncValid && g_DxgkSync.DxgkCbSynchronizeExecution != NULL) {
         BOOLEAN syncRet = FALSE;
         NTSTATUS st = g_DxgkSync.DxgkCbSynchronizeExecution(
             g_DxgkSync.DeviceHandle, HwArmFenceIrqSyncCb, NULL, 0u, &syncRet);
-        if (!NT_SUCCESS(st)) {
+        if (!NT_SUCCESS(st) && KeGetCurrentIrql() == PASSIVE_LEVEL) {
             (void)HwArmFenceIrqSyncCb(NULL);
         }
-    } else {
+    } else if (KeGetCurrentIrql() == PASSIVE_LEVEL) {
         (void)HwArmFenceIrqSyncCb(NULL);
     }
 }
@@ -2959,7 +3118,7 @@ static VOID HwFencedWriteDirql(ULONG RegDw, ULONG Val, ULONG Mask)
 {
     KgslW32(RegDw, Val);
     DmbSy();
-    if (g_Gmu == NULL) return;
+    if (g_Gmu == NULL || !g_IfpcEnabled) return;
     for (ULONG i = 0; i < 64u; i++) {
         if ((GmuDwR32(0x23B13u) & Mask) == 0u) return;
         KeStallExecutionProcessor(5u);
@@ -3253,6 +3412,7 @@ static BOOLEAN HwIsFenceDone(ULONG Fence)
 static VOID HwWakeFenceWaiters(BOOLEAN WakeAll)
 {
     KLOCK_QUEUE_HANDLE lq;
+    BOOLEAN hasPending = FALSE;
 
     if (!g_FenceEventInit) {
         return;
@@ -3262,17 +3422,34 @@ static VOID HwWakeFenceWaiters(BOOLEAN WakeAll)
         A740_FENCE_WAITER *w = CONTAINING_RECORD(e, A740_FENCE_WAITER, Link);
         if (WakeAll || HwIsFenceDone(w->TargetFence)) {
             KeSetEvent(&w->Event, IO_VIDEO_INCREMENT, FALSE);
+        } else {
+            hasPending = TRUE;
         }
     }
     KeReleaseInStackQueuedSpinLock(&lq);
+
+    if (!WakeAll && (hasPending || (g_ActiveRings > 1u && HwAnyOtherRingPendingDirql()))) {
+        HwArmFenceIrq();
+        /* Close the narrow window where a waiter's fence retired right before HwArmFenceIrq()
+         * cleared stale BIT(20): re-scan satisfied waiters once after arming BIT(20). */
+        if (hasPending) {
+            KeAcquireInStackQueuedSpinLock(&g_FenceWaiterLock, &lq);
+            for (PLIST_ENTRY e = g_FenceWaiterList.Flink; e != &g_FenceWaiterList; e = e->Flink) {
+                A740_FENCE_WAITER *w = CONTAINING_RECORD(e, A740_FENCE_WAITER, Link);
+                if (HwIsFenceDone(w->TargetFence)) {
+                    KeSetEvent(&w->Event, IO_VIDEO_INCREMENT, FALSE);
+                }
+            }
+            KeReleaseInStackQueuedSpinLock(&lq);
+        }
+    }
 }
 
 VOID HwDpc(VOID)
 {
-    /* Wake all sleeping waiters: because BIT(20) is one-shot disarmed in HwIsr,
-     * satisfied waiters return immediately and any still-pending waiter re-arms BIT(20)
-     * cleanly at PASSIVE_LEVEL with zero lost-wakeup window. */
-    HwWakeFenceWaiters(TRUE);
+    /* Wake ONLY satisfied waiters (eliminating thundering-herd WakeAll storms); if unsatisfied
+     * waiters or another pending ring remain, HwWakeFenceWaiters re-arms BIT(20) once cleanly. */
+    HwWakeFenceWaiters(FALSE);
 }
 
 ULONG HwIrqCount(VOID)
@@ -3674,6 +3851,12 @@ ULONG HwLastSubmittedFence(VOID)
     return (ULONG)InterlockedCompareExchange(&g_LastSubmittedFence, 0, 0);
 }
 
+ULONG HwRingLastSubmittedFence(ULONG Ring)
+{
+    ULONG r = (g_ActiveRings > 1u) ? A740SchedClampPrio(Ring) : 0u;
+    return (ULONG)InterlockedCompareExchange((volatile LONG *)&g_RingSubmittedFence[r], 0, 0);
+}
+
 BOOLEAN HwIsFenceDonePublic(ULONG Fence)
 {
     return HwIsFenceDone(Fence);
@@ -3810,17 +3993,13 @@ BOOLEAN HwWaitFence(ULONG Fence, ULONG TimeoutMs)
  *   - BW levels strictly match sm8550.dtsi opp-peak-kBps:
  *       2136718 -> kDdr[1], 6074218 -> kDdr[3], 10687500 -> kDdr[6],
  *       12449218 -> kDdr[7], 16500000 -> kDdr[9] (ACV perfmode BIT(3) ONLY on kDdr[9])
- *   - Devfreq simple_ondemand: polling_ms = 50 (mainline window avoids sub-frame aliasing),
- *     upthreshold = 35, downdifferential = 10 (fast ramp-up for 120 Hz UI/3D)
- *   - Inactive idle: 250 ms -> drop to 124.8 MHz / bw=1 (ACV=0)
+ *   - Responsive 120 Hz devfreq simple_ondemand (constants in a740_sched.h):
+ *       polling_ms = 20, upthreshold = 28%, downdifferential = 10%,
+ *       wake-boost floor = OPP4 (475 MHz) for 120 ms,
+ *       inactive idle drop = 600 ms -> 124.8 MHz / bw=1 (ACV=0)
  *   - Thermal cooling: 8 independent gpuss-0..7-thermal zones (TSENS2 1..8),
  *     trip0 = 85000 mC (passive, hyst = 1000 mC), polling-delay-passive = 10 ms,
  *     exact Linux gov_step_wise.c state machine. */
-#define A740_DEVFREQ_POLL_MS          50u
-#define A740_THERMAL_PASSIVE_POLL_MS  10u
-#define A740_INACTIVE_PERIOD_MS       250u
-#define A740_DFSO_UPTHRESHOLD         35ULL
-#define A740_DFSO_DOWNDIFFERENTIAL    10ULL
 #define A740_GPU_TRIP0_MC             85000
 #define A740_GPU_TRIP0_HYST_MC        1000
 #define A740_THERMAL_NO_TARGET        (-1)
@@ -4012,10 +4191,11 @@ static VOID HwDcvsApplyWakeBoostLocked(VOID)
     if (baseIdx > maxAllowedOpp) {
         baseIdx = maxAllowedOpp;
     }
-    /* Mainline msm_devfreq_boost(gpu, 2) for 60 ms (>= 348 MHz OPP 2) */
-    g_BoostMinHz = A740DcvsWakeBoostMinHz(g_Sm8550GpuOppHz[baseIdx], g_Sm8550GpuOppHz[2]);
+    /* Mainline msm_devfreq_boost(gpu, 2) tuned for 120 Hz UI: OPP4 (475 MHz) floor for 120 ms */
+    g_BoostMinHz = A740DcvsWakeBoostMinHz(g_Sm8550GpuOppHz[baseIdx],
+                                          g_Sm8550GpuOppHz[A740_DCVS_WAKE_BOOST_OPP_IDX]);
     if (freq.QuadPart > 0) {
-        g_BoostEndQpc = now.QuadPart + ((freq.QuadPart * 60LL) / 1000LL);
+        g_BoostEndQpc = now.QuadPart + ((freq.QuadPart * (LONGLONG)A740_DCVS_WAKE_BOOST_MS) / 1000LL);
     }
     ULONG targetIdx = HwFreqToOppIdx(g_BoostMinHz, maxAllowedOpp);
     if (wasInactive || targetIdx > curOpp) {
@@ -4364,7 +4544,7 @@ static BOOLEAN HwSubmitFlushSyncCb(PVOID Context)
     }
 
     g_RingWptr[r] = fc->NewWptr;
-    g_RingSubmittedFence[r] = fc->Seq;
+    InterlockedExchange((volatile LONG *)&g_RingSubmittedFence[r], (LONG)fc->Seq);
     g_FenceToRing[fc->Seq & 1023u] = (UCHAR)r;
     if (g_PreemptRecVa[r] != NULL) {
         g_PreemptRecVa[r]->wptr = fc->NewWptr;
@@ -4382,6 +4562,12 @@ static BOOLEAN HwSubmitFlushSyncCb(PVOID Context)
     } else {
         g_RingRestoreWptr[r] = TRUE;
         HwPreemptTriggerDirql();
+    }
+    /* If another ring still has pending work (e.g. Ring 2 waiting behind active Ring 0),
+     * arm one-shot BIT(20) CP_CACHE_FLUSH_TS at DIRQL so the active ring's completion
+     * immediately triggers preemption to the waiting ring instead of starving! */
+    if (HwAnyOtherRingPendingDirql()) {
+        HwArmFenceIrqDirql();
     }
     return TRUE;
 }
@@ -4519,7 +4705,9 @@ NTSTATUS HwSubmitPrioEx(ULONG Prio, A740_AS *As, const ULONGLONG *IbIova, const 
     if (g_NextFence == 0) g_NextFence = 1;
     if (targetAs != NULL) {
         targetAs->LastSubmitFence = seq;
-        InterlockedExchange(&g_AsidLastFence[targetAs->Asid & 0xFFu], (LONG)seq);
+        if (targetAs->Asid < A740_ASID_TABLE_SIZE) {
+            InterlockedExchange(&g_AsidLastFence[targetAs->Asid], (LONG)seq);
+        }
     }
     A740SchedOnSubmit(&g_Sched, ring, seq);
     volatile ULONG *rva = g_RingVa[ring];
@@ -4724,8 +4912,8 @@ BOOLEAN HwPrrHwActive(VOID)
     return g_PrrHwActive;
 }
 
-NTSTATUS HwAsMapMdlSubrange(A740_AS *As, ULONGLONG Va, PMDL Mdl, SIZE_T SrcOffsetBytes,
-                            SIZE_T Size, BOOLEAN ReadOnly, BOOLEAN Coherent)
+NTSTATUS HwAsMapMdlSubrangeNoFlush(A740_AS *As, ULONGLONG Va, PMDL Mdl, SIZE_T SrcOffsetBytes,
+                                   SIZE_T Size, BOOLEAN ReadOnly, BOOLEAN Coherent, PBOOLEAN OutNeedFlush)
 {
     BOOLEAN ok;
     ULONGLONG attr;
@@ -4752,12 +4940,24 @@ NTSTATUS HwAsMapMdlSubrange(A740_AS *As, ULONGLONG Va, PMDL Mdl, SIZE_T SrcOffse
     }
     pfns = MmGetMdlPfnArray(Mdl);
     KeWaitForSingleObject(&target->Lock, Executive, KernelMode, FALSE, NULL);
-    ok = AsMapRangeLocked(target, Va, pfns + (SrcOffsetBytes >> PAGE_SHIFT), 0ULL, Size >> PAGE_SHIFT, attr);
+    ok = AsMapRangeLockedEx(target, Va, pfns + (SrcOffsetBytes >> PAGE_SHIFT), 0ULL,
+                            Size >> PAGE_SHIFT, attr, FALSE, OutNeedFlush);
     KeReleaseMutex(&target->Lock, FALSE);
     return ok ? STATUS_SUCCESS : STATUS_NO_MEMORY;
 }
 
-NTSTATUS HwAsMapNull(A740_AS *As, ULONGLONG Va, SIZE_T Size)
+NTSTATUS HwAsMapMdlSubrange(A740_AS *As, ULONGLONG Va, PMDL Mdl, SIZE_T SrcOffsetBytes,
+                            SIZE_T Size, BOOLEAN ReadOnly, BOOLEAN Coherent)
+{
+    BOOLEAN needFlush = FALSE;
+    NTSTATUS st = HwAsMapMdlSubrangeNoFlush(As, Va, Mdl, SrcOffsetBytes, Size, ReadOnly, Coherent, &needFlush);
+    if (NT_SUCCESS(st) && needFlush) {
+        HwAsFlushTlb(As);
+    }
+    return st;
+}
+
+NTSTATUS HwAsMapNullNoFlush(A740_AS *As, ULONGLONG Va, SIZE_T Size, PBOOLEAN OutNeedFlush)
 {
     BOOLEAN ok;
     ULONGLONG attr;
@@ -4775,9 +4975,37 @@ NTSTATUS HwAsMapNull(A740_AS *As, ULONGLONG Va, SIZE_T Size)
      * .rck instructions report non-resident; if PRR HW were inactive, map RO to protect the zero page. */
     attr = g_PrrHwActive ? K_ATTR_GPU_RW_WB : K_ATTR_GPU_RO_WB;
     KeWaitForSingleObject(&target->Lock, Executive, KernelMode, FALSE, NULL);
-    ok = AsMapRepeatPageLocked(target, Va, g_PrrPagePa, Size >> PAGE_SHIFT, attr);
+    ok = AsMapRepeatPageLockedEx(target, Va, g_PrrPagePa, Size >> PAGE_SHIFT, attr, FALSE, OutNeedFlush);
     KeReleaseMutex(&target->Lock, FALSE);
     return ok ? STATUS_SUCCESS : STATUS_NO_MEMORY;
+}
+
+NTSTATUS HwAsMapNull(A740_AS *As, ULONGLONG Va, SIZE_T Size)
+{
+    BOOLEAN needFlush = FALSE;
+    NTSTATUS st = HwAsMapNullNoFlush(As, Va, Size, &needFlush);
+    if (NT_SUCCESS(st) && needFlush) {
+        HwAsFlushTlb(As);
+    }
+    return st;
+}
+
+BOOLEAN HwAsUnmapNoFlush(A740_AS *As, ULONGLONG Va, SIZE_T Size)
+{
+    BOOLEAN unmapped = FALSE;
+    A740_AS *target = (As != NULL) ? As : g_DefaultAs;
+    if (target == NULL || Va == 0ULL || Size == 0) return FALSE;
+    KeWaitForSingleObject(&target->Lock, Executive, KernelMode, FALSE, NULL);
+    unmapped = AsUnmapRangeLocked(target, Va, Size / PAGE_SIZE, FALSE);
+    KeReleaseMutex(&target->Lock, FALSE);
+    return unmapped;
+}
+
+VOID HwAsFlushTlb(A740_AS *As)
+{
+    A740_AS *target = (As != NULL) ? As : g_DefaultAs;
+    if (target == NULL) return;
+    Cb0TlbInvalidateAsid(target->Asid);
 }
 
 VOID HwAsUnmap(A740_AS *As, ULONGLONG Va, SIZE_T Size)
@@ -4785,7 +5013,7 @@ VOID HwAsUnmap(A740_AS *As, ULONGLONG Va, SIZE_T Size)
     A740_AS *target = (As != NULL) ? As : g_DefaultAs;
     if (target == NULL || Va == 0ULL || Size == 0) return;
     KeWaitForSingleObject(&target->Lock, Executive, KernelMode, FALSE, NULL);
-    AsUnmapRangeLocked(target, Va, Size / PAGE_SIZE, TRUE);
+    (void)AsUnmapRangeLocked(target, Va, Size / PAGE_SIZE, TRUE);
     KeReleaseMutex(&target->Lock, FALSE);
 }
 

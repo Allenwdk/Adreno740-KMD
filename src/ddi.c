@@ -373,6 +373,7 @@ static NTSTATUS QueryAdapterInfoInner(const A740_ADAPTER *A, const DXGKARG_QUERY
         c->GpuEngineTopology.NbAsymetricProcessingNodes = A740_NUM_NODES;
         c->GammaRampCaps.Gamma_Rgb256x3x16 = 1;
         c->FlipCaps.FlipOnVSyncMmIo = 1;
+        c->FlipCaps.FlipImmediateMmIo = 1;
         c->MaxQueuedFlipOnVSync = 1;
         c->MemoryManagementCaps.DedicatedPagingEngine = 0; /* MUST be 0 on WDDM 2.0+ or dxgkrnl rejects user CreateContextVirtual on Copy/Paging node! */
         c->MemoryManagementCaps.SectionBackedPrimary = 1;

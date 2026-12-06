@@ -25,9 +25,16 @@
 #define DPU_SSPP_VIG1_OFFSET    0x00006000U
 #define DPU_SSPP_DMA0_OFFSET    0x00024000U
 #define DPU_SSPP_STRIDE         0x00002000U
-#define DPU_SSPP_SRC0_ADDR      0x0014U
-#define DPU_SSPP_SRC_YSTRIDE0   0x0024U
-#define DPU_SSPP_SRC_FORMAT     0x0030U
+#define DPU_SSPP_SRC0_ADDR          0x0014U
+#define DPU_SSPP_SRC_YSTRIDE0       0x0024U
+#define DPU_SSPP_SRC_FORMAT         0x0030U
+#define DPU_SSPP_SRC_UNPACK_PATTERN 0x0034U /* Mainline dpu_hw_sspp.c:32 SSPP_SRC_UNPACK_PATTERN */
+
+/* Mainline dpu_hw_sspp.c:304 + mdp_kms.h: C0_G_Y=0, C1_B_Cb=1, C2_R_Cr=2, C3_ALPHA=3.
+ * Little-endian BGRA/BGRX bytes [B,G,R,A] -> (3<<24)|(2<<16)|(0<<8)|(1<<0) = 0x03020001
+ * Little-endian RGBA/RGBX bytes [R,G,B,A] -> (3<<24)|(1<<16)|(0<<8)|(2<<0) = 0x03010002 */
+#define DPU_SSPP_UNPACK_BGRA        0x03020001U
+#define DPU_SSPP_UNPACK_RGBA        0x03010002U
 
 #define DPU_INTF1_OFFSET        0x00035000U
 #define DPU_INTF2_OFFSET        0x00036000U
@@ -59,4 +66,12 @@ typedef struct mdp_direct_flip {
 static inline uint32_t mdp_compute_dual_dsi_right_offset(uint32_t width, uint32_t bpp) {
     /* Dual-DSI split: VIG0 scans left half [0..width/2), VIG1 scans right half [width/2..width) */
     return (width / 2U) * bpp;
+}
+
+static inline uint32_t mdp_sspp_unpack_for_format(uint32_t d3d_format, uint32_t orig_bgra_unpack) {
+    /* D3DDDIFMT_A8B8G8R8 (32) / D3DDDIFMT_X8B8G8R8 (33): RGBA in memory -> swap R(2) and B(1) */
+    if (d3d_format == 32U || d3d_format == 33U) {
+        return DPU_SSPP_UNPACK_RGBA;
+    }
+    return (orig_bgra_unpack != 0U) ? orig_bgra_unpack : DPU_SSPP_UNPACK_BGRA;
 }

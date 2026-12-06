@@ -150,8 +150,11 @@ static VOID Blt(const A740_CMD *C)
     if (C->Src == NULL || C->Dst == NULL) {
         return;
     }
-    if (C->Src->Bo != NULL && C->Src->Bo->LastFence != 0u) {
-        (void)HwWaitFenceEx(C->Src->Bo->LastFence, 2000u, FALSE);
+    if (C->Src->Bo != NULL) {
+        ULONG waitFence = MsmBoMaxInFlightFence(C->Src->Bo);
+        if (waitFence != 0u) {
+            (void)HwWaitFenceEx(waitFence, 2000u, FALSE);
+        }
     }
     s = View(C->Src, C->SrcSeg, C->SrcAddr, &ms);
     d = View(C->Dst, C->DstSeg, C->DstAddr, &md);
@@ -332,13 +335,16 @@ static VOID EngThread(PVOID Ctx)
                 continue;
             }
             Execute(it);
-            /* Synchronize on genuine in-flight Adreno 740 hardware fence via GIC_SPI 300 IRQ
-             * (instant <10 us wake via HwWaitFenceEx instead of 0.5 ms polling slices!). */
+            /* Synchronize on genuine in-flight Adreno 740 per-ring hardware fence via GIC_SPI 300 IRQ
+             * (instant <10 us wake via HwWaitFenceEx instead of 0.5 ms polling slices!).
+             * Because it->HwFence tracks HwRingLastSubmittedFence(it->Prio), Ring 0 DWM never stalls
+             * behind a slow Ring 2 background game, and g_AbortStall aborts low-prio waits immediately. */
             if (!it->IsPaging && it->Bytes == 0u && it->HwFence != 0u &&
                 InterlockedCompareExchange(&g_AbortStall, 0, 0) == 0 &&
                 InterlockedCompareExchange(&g_QueueDepth, 0, 0) == 0) {
                 (void)HwWaitFenceEx(it->HwFence, 25u, FALSE);
-            } else if (it->IsPaging && InterlockedCompareExchange(&g_QueueDepth, 0, 0) == 0) {
+            } else if ((it->IsPaging || it->Prio == 0u) &&
+                       InterlockedCompareExchange(&g_QueueDepth, 0, 0) == 0) {
                 InterlockedExchange(&g_AbortStall, 0);
             }
             g_Done(g_DoneCtx, it->NodeOrdinal, it->Fence, FALSE);
@@ -431,12 +437,12 @@ NTSTATUS EngSubmitNodePrio(ULONG NodeOrdinal, const VOID *Cmds, ULONG Bytes, ULO
     KIRQL irql;
     ULONG node = (NodeOrdinal < A740_NUM_NODES) ? NodeOrdinal : 0u;
     ULONG ring = A740SchedClampPrio(IsPaging ? 0u : Prio);
-    ULONG hwFence = (!IsPaging && Bytes == 0u) ? HwLastSubmittedFence() : 0u;
+    ULONG hwFence = (!IsPaging && Bytes == 0u) ? HwRingLastSubmittedFence(ring) : 0u;
 
     if (g_Thread == NULL) {
         return STATUS_DEVICE_NOT_READY;
     }
-    if (IsPaging || ring == 0u) {
+    if (IsPaging || (ring == 0u && InterlockedCompareExchange(&g_QueueDepth, 0, 0) > 0)) {
         InterlockedExchange(&g_AbortStall, 1);
     }
     if (Bytes == 0u) {

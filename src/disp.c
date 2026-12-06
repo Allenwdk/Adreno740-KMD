@@ -98,6 +98,11 @@ static BOOLEAN                  g_ZeroCopyHwVerified = FALSE;
 #define SZ_APPS_SMMU            0x00100000u
 static ULONG                    g_LeftSsppOff = DPU_SSPP_VIG0_OFFSET;
 static ULONG                    g_RightSsppOff = DPU_SSPP_VIG1_OFFSET;
+static ULONG                    g_OrigLeftUnpack = DPU_SSPP_UNPACK_BGRA;
+static ULONG                    g_OrigRightUnpack = DPU_SSPP_UNPACK_BGRA;
+static ULONG                    g_CurLeftUnpack = DPU_SSPP_UNPACK_BGRA;
+static ULONG                    g_CurRightUnpack = DPU_SSPP_UNPACK_BGRA;
+static BOOLEAN                  g_OrigUnpackValid = FALSE;
 static ULONG                    g_ActiveCtlOff = DPU_CTL0_OFFSET;
 static ULONG                    g_ActiveFlushMask = DPU_FLUSH_DUAL_VIG;
 static BOOLEAN                  g_RightUsesSrcXy = FALSE;
@@ -236,6 +241,13 @@ static VOID DispRevertToSplashFbEx(BOOLEAN WaitLatch, A740_ALLOCATION *ExpectedA
         if (g_LastDirectPa != 0ULL &&
             (ExpectedAlloc == NULL ||
              InterlockedCompareExchangePointer((PVOID volatile *)&g_FlipAlloc, NULL, NULL) == ExpectedAlloc)) {
+            if (g_OrigUnpackValid &&
+                (g_CurLeftUnpack != g_OrigLeftUnpack || g_CurRightUnpack != g_OrigRightUnpack)) {
+                MmioW32(g_MdpVa, g_LeftSsppOff + DPU_SSPP_SRC_UNPACK_PATTERN, g_OrigLeftUnpack);
+                MmioW32(g_MdpVa, g_RightSsppOff + DPU_SSPP_SRC_UNPACK_PATTERN, g_OrigRightUnpack);
+                g_CurLeftUnpack = g_OrigLeftUnpack;
+                g_CurRightUnpack = g_OrigRightUnpack;
+            }
             MmioW32(g_MdpVa, g_LeftSsppOff + DPU_SSPP_SRC0_ADDR, fbPa);
             MmioW32(g_MdpVa, g_LeftSsppOff + DPU_SSPP_SRC_YSTRIDE0, g_PostInfo.Pitch);
             MmioW32(g_MdpVa, g_RightSsppOff + DPU_SSPP_SRC0_ADDR, rightPa);
@@ -922,6 +934,7 @@ NTSTATUS DispStart(PDXGKRNL_INTERFACE Dxgk)
         g_DirectFlipCount = 0;
         g_LastDirectPa = 0;
         g_ZeroCopyHwVerified = FALSE;
+        g_OrigUnpackValid = FALSE;
         /* Auto-discover exact active DPU 9.0 SSPP pipes & CTL_n carrying ABL splash FB
          * (mainline dpu_9_0_sm8550.h, dpu_hw_ctl.c CTL_FETCH_PIPE_ACTIVE=0x0FC,
          * dpu_hw_sspp.c SRC_SIZE=0x00, SRC_XY=0x08, SRC0_ADDR=0x14, MULTIRECT=0x170) */
@@ -973,6 +986,11 @@ NTSTATUS DispStart(PDXGKRNL_INTERFACE Dxgk)
             if (leftOff != 0 && rightOff != 0 && ctlOff != 0) {
                 g_LeftSsppOff = leftOff;
                 g_RightSsppOff = rightOff;
+                g_OrigLeftUnpack = MmioR32(g_MdpVa, leftOff + DPU_SSPP_SRC_UNPACK_PATTERN);
+                g_OrigRightUnpack = MmioR32(g_MdpVa, rightOff + DPU_SSPP_SRC_UNPACK_PATTERN);
+                g_CurLeftUnpack = g_OrigLeftUnpack;
+                g_CurRightUnpack = g_OrigRightUnpack;
+                g_OrigUnpackValid = TRUE;
                 g_ActiveCtlOff = ctlOff;
                 g_ActiveFlushMask = flushMask;
                 g_RightUsesSrcXy = rightUsesSrcXy;
@@ -981,8 +999,9 @@ NTSTATUS DispStart(PDXGKRNL_INTERFACE Dxgk)
                 g_ZeroCopyHwVerified = TRUE;
                 g_MdssSmmuAttempted = FALSE;
                 g_MdssSmmuActive = FALSE;
-                LogPrint("disp: DPU9 pipes discovered left=0x%x right=0x%x xyMode=%u ctl=0x%x fetch=0x%x zeroCopy=deferred\n",
-                         leftOff, rightOff, rightUsesSrcXy ? 1u : 0u, ctlOff, fetchAct);
+                LogPrint("disp: DPU9 pipes discovered left=0x%x right=0x%x xyMode=%u ctl=0x%x fetch=0x%x unpack=0x%08x/0x%08x zeroCopy=deferred\n",
+                         leftOff, rightOff, rightUsesSrcXy ? 1u : 0u, ctlOff, fetchAct,
+                         g_OrigLeftUnpack, g_OrigRightUnpack);
             } else {
                 LogPrint("disp: DPU9 probe fb=0x%x/0x%x -> left=0x%x right=0x%x xyMode=%u ctl=0x%x fetch=0x%x (using safe copy)\n",
                          fbPa, rightFbPa, leftOff, rightOff, rightUsesSrcXy ? 1u : 0u, ctlOff, fetchAct);
@@ -1499,8 +1518,7 @@ static BOOLEAN DispTryZeroCopyDirectScanout(A740_ALLOCATION *Al, ULONG SrcPitch,
     BOOLEAN knownContig = FALSE;
     ULONG flipNum;
 
-    if (!g_ZeroCopyHwVerified || g_MdpVa == NULL || g_DispCcVa == NULL || g_LutActive || Al == NULL ||
-        Al->Desc.format == 32u) {
+    if (!g_ZeroCopyHwVerified || g_MdpVa == NULL || g_DispCcVa == NULL || g_LutActive || Al == NULL) {
         return FALSE;
     }
     if (a740_rot_needs_sw_transform(
@@ -1565,10 +1583,13 @@ static BOOLEAN DispTryZeroCopyDirectScanout(A740_ALLOCATION *Al, ULONG SrcPitch,
         }
     }
     rightPa = g_RightUsesSrcXy ? basePa : (basePa + (ULONGLONG)mdp_compute_dual_dsi_right_offset(CopyW, 4u));
+    ULONG wantLeftUnpack = mdp_sspp_unpack_for_format(Al->Desc.format, g_OrigLeftUnpack);
+    ULONG wantRightUnpack = mdp_sspp_unpack_for_format(Al->Desc.format, g_OrigRightUnpack);
     while (InterlockedCompareExchange(&g_DirectFlipBusy, 1, 0) != 0) {
         KeStallExecutionProcessor(1u);
     }
-    BOOLEAN addrChanged = (BOOLEAN)(basePa != g_LastDirectPa);
+    BOOLEAN fmtChanged = (BOOLEAN)(wantLeftUnpack != g_CurLeftUnpack || wantRightUnpack != g_CurRightUnpack);
+    BOOLEAN addrChanged = (BOOLEAN)(basePa != g_LastDirectPa || fmtChanged);
     ULONG frameBefore = (g_IntfTimingValid && g_MdpVa != NULL)
                       ? MmioR32(g_MdpVa, DPU_INTF1_OFFSET + DPU_INTF_FRAME_COUNT_REG)
                       : 0u;
@@ -1576,6 +1597,12 @@ static BOOLEAN DispTryZeroCopyDirectScanout(A740_ALLOCATION *Al, ULONG SrcPitch,
                          ? MmioR32(g_MdpVa, g_ActiveCtlOff + DPU_CTL_FLUSH)
                          : 0u;
     if (addrChanged) {
+        if (fmtChanged) {
+            MmioW32(g_MdpVa, g_LeftSsppOff + DPU_SSPP_SRC_UNPACK_PATTERN, wantLeftUnpack);
+            MmioW32(g_MdpVa, g_RightSsppOff + DPU_SSPP_SRC_UNPACK_PATTERN, wantRightUnpack);
+            g_CurLeftUnpack = wantLeftUnpack;
+            g_CurRightUnpack = wantRightUnpack;
+        }
         MmioW32(g_MdpVa, g_LeftSsppOff + DPU_SSPP_SRC0_ADDR, (ULONG)basePa);
         MmioW32(g_MdpVa, g_LeftSsppOff + DPU_SSPP_SRC_YSTRIDE0, SrcPitch);
         MmioW32(g_MdpVa, g_RightSsppOff + DPU_SSPP_SRC0_ADDR, (ULONG)rightPa);
@@ -1622,7 +1649,7 @@ static BOOLEAN DispTryImmediateDirectFlip(A740_ALLOCATION *Al, PHYSICAL_ADDRESS 
     if (!g_DispStarted || !g_ZeroCopyHwVerified || !g_MdssSmmuActive || g_LutActive ||
         g_MdpVa == NULL || g_DispCcVa == NULL ||
         InterlockedCompareExchange(&g_DisplayBlank, 0, 0) != 0 ||
-        Al == NULL || Al->Desc.format == 32u || Al->Bo == NULL || !Al->Bo->Contiguous || Al->Bo->Mdl == NULL) {
+        Al == NULL || Al->Bo == NULL || !Al->Bo->Contiguous || Al->Bo->Mdl == NULL) {
         return FALSE;
     }
     if (a740_rot_needs_sw_transform(
@@ -1667,12 +1694,15 @@ static BOOLEAN DispTryImmediateDirectFlip(A740_ALLOCATION *Al, PHYSICAL_ADDRESS 
     if (!IsG116GateOpenQuiet(g_DispCcVa)) {
         return FALSE;
     }
+    ULONG wantLeftUnpack = mdp_sspp_unpack_for_format(Al->Desc.format, g_OrigLeftUnpack);
+    ULONG wantRightUnpack = mdp_sspp_unpack_for_format(Al->Desc.format, g_OrigRightUnpack);
     /* Non-blocking atomic try-lock: safe at DIRQL (never spins against lower-IRQL holder!) */
     if (InterlockedCompareExchange(&g_DirectFlipBusy, 1, 0) != 0) {
         return FALSE;
     }
     rightPa = g_RightUsesSrcXy ? basePa : (basePa + (ULONGLONG)mdp_compute_dual_dsi_right_offset(copyW, 4u));
-    addrChanged = (BOOLEAN)(basePa != g_LastDirectPa);
+    BOOLEAN fmtChanged = (BOOLEAN)(wantLeftUnpack != g_CurLeftUnpack || wantRightUnpack != g_CurRightUnpack);
+    addrChanged = (BOOLEAN)(basePa != g_LastDirectPa || fmtChanged);
     frameBefore = g_IntfTimingValid
                 ? MmioR32(g_MdpVa, DPU_INTF1_OFFSET + DPU_INTF_FRAME_COUNT_REG)
                 : 0u;
@@ -1680,6 +1710,12 @@ static BOOLEAN DispTryImmediateDirectFlip(A740_ALLOCATION *Al, PHYSICAL_ADDRESS 
                          ? MmioR32(g_MdpVa, g_ActiveCtlOff + DPU_CTL_FLUSH)
                          : 0u;
     if (addrChanged) {
+        if (fmtChanged) {
+            MmioW32(g_MdpVa, g_LeftSsppOff + DPU_SSPP_SRC_UNPACK_PATTERN, wantLeftUnpack);
+            MmioW32(g_MdpVa, g_RightSsppOff + DPU_SSPP_SRC_UNPACK_PATTERN, wantRightUnpack);
+            g_CurLeftUnpack = wantLeftUnpack;
+            g_CurRightUnpack = wantRightUnpack;
+        }
         MmioW32(g_MdpVa, g_LeftSsppOff + DPU_SSPP_SRC0_ADDR, (ULONG)basePa);
         MmioW32(g_MdpVa, g_LeftSsppOff + DPU_SSPP_SRC_YSTRIDE0, srcPitch);
         MmioW32(g_MdpVa, g_RightSsppOff + DPU_SSPP_SRC0_ADDR, (ULONG)rightPa);
@@ -1895,6 +1931,13 @@ VOID DispSystemDisplayEnable(VOID)
     if (g_MdpVa != NULL && g_DispCcVa != NULL && IsG116GateOpenQuiet(g_DispCcVa)) {
         ULONG fbPa = (ULONG)g_PostInfo.PhysicAddress.QuadPart;
         ULONG rightPa = g_RightUsesSrcXy ? fbPa : (fbPa + mdp_compute_dual_dsi_right_offset(g_PostInfo.Width, 4u));
+        if (g_OrigUnpackValid &&
+            (g_CurLeftUnpack != g_OrigLeftUnpack || g_CurRightUnpack != g_OrigRightUnpack)) {
+            MmioW32(g_MdpVa, g_LeftSsppOff + DPU_SSPP_SRC_UNPACK_PATTERN, g_OrigLeftUnpack);
+            MmioW32(g_MdpVa, g_RightSsppOff + DPU_SSPP_SRC_UNPACK_PATTERN, g_OrigRightUnpack);
+            g_CurLeftUnpack = g_OrigLeftUnpack;
+            g_CurRightUnpack = g_OrigRightUnpack;
+        }
         MmioW32(g_MdpVa, g_LeftSsppOff + DPU_SSPP_SRC0_ADDR, fbPa);
         MmioW32(g_MdpVa, g_LeftSsppOff + DPU_SSPP_SRC_YSTRIDE0, g_PostInfo.Pitch);
         MmioW32(g_MdpVa, g_RightSsppOff + DPU_SSPP_SRC0_ADDR, rightPa);
@@ -2083,8 +2126,11 @@ static VOID DispDpScanoutWork(VOID)
         ULONG srcPitch = al->Desc.pitch ? al->Desc.pitch : g_DpStagingPitch;
         ULONG copyW = g_DpCommitTiming.h_active;
         ULONG copyH = g_DpCommitTiming.v_active;
-        if (al->Bo != NULL && al->Bo->LastFence != 0u) {
-            (void)HwWaitFenceEx(al->Bo->LastFence, 200u, FALSE);
+        if (al->Bo != NULL) {
+            ULONG waitFence = MsmBoMaxInFlightFence(al->Bo);
+            if (waitFence != 0u) {
+                (void)HwWaitFenceEx(waitFence, 200u, FALSE);
+            }
         }
         if (srcPitch >= 4u) {
             ULONG pitchW = srcPitch / 4u;

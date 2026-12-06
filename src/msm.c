@@ -64,7 +64,7 @@ static ULONG            g_BoCount = 0;
 static ULONGLONG        g_BoBytes = 0;
 static ULONGLONG        g_BoPendingBytes = 0;
 static ULONGLONG        g_DontNeedBytes = 0;
-static ULONGLONG        g_AsidBoBytes[256];
+static ULONGLONG        g_AsidBoBytes[A740_ASID_TABLE_SIZE];
 static PVOID            g_LastSubmitOwner = NULL;
 static KEVENT           g_ShrinkStopEvent;
 static BOOLEAN          g_ShrinkStopInit = FALSE;
@@ -186,7 +186,7 @@ static BOOLEAN OwnerIsCritical(PVOID Owner)
 static VOID BoAccountAddLocked(USHORT Asid, SIZE_T Size)
 {
     g_BoBytes += (ULONGLONG)Size;
-    if (Asid < 256u) {
+    if (Asid < A740_ASID_TABLE_SIZE) {
         g_AsidBoBytes[Asid] += (ULONGLONG)Size;
     }
 }
@@ -195,7 +195,7 @@ static VOID BoAccountSubLocked(USHORT Asid, SIZE_T Size)
 {
     if (g_BoBytes >= (ULONGLONG)Size) g_BoBytes -= (ULONGLONG)Size;
     else g_BoBytes = 0ULL;
-    if (Asid < 256u) {
+    if (Asid < A740_ASID_TABLE_SIZE) {
         if (g_AsidBoBytes[Asid] >= (ULONGLONG)Size) g_AsidBoBytes[Asid] -= (ULONGLONG)Size;
         else g_AsidBoBytes[Asid] = 0ULL;
     }
@@ -1181,7 +1181,7 @@ static NTSTATUS GemNew(struct drm_msm_gem_new *A, PVOID Owner)
     /* Atomically enforce dynamic cap + protected DWM/system headroom reserve under g_BoLock,
      * reserving alignedSize in g_BoPendingBytes so concurrent threads cannot overshoot into the reserve. */
     KeWaitForSingleObject(&g_BoLock, Executive, KernelMode, FALSE, NULL);
-    procLiveBytes = (ownerAsid < 256u) ? g_AsidBoBytes[ownerAsid] : 0ULL;
+    procLiveBytes = (ownerAsid < A740_ASID_TABLE_SIZE) ? g_AsidBoBytes[ownerAsid] : 0ULL;
     effCap = MsmEffectiveBoCap(maxBytes, (ULONGLONG)alignedSize, isCritical ? 1 : 0, procLiveBytes);
     if (g_BoBytes + g_BoPendingBytes + (ULONGLONG)alignedSize <= effCap) {
         g_BoPendingBytes += (ULONGLONG)alignedSize;
@@ -1197,7 +1197,7 @@ static NTSTATUS GemNew(struct drm_msm_gem_new *A, PVOID Owner)
 
         BOOLEAN needWait = FALSE;
         KeWaitForSingleObject(&g_BoLock, Executive, KernelMode, FALSE, NULL);
-        procLiveBytes = (ownerAsid < 256u) ? g_AsidBoBytes[ownerAsid] : 0ULL;
+        procLiveBytes = (ownerAsid < A740_ASID_TABLE_SIZE) ? g_AsidBoBytes[ownerAsid] : 0ULL;
         effCap = MsmEffectiveBoCap(maxBytes, (ULONGLONG)alignedSize, isCritical ? 1 : 0, procLiveBytes);
         if (g_BoBytes + g_BoPendingBytes + (ULONGLONG)alignedSize <= effCap) {
             g_BoPendingBytes += (ULONGLONG)alignedSize;
@@ -1212,7 +1212,7 @@ static NTSTATUS GemNew(struct drm_msm_gem_new *A, PVOID Owner)
             (void)HwWaitFenceEx(HwLastSubmittedFence(), 15u, FALSE);
             (void)MsmShrinkPurge(target);
             KeWaitForSingleObject(&g_BoLock, Executive, KernelMode, FALSE, NULL);
-            procLiveBytes = (ownerAsid < 256u) ? g_AsidBoBytes[ownerAsid] : 0ULL;
+            procLiveBytes = (ownerAsid < A740_ASID_TABLE_SIZE) ? g_AsidBoBytes[ownerAsid] : 0ULL;
             effCap = MsmEffectiveBoCap(maxBytes, (ULONGLONG)alignedSize, isCritical ? 1 : 0, procLiveBytes);
             if (g_BoBytes + g_BoPendingBytes + (ULONGLONG)alignedSize <= effCap) {
                 g_BoPendingBytes += (ULONGLONG)alignedSize;
@@ -1228,7 +1228,7 @@ static NTSTATUS GemNew(struct drm_msm_gem_new *A, PVOID Owner)
                 KeWaitForSingleObject(&g_BoLock, Executive, KernelMode, FALSE, NULL);
                 ULONG boCountSnap = g_BoCount;
                 ULONGLONG boBytesSnap = g_BoBytes;
-                procLiveBytes = (ownerAsid < 256u) ? g_AsidBoBytes[ownerAsid] : 0ULL;
+                procLiveBytes = (ownerAsid < A740_ASID_TABLE_SIZE) ? g_AsidBoBytes[ownerAsid] : 0ULL;
                 if (logNo <= 4u) {
                     MsmLogBoSummaryLocked("cap-hit");
                 }
@@ -1242,9 +1242,16 @@ static NTSTATUS GemNew(struct drm_msm_gem_new *A, PVOID Owner)
         }
     }
 
-    /* Allocate physical pages OUTSIDE g_BoLock and OUTSIDE g_HwLock! */
-    if (alignedSize >= ROUND_TO_PAGES(3048u * 2032u * 4u) &&
-        alignedSize <= (26ULL * 1024ULL * 1024ULL)) {
+    /* Allocate physical pages OUTSIDE g_BoLock and OUTSIDE g_HwLock!
+     * Allocate <4 GiB contiguous WC only when explicitly requested via MSM_BO_SCANOUT
+     * (D3D12 primaries / scanout BOs), plus a scoped fallback ONLY for critical compositor
+     * (DWM) full-panel primary sizes because D3D11/DXVK creates DWM's VkImage via Turnip
+     * vkAllocateMemory before TgCreateAllocation sets TOPAZGPU_ALLOC_F_PRIMARY. Regular
+     * app/game ~25 MB buffers always get fast cached-coherent scattered pages. */
+    if (((A->flags & MSM_BO_SCANOUT) != 0u) ||
+        (isCritical &&
+         alignedSize >= ROUND_TO_PAGES(3048u * 2032u * 4u) &&
+         alignedSize <= (26ULL * 1024ULL * 1024ULL))) {
         mdl = TgAllocContiguousMdl(alignedSize, &kva);
         if (mdl != NULL) {
             contig = TRUE;
@@ -2604,6 +2611,8 @@ static NTSTATUS VmBind(struct drm_msm_vm_bind *A, PVOID Owner)
 
     HwAsAddRef(targetAs);
     ULONGLONG vaEnd = HwUserVaEnd();
+    BOOLEAN needTlbFlush = FALSE;
+    BOOLEAN waitedAsFence = FALSE;
 
     for (i = 0u; i < snapshot.nr_ops; i++) {
         const struct drm_msm_vm_bind_op *op = &ops[i];
@@ -2621,18 +2630,23 @@ static NTSTATUS VmBind(struct drm_msm_vm_bind *A, PVOID Owner)
                 break;
             }
             if ((op->flags & MSM_VM_BIND_FLAG_MAP_NULL) != 0u) {
-                st = HwAsMapNull(targetAs, op->iova, (SIZE_T)op->range);
+                st = HwAsMapNullNoFlush(targetAs, op->iova, (SIZE_T)op->range, &needTlbFlush);
                 if (!NT_SUCCESS(st)) {
                     HwAsVaFree(targetAs, op->iova, (SIZE_T)op->range);
                 }
             }
             break;
         case MSM_VM_BIND_OP_RELEASE: {
-            ULONG asFence = HwAsLastFence(targetAs);
-            if (asFence != 0u && !HwIsFenceDonePublic(asFence)) {
-                (void)HwWaitFence(asFence, 2000u);
+            if (!waitedAsFence) {
+                ULONG asFence = HwAsLastFence(targetAs);
+                if (asFence != 0u && !HwIsFenceDonePublic(asFence)) {
+                    (void)HwWaitFence(asFence, 2000u);
+                }
+                waitedAsFence = TRUE;
             }
-            HwAsUnmap(targetAs, op->iova, (SIZE_T)op->range);
+            if (HwAsUnmapNoFlush(targetAs, op->iova, (SIZE_T)op->range)) {
+                needTlbFlush = TRUE;
+            }
             HwAsVaFree(targetAs, op->iova, (SIZE_T)op->range);
             break;
         }
@@ -2664,8 +2678,8 @@ static NTSTATUS VmBind(struct drm_msm_vm_bind *A, PVOID Owner)
             if (!NT_SUCCESS(st)) {
                 break;
             }
-            st = HwAsMapMdlSubrange(targetAs, op->iova, mdl, (SIZE_T)op->obj_offset,
-                                    (SIZE_T)op->range, ro, coherent);
+            st = HwAsMapMdlSubrangeNoFlush(targetAs, op->iova, mdl, (SIZE_T)op->obj_offset,
+                                           (SIZE_T)op->range, ro, coherent, &needTlbFlush);
             KeWaitForSingleObject(&g_BoLock, Executive, KernelMode, FALSE, NULL);
             if (--bo->Refs == 0) {
                 BoFreeLocked(bo, FALSE);
@@ -2674,14 +2688,19 @@ static NTSTATUS VmBind(struct drm_msm_vm_bind *A, PVOID Owner)
             break;
         }
         case MSM_VM_BIND_OP_MAP_NULL:
-            st = HwAsMapNull(targetAs, op->iova, (SIZE_T)op->range);
+            st = HwAsMapNullNoFlush(targetAs, op->iova, (SIZE_T)op->range, &needTlbFlush);
             break;
         case MSM_VM_BIND_OP_UNMAP: {
-            ULONG asFence = HwAsLastFence(targetAs);
-            if (asFence != 0u && !HwIsFenceDonePublic(asFence)) {
-                (void)HwWaitFence(asFence, 2000u);
+            if (!waitedAsFence) {
+                ULONG asFence = HwAsLastFence(targetAs);
+                if (asFence != 0u && !HwIsFenceDonePublic(asFence)) {
+                    (void)HwWaitFence(asFence, 2000u);
+                }
+                waitedAsFence = TRUE;
             }
-            HwAsUnmap(targetAs, op->iova, (SIZE_T)op->range);
+            if (HwAsUnmapNoFlush(targetAs, op->iova, (SIZE_T)op->range)) {
+                needTlbFlush = TRUE;
+            }
             break;
         }
         default:
@@ -2693,6 +2712,11 @@ static NTSTATUS VmBind(struct drm_msm_vm_bind *A, PVOID Owner)
                      i, op->op, op->handle, op->iova, op->range, op->obj_offset, st);
             break;
         }
+    }
+
+    /* Defer SMMU CB0 TLBIASID to once at the end of the VM_BIND op batch */
+    if (needTlbFlush) {
+        HwAsFlushTlb(targetAs);
     }
 
     HwAsRelease(targetAs);
@@ -2730,7 +2754,7 @@ static NTSTATUS GetParam(struct drm_msm_param *A)
     case MSM_PARAM_VA_START:         A->value = A740_VA_USER_START; break;
     case MSM_PARAM_VA_SIZE:          A->value = HwUserVaEnd() - A740_VA_USER_START; break;
     case MSM_PARAM_HIGHEST_BANK_BIT: A->value = A740_HBB; break;
-    case MSM_PARAM_RAYTRACING:       A->value = 0; break;
+    case MSM_PARAM_RAYTRACING:       A->value = 1ULL; break;
     case MSM_PARAM_UBWC_SWIZZLE:     A->value = 0x6ULL; break;
     case MSM_PARAM_MACROTILE_MODE:   A->value = 1ULL; break;
     case MSM_PARAM_UCHE_TRAP_BASE:   A->value = A740_UCHE_TRAP; break;
