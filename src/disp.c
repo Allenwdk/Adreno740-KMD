@@ -11,6 +11,7 @@
 #include "dp.h"
 #include "dp_hw_core.h"
 #include "disp_flip_sync.h"
+#include "disp_rotate.h"
 
 #include "../mdp_scanout.h"
 #define SHENG_FB_PA_DEFAULT   0xB8000000ULL
@@ -53,6 +54,8 @@ static ULONG                    g_LutR[256];
 static ULONG                    g_LutG[256];
 static ULONG                    g_LutB[256];
 static ULONG                    g_LutRowBuf[4096];
+static ULONG                    g_RotTile[32][32];
+static volatile LONG            g_ActiveRotation = (LONG)D3DKMDT_VPPR_IDENTITY;
 static UINT                     g_HwPanelHz = 0;
 static ULONG                    g_ScanCount = 0;
 static ULONG                    g_ScanWinCount = 0;
@@ -1500,6 +1503,14 @@ static BOOLEAN DispTryZeroCopyDirectScanout(A740_ALLOCATION *Al, ULONG SrcPitch,
         Al->Desc.format == 32u) {
         return FALSE;
     }
+    if (a740_rot_needs_sw_transform(
+            (uint32_t)InterlockedCompareExchange(&g_ActiveRotation, 0, 0),
+            Al->Desc.width ? Al->Desc.width : CopyW,
+            Al->Desc.height ? Al->Desc.height : CopyH,
+            g_PostInfo.Width ? g_PostInfo.Width : SHENG_FB_WIDTH,
+            g_PostInfo.Height ? g_PostInfo.Height : SHENG_FB_HEIGHT) != 0u) {
+        return FALSE;
+    }
     if (Al->Bo != NULL) {
         if (Al->Bo->Mdl == NULL) {
             return FALSE;
@@ -1612,6 +1623,13 @@ static BOOLEAN DispTryImmediateDirectFlip(A740_ALLOCATION *Al, PHYSICAL_ADDRESS 
         g_MdpVa == NULL || g_DispCcVa == NULL ||
         InterlockedCompareExchange(&g_DisplayBlank, 0, 0) != 0 ||
         Al == NULL || Al->Desc.format == 32u || Al->Bo == NULL || !Al->Bo->Contiguous || Al->Bo->Mdl == NULL) {
+        return FALSE;
+    }
+    if (a740_rot_needs_sw_transform(
+            (uint32_t)InterlockedCompareExchange(&g_ActiveRotation, 0, 0),
+            Al->Desc.width, Al->Desc.height,
+            g_PostInfo.Width ? g_PostInfo.Width : SHENG_FB_WIDTH,
+            g_PostInfo.Height ? g_PostInfo.Height : SHENG_FB_HEIGHT) != 0u) {
         return FALSE;
     }
     {
@@ -1743,12 +1761,26 @@ VOID DispScanoutWork(VOID)
             if (srcPitch >= 4u) {
                 ULONG pitchW = srcPitch / 4u;
                 ULONG sizeH = (ULONG)(al->Size / srcPitch);
-                copyW = g_PostInfo.Width;
-                copyH = g_PostInfo.Height;
-                if (al->Desc.width != 0 && al->Desc.width < copyW) copyW = al->Desc.width;
-                if (al->Desc.height != 0 && al->Desc.height < copyH) copyH = al->Desc.height;
-                if (pitchW < copyW) copyW = pitchW;
-                if (sizeH < copyH) copyH = sizeH;
+                ULONG fbW = g_PostInfo.Width ? g_PostInfo.Width : SHENG_FB_WIDTH;
+                ULONG fbH = g_PostInfo.Height ? g_PostInfo.Height : SHENG_FB_HEIGHT;
+                ULONG activeRot = (ULONG)InterlockedCompareExchange(&g_ActiveRotation, 0, 0);
+                ULONG rawW = al->Desc.width ? al->Desc.width : (a740_rot_is_portrait(activeRot) ? fbH : fbW);
+                ULONG rawH = al->Desc.height ? al->Desc.height : (a740_rot_is_portrait(activeRot) ? fbW : fbH);
+                ULONG swRot = a740_rot_needs_sw_transform(activeRot, rawW, rawH, fbW, fbH);
+
+                if (swRot != 0u) {
+                    copyW = rawW;
+                    copyH = rawH;
+                    if (pitchW < copyW) copyW = pitchW;
+                    if (sizeH < copyH) copyH = sizeH;
+                } else {
+                    copyW = fbW;
+                    copyH = fbH;
+                    if (al->Desc.width != 0 && al->Desc.width < copyW) copyW = al->Desc.width;
+                    if (al->Desc.height != 0 && al->Desc.height < copyH) copyH = al->Desc.height;
+                    if (pitchW < copyW) copyW = pitchW;
+                    if (sizeH < copyH) copyH = sizeH;
+                }
 
                 if (copyW > 0u && copyH > 0u) {
                     LARGE_INTEGER freq = {0}, t0, t1;
@@ -1764,27 +1796,36 @@ VOID DispScanoutWork(VOID)
                     }
                     g_ShadowDirty = FALSE;
                     t0 = KeQueryPerformanceCounter(&freq);
-                    for (row = 0; row < copyH; row++) {
-                        const UCHAR *srcRow = src + (SIZE_T)row * srcPitch;
-                        PUCHAR fbRow = (PUCHAR)g_FbVa + (SIZE_T)row * g_PostInfo.Pitch;
-                        if (g_ShadowVa != NULL) {
-                            PUCHAR shRow = g_ShadowVa + (SIZE_T)row * g_PostInfo.Pitch;
-                            if (!forceAll && RtlCompareMemory(shRow, srcRow, rowBytes) == rowBytes) {
-                                continue;
+                    if (swRot != 0u) {
+                        dirtyRows = a740_rot_blit_32x32(
+                            swRot, src, copyW, copyH, srcPitch,
+                            (uint8_t *)g_FbVa, g_ShadowVa, fbW, fbH, g_PostInfo.Pitch,
+                            forceAll ? 1 : 0, isRgba ? 1 : 0, g_LutActive ? 1 : 0,
+                            (const uint32_t *)g_LutR, (const uint32_t *)g_LutG, (const uint32_t *)g_LutB,
+                            (uint32_t (*)[32])g_RotTile);
+                    } else {
+                        for (row = 0; row < copyH; row++) {
+                            const UCHAR *srcRow = src + (SIZE_T)row * srcPitch;
+                            PUCHAR fbRow = (PUCHAR)g_FbVa + (SIZE_T)row * g_PostInfo.Pitch;
+                            if (g_ShadowVa != NULL) {
+                                PUCHAR shRow = g_ShadowVa + (SIZE_T)row * g_PostInfo.Pitch;
+                                if (!forceAll && RtlCompareMemory(shRow, srcRow, rowBytes) == rowBytes) {
+                                    continue;
+                                }
+                                RtlCopyMemory(shRow, srcRow, rowBytes);
                             }
-                            RtlCopyMemory(shRow, srcRow, rowBytes);
-                        }
-                        dirtyRows++;
-                        if (isRgba) {
-                            if (!g_LutActive) {
-                                CopyRowRgbaToBgra((PULONG)fbRow, (const ULONG *)srcRow, copyW);
+                            dirtyRows++;
+                            if (isRgba) {
+                                if (!g_LutActive) {
+                                    CopyRowRgbaToBgra((PULONG)fbRow, (const ULONG *)srcRow, copyW);
+                                } else {
+                                    CopyRowRgbaWithLut((PULONG)fbRow, (const ULONG *)srcRow, copyW);
+                                }
+                            } else if (!g_LutActive) {
+                                RtlCopyMemory(fbRow, srcRow, rowBytes);
                             } else {
-                                CopyRowRgbaWithLut((PULONG)fbRow, (const ULONG *)srcRow, copyW);
+                                CopyRowWithLut((PULONG)fbRow, (const ULONG *)srcRow, copyW);
                             }
-                        } else if (!g_LutActive) {
-                            RtlCopyMemory(fbRow, srcRow, rowBytes);
-                        } else {
-                            CopyRowWithLut((PULONG)fbRow, (const ULONG *)srcRow, copyW);
                         }
                     }
                     t1 = KeQueryPerformanceCounter(NULL);
@@ -1818,16 +1859,16 @@ VOID DispScanoutWork(VOID)
                         volatile ULONG *fb = (volatile ULONG *)g_FbVa;
                         SIZE_T stridePx = g_PostInfo.Pitch / 4u;
                         SIZE_T totalPx = g_FbBytes / 4u;
-                        SIZE_T midIdx = (SIZE_T)(copyH / 2u) * stridePx + (SIZE_T)(copyW / 2u);
-                        SIZE_T botIdx = (SIZE_T)(copyH > 8u ? (copyH - 8u) : 0u) * stridePx + (SIZE_T)(copyW / 2u);
+                        SIZE_T midIdx = (SIZE_T)(fbH / 2u) * stridePx + (SIZE_T)(fbW / 2u);
+                        SIZE_T botIdx = (SIZE_T)(fbH > 8u ? (fbH - 8u) : 0u) * stridePx + (SIZE_T)(fbW / 2u);
                         ULONG p0 = (totalPx > 0u) ? fb[0] : 0u;
                         ULONG p1 = (midIdx < totalPx) ? fb[midIdx] : 0u;
                         ULONG p2 = (botIdx < totalPx) ? fb[botIdx] : 0u;
                         ULONG avg = (g_ScanWinCount > 0u) ? (ULONG)(g_ScanUsSum / g_ScanWinCount) : us;
                         ULONG avgRows = (g_ScanWinCount > 0u) ? (ULONG)(g_ScanRowsSum / g_ScanWinCount) : dirtyRows;
                         ULONG flips = (ULONG)InterlockedCompareExchange(&g_FlipCount, 0, 0);
-                        LogPrint("disp: scanout #%u flips=%u last=%u us avg=%u us max=%u us rows=%u/%u (%ux%u pitch=%u->%u bo=%u px=%08x/%08x/%08x)\n",
-                                 g_ScanCount, flips, us, avg, g_ScanUsMax, avgRows, copyH, copyW, copyH,
+                        LogPrint("disp: scanout #%u flips=%u last=%u us avg=%u us max=%u us rows=%u/%u (%ux%u rot=%u pitch=%u->%u bo=%u px=%08x/%08x/%08x)\n",
+                                 g_ScanCount, flips, us, avg, g_ScanUsMax, avgRows, copyH, copyW, copyH, swRot,
                                  srcPitch, g_PostInfo.Pitch, (al->Bo != NULL) ? 1u : 0u, p0, p1, p2);
                         g_ScanWinCount = 0;
                         g_ScanUsSum = 0;
@@ -2424,17 +2465,42 @@ static NTSTATUS DispApplyGammaRamp(const D3DKMDT_GAMMA_RAMP *Ramp, BOOLEAN Kick)
 
 NTSTATUS DispUpdateActiveVidPnPresentPath(const DXGKARG_UPDATEACTIVEVIDPNPRESENTPATH *A)
 {
+    NTSTATUS st = STATUS_SUCCESS;
+    ULONG rawRot;
+    BOOLEAN rotChanged = FALSE;
+
     if (A == NULL) {
         return STATUS_INVALID_PARAMETER;
     }
     if (A->VidPnPresentPathInfo.VidPnTargetId != 0u) {
         return STATUS_SUCCESS;
     }
-    return DispApplyGammaRamp(&A->VidPnPresentPathInfo.GammaRamp, TRUE);
+    rawRot = (ULONG)A->VidPnPresentPathInfo.ContentTransformation.Rotation;
+    if (a740_rot_is_pinned(rawRot)) {
+        ULONG normRot = a740_rot_normalize(rawRot);
+        LONG prev = InterlockedExchange(&g_ActiveRotation, (LONG)normRot);
+        if ((ULONG)prev != normRot) {
+            rotChanged = TRUE;
+            LogPrint("disp: UpdateActiveVidPnPresentPath rotation %ld -> %u (raw=%u)\n",
+                     prev, normRot, rawRot);
+            if (g_ScanLockInit) {
+                KeWaitForSingleObject(&g_ScanLock, Executive, KernelMode, FALSE, NULL);
+                g_ShadowDirty = TRUE;
+                KeReleaseMutex(&g_ScanLock, FALSE);
+            }
+        }
+    }
+    if (A->VidPnPresentPathInfo.GammaRamp.Type != D3DDDI_GAMMARAMP_UNINITIALIZED) {
+        st = DispApplyGammaRamp(&A->VidPnPresentPathInfo.GammaRamp, !rotChanged);
+    }
+    if (rotChanged && g_DispStarted) {
+        DispKickScanout();
+    }
+    return st;
 }
 
 static VOID DispInspectVidPnTopology(PDXGKRNL_INTERFACE Dxgk, D3DKMDT_HVIDPN VidPn,
-                                     BOOLEAN *HasTarget0, UINT *Target0Hz,
+                                     BOOLEAN *HasTarget0, UINT *Target0Hz, UINT *Target0Rot,
                                      BOOLEAN *HasTarget1, A740_DP_TIMING *Target1Timing)
 {
     const DXGK_VIDPN_INTERFACE *vidpnIf = NULL;
@@ -2445,6 +2511,9 @@ static VOID DispInspectVidPnTopology(PDXGKRNL_INTERFACE Dxgk, D3DKMDT_HVIDPN Vid
 
     *HasTarget0 = FALSE;
     *Target0Hz = 120u;
+    if (Target0Rot != NULL) {
+        *Target0Rot = A740_ROT_UNINITIALIZED;
+    }
     *HasTarget1 = FALSE;
     DpGetPreferredTiming(Target1Timing);
 
@@ -2468,6 +2537,9 @@ static VOID DispInspectVidPnTopology(PDXGKRNL_INTERFACE Dxgk, D3DKMDT_HVIDPN Vid
 
         if (path->VidPnTargetId == 0u) {
             *HasTarget0 = TRUE;
+            if (Target0Rot != NULL && a740_rot_is_pinned((ULONG)path->ContentTransformation.Rotation)) {
+                *Target0Rot = a740_rot_normalize((ULONG)path->ContentTransformation.Rotation);
+            }
             if (path->GammaRamp.Type != D3DDDI_GAMMARAMP_UNINITIALIZED) {
                 (VOID)DispApplyGammaRamp(&path->GammaRamp, FALSE);
             }
@@ -2569,17 +2641,24 @@ NTSTATUS DispCommitVidPn(PDXGKRNL_INTERFACE Dxgk, const DXGKARG_COMMITVIDPN *A)
 {
     BOOLEAN hasTgt0 = FALSE, hasTgt1 = FALSE;
     UINT hz = 120u;
+    UINT tgt0Rot = A740_ROT_UNINITIALIZED;
     A740_DP_TIMING dpTiming;
     RtlZeroMemory(&dpTiming, sizeof(dpTiming));
 
     if (A == NULL) {
         return STATUS_INVALID_PARAMETER;
     }
-    DispInspectVidPnTopology(Dxgk, A->hFunctionalVidPn, &hasTgt0, &hz, &hasTgt1, &dpTiming);
-    LogPrint("disp: CommitVidPn src=%u prim=%p pwr=(%u,%u) tgt0=%u(hz=%u) tgt1=%u(%ux%u@%u)\n",
+    DispInspectVidPnTopology(Dxgk, A->hFunctionalVidPn, &hasTgt0, &hz, &tgt0Rot, &hasTgt1, &dpTiming);
+    if (hasTgt0 && a740_rot_is_pinned(tgt0Rot)) {
+        LONG prevRot = InterlockedExchange(&g_ActiveRotation, (LONG)tgt0Rot);
+        if ((UINT)prevRot != tgt0Rot) {
+            LogPrint("disp: CommitVidPn rotation %ld -> %u\n", prevRot, tgt0Rot);
+        }
+    }
+    LogPrint("disp: CommitVidPn src=%u prim=%p pwr=(%u,%u) tgt0=%u(hz=%u rot=%u) tgt1=%u(%ux%u@%u)\n",
              A->AffectedVidPnSourceId, A->hPrimaryAllocation,
              A->Flags.PathPowerTransition, A->Flags.PathPoweredOff,
-             hasTgt0 ? 1u : 0u, hz, hasTgt1 ? 1u : 0u,
+             hasTgt0 ? 1u : 0u, hz, tgt0Rot, hasTgt1 ? 1u : 0u,
              dpTiming.h_active, dpTiming.v_active, dpTiming.refresh_hz);
 
     if (hasTgt0 && (hz == 60u || hz == 120u)) {
@@ -2689,7 +2768,8 @@ static VOID FillVideoSignalFromDpTiming(D3DKMDT_VIDEO_SIGNAL_INFO *V, const A740
 
 static NTSTATUS AddSourceModes(const DXGK_VIDPN_INTERFACE *VidPnIf, D3DKMDT_HVIDPN VidPn,
                                D3DDDI_VIDEO_PRESENT_SOURCE_ID SrcId,
-                               D3DDDI_VIDEO_PRESENT_TARGET_ID TgtId)
+                               D3DDDI_VIDEO_PRESENT_TARGET_ID TgtId,
+                               D3DKMDT_VIDPN_PRESENT_PATH_ROTATION PathRot)
 {
     D3DKMDT_HVIDPNSOURCEMODESET hSet = NULL;
     const DXGK_VIDPNSOURCEMODESET_INTERFACE *setIf = NULL;
@@ -2697,7 +2777,7 @@ static NTSTATUS AddSourceModes(const DXGK_VIDPN_INTERFACE *VidPnIf, D3DKMDT_HVID
     NTSTATUS st;
     static const D3DDDIFORMAT kFmts[2] = { D3DDDIFMT_A8R8G8B8, D3DDDIFMT_X8R8G8B8 };
     UINT w, h, stride;
-    ULONG i;
+    ULONG orientMask, oi, i;
 
     st = VidPnIf->pfnAcquireSourceModeSet(VidPn, SrcId, &hSet, &setIf);
     if (!NT_SUCCESS(st)) {
@@ -2717,36 +2797,52 @@ static NTSTATUS AddSourceModes(const DXGK_VIDPN_INTERFACE *VidPnIf, D3DKMDT_HVID
         w = t.h_active ? t.h_active : 1920u;
         h = t.v_active ? t.v_active : 1080u;
         stride = w * 4u;
+        orientMask = A740_SRC_MODE_LANDSCAPE;
     } else {
         w = g_PostInfo.Width ? g_PostInfo.Width : SHENG_FB_WIDTH;
         h = g_PostInfo.Height ? g_PostInfo.Height : SHENG_FB_HEIGHT;
         stride = g_PostInfo.Pitch ? g_PostInfo.Pitch : SHENG_FB_PITCH;
+        orientMask = a740_rot_source_mode_mask((uint32_t)PathRot);
     }
 
     st = VidPnIf->pfnCreateNewSourceModeSet(VidPn, SrcId, &hSet, &setIf);
     if (!NT_SUCCESS(st)) {
         return st;
     }
-    for (i = 0; i < 2; i++) {
-        D3DKMDT_VIDPN_SOURCE_MODE *m = NULL;
-        st = setIf->pfnCreateNewModeInfo(hSet, &m);
-        if (!NT_SUCCESS(st) || m == NULL) {
-            VidPnIf->pfnReleaseSourceModeSet(VidPn, hSet);
-            return NT_SUCCESS(st) ? STATUS_NO_MEMORY : st;
+    for (oi = 0; oi < 2u; oi++) {
+        UINT mw, mh, mstride;
+        if (oi == 0u) {
+            if ((orientMask & A740_SRC_MODE_LANDSCAPE) == 0u) continue;
+            mw = w;
+            mh = h;
+            mstride = stride;
+        } else {
+            if ((orientMask & A740_SRC_MODE_PORTRAIT) == 0u) continue;
+            mw = h;
+            mh = w;
+            mstride = h * 4u;
         }
-        m->Type = D3DKMDT_RMT_GRAPHICS;
-        m->Format.Graphics.PrimSurfSize.cx = w;
-        m->Format.Graphics.PrimSurfSize.cy = h;
-        m->Format.Graphics.VisibleRegionSize = m->Format.Graphics.PrimSurfSize;
-        m->Format.Graphics.Stride = stride;
-        m->Format.Graphics.PixelFormat = kFmts[i];
-        m->Format.Graphics.ColorBasis = D3DKMDT_CB_SRGB;
-        m->Format.Graphics.PixelValueAccessMode = D3DKMDT_PVAM_DIRECT;
-        st = setIf->pfnAddMode(hSet, m);
-        if (!NT_SUCCESS(st) && st != STATUS_GRAPHICS_MODE_ALREADY_IN_MODESET) {
-            setIf->pfnReleaseModeInfo(hSet, m);
-            VidPnIf->pfnReleaseSourceModeSet(VidPn, hSet);
-            return st;
+        for (i = 0; i < 2; i++) {
+            D3DKMDT_VIDPN_SOURCE_MODE *m = NULL;
+            st = setIf->pfnCreateNewModeInfo(hSet, &m);
+            if (!NT_SUCCESS(st) || m == NULL) {
+                VidPnIf->pfnReleaseSourceModeSet(VidPn, hSet);
+                return NT_SUCCESS(st) ? STATUS_NO_MEMORY : st;
+            }
+            m->Type = D3DKMDT_RMT_GRAPHICS;
+            m->Format.Graphics.PrimSurfSize.cx = mw;
+            m->Format.Graphics.PrimSurfSize.cy = mh;
+            m->Format.Graphics.VisibleRegionSize = m->Format.Graphics.PrimSurfSize;
+            m->Format.Graphics.Stride = mstride;
+            m->Format.Graphics.PixelFormat = kFmts[i];
+            m->Format.Graphics.ColorBasis = D3DKMDT_CB_SRGB;
+            m->Format.Graphics.PixelValueAccessMode = D3DKMDT_PVAM_DIRECT;
+            st = setIf->pfnAddMode(hSet, m);
+            if (!NT_SUCCESS(st) && st != STATUS_GRAPHICS_MODE_ALREADY_IN_MODESET) {
+                setIf->pfnReleaseModeInfo(hSet, m);
+                VidPnIf->pfnReleaseSourceModeSet(VidPn, hSet);
+                return st;
+            }
         }
     }
     st = VidPnIf->pfnAssignSourceModeSet(VidPn, SrcId, hSet);
@@ -2853,8 +2949,28 @@ NTSTATUS DispEnumCofuncModality(PDXGKRNL_INTERFACE Dxgk, const DXGKARG_ENUMVIDPN
     }
 
     while (path != NULL) {
+        BOOLEAN hasPinnedSrc = FALSE;
+        UINT pinnedSrcW = 0u, pinnedSrcH = 0u;
+        {
+            D3DKMDT_HVIDPNSOURCEMODESET sSet = NULL;
+            const DXGK_VIDPNSOURCEMODESET_INTERFACE *sSetIf = NULL;
+            const D3DKMDT_VIDPN_SOURCE_MODE *sPinned = NULL;
+            if (NT_SUCCESS(vidpnIf->pfnAcquireSourceModeSet(A->hConstrainingVidPn, path->VidPnSourceId, &sSet, &sSetIf)) &&
+                sSetIf != NULL) {
+                if (NT_SUCCESS(sSetIf->pfnAcquirePinnedModeInfo(sSet, &sPinned)) && sPinned != NULL) {
+                    if (sPinned->Type == D3DKMDT_RMT_GRAPHICS) {
+                        hasPinnedSrc = TRUE;
+                        pinnedSrcW = sPinned->Format.Graphics.PrimSurfSize.cx;
+                        pinnedSrcH = sPinned->Format.Graphics.PrimSurfSize.cy;
+                    }
+                    sSetIf->pfnReleaseModeInfo(sSet, sPinned);
+                }
+                vidpnIf->pfnReleaseSourceModeSet(A->hConstrainingVidPn, sSet);
+            }
+        }
         if (A->EnumPivotType != D3DKMDT_EPT_VIDPNSOURCE || A->EnumPivot.VidPnSourceId != path->VidPnSourceId) {
-            st = AddSourceModes(vidpnIf, A->hConstrainingVidPn, path->VidPnSourceId, path->VidPnTargetId);
+            st = AddSourceModes(vidpnIf, A->hConstrainingVidPn, path->VidPnSourceId, path->VidPnTargetId,
+                                path->ContentTransformation.Rotation);
             if (!NT_SUCCESS(st)) {
                 topoIf->pfnReleasePathInfo(topo, path);
                 return st;
@@ -2883,8 +2999,17 @@ NTSTATUS DispEnumCofuncModality(PDXGKRNL_INTERFACE Dxgk, const DXGKARG_ENUMVIDPN
                  A->EnumPivot.VidPnTargetId != path->VidPnTargetId) &&
                 path->ContentTransformation.Rotation == D3DKMDT_VPPR_UNPINNED) {
                 RtlZeroMemory(&p.ContentTransformation.RotationSupport, sizeof(p.ContentTransformation.RotationSupport));
-                p.ContentTransformation.RotationSupport.Identity = 1;
-                p.ContentTransformation.RotationSupport.Offset0 = 1;
+                if (path->VidPnTargetId == 0u) {
+                    UINT supMask = a740_rot_support_mask(hasPinnedSrc ? 1 : 0, pinnedSrcW, pinnedSrcH);
+                    p.ContentTransformation.RotationSupport.Identity  = (supMask & A740_ROT_SUP_IDENTITY) ? 1u : 0u;
+                    p.ContentTransformation.RotationSupport.Rotate90  = (supMask & A740_ROT_SUP_90)       ? 1u : 0u;
+                    p.ContentTransformation.RotationSupport.Rotate180 = (supMask & A740_ROT_SUP_180)      ? 1u : 0u;
+                    p.ContentTransformation.RotationSupport.Rotate270 = (supMask & A740_ROT_SUP_270)      ? 1u : 0u;
+                    p.ContentTransformation.RotationSupport.Offset0   = 1u;
+                } else {
+                    p.ContentTransformation.RotationSupport.Identity = 1u;
+                    p.ContentTransformation.RotationSupport.Offset0  = 1u;
+                }
                 changed = TRUE;
             }
             if (changed) {
