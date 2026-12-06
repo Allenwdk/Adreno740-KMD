@@ -648,8 +648,33 @@ static VOID ScanDpc(PKDPC Dpc, PVOID Ctx, PVOID Arg1, PVOID Arg2)
 }
 
 static VOID DispRecordCommittedFlip(PHYSICAL_ADDRESS PrimaryAddr, ULONGLONG PresentId,
-                                    BOOLEAN HwAddrChanged, ULONG FrameBeforeFlush, BOOLEAN HwCheck)
+                                    BOOLEAN HwAddrChanged, ULONG FrameBeforeFlush,
+                                    ULONG CtlFlushBefore, BOOLEAN HwCheck)
 {
+    /* Before recording a newer flip N+1, check if the previous pending flip N already
+     * latched at hardware VBlank between the last software VSync tick and now.
+     * Promoting N immediately prevents PresentId starvation during continuous 120 Hz
+     * flips that arrive out-of-phase with the software VSync timer. */
+    {
+        LONG prevSeq = InterlockedCompareExchange(&g_MpoFlushPendingSeq, 0, 0);
+        if (prevSeq != 0) {
+            ULONG prevFrame = (ULONG)InterlockedCompareExchange(&g_MpoFlushFrameCount, 0, 0);
+            BOOLEAN prevHwCheck = (InterlockedCompareExchange(&g_MpoFlushNeedsHwCheck, 0, 0) != 0);
+            if (!prevHwCheck ||
+                a740_dpu_is_flip_latched(CtlFlushBefore, g_ActiveFlushMask, FrameBeforeFlush, prevFrame, 0)) {
+                LONG64 prevCommId = InterlockedCompareExchange64(&g_MpoCommittedPresentId, 0, 0);
+                PHYSICAL_ADDRESS prevCommAddr = g_CommittedFlipAddr;
+                if (InterlockedCompareExchange(&g_MpoFlushPendingSeq, 0, prevSeq) == prevSeq) {
+                    if (prevCommId != 0LL) {
+                        InterlockedExchange64(&g_MpoLatchedPresentId, prevCommId);
+                    }
+                    g_LatchedFlipAddr = prevCommAddr;
+                    InterlockedExchange(&g_MpoPendingTicks, 0);
+                }
+            }
+        }
+    }
+
     g_CommittedFlipAddr = PrimaryAddr;
     if (PresentId != 0ULL) {
         InterlockedExchange64(&g_MpoCommittedPresentId, (LONG64)PresentId);
@@ -1444,7 +1469,8 @@ static BOOLEAN DispComputeDirectScanoutPa(ULONGLONG MdlBasePa, ULONGLONG BoSize,
 }
 
 static BOOLEAN DispTryZeroCopyDirectScanout(A740_ALLOCATION *Al, ULONG SrcPitch, ULONG CopyW, ULONG CopyH,
-                                            BOOLEAN *OutAddrChanged, ULONG *OutFrameBeforeFlush)
+                                            BOOLEAN *OutAddrChanged, ULONG *OutFrameBeforeFlush,
+                                            ULONG *OutCtlFlushBefore)
 {
     PMDL mdl;
     PPFN_NUMBER pfns;
@@ -1518,6 +1544,9 @@ static BOOLEAN DispTryZeroCopyDirectScanout(A740_ALLOCATION *Al, ULONG SrcPitch,
     ULONG frameBefore = (g_IntfTimingValid && g_MdpVa != NULL)
                       ? MmioR32(g_MdpVa, DPU_INTF1_OFFSET + DPU_INTF_FRAME_COUNT_REG)
                       : 0u;
+    ULONG ctlFlushBefore = (g_IntfTimingValid && g_MdpVa != NULL)
+                         ? MmioR32(g_MdpVa, g_ActiveCtlOff + DPU_CTL_FLUSH)
+                         : 0u;
     if (addrChanged) {
         MmioW32(g_MdpVa, g_LeftSsppOff + DPU_SSPP_SRC0_ADDR, (ULONG)basePa);
         MmioW32(g_MdpVa, g_LeftSsppOff + DPU_SSPP_SRC_YSTRIDE0, SrcPitch);
@@ -1531,6 +1560,7 @@ static BOOLEAN DispTryZeroCopyDirectScanout(A740_ALLOCATION *Al, ULONG SrcPitch,
     InterlockedExchange(&g_DirectFlipBusy, 0);
     if (OutAddrChanged != NULL) *OutAddrChanged = addrChanged;
     if (OutFrameBeforeFlush != NULL) *OutFrameBeforeFlush = frameBefore;
+    if (OutCtlFlushBefore != NULL) *OutCtlFlushBefore = ctlFlushBefore;
 
     if (flipNum == 1u && g_AppsSmmuVa != NULL && g_MdssSmmuCbOff != 0u) {
         KeStallExecutionProcessor(500u);
@@ -1567,8 +1597,11 @@ static BOOLEAN DispTryImmediateDirectFlip(A740_ALLOCATION *Al, PHYSICAL_ADDRESS 
         Al == NULL || Al->Desc.format == 32u || Al->Bo == NULL || !Al->Bo->Contiguous || Al->Bo->Mdl == NULL) {
         return FALSE;
     }
-    if (Al->Bo->LastFence != 0u && !HwIsFenceDonePublic(Al->Bo->LastFence)) {
-        return FALSE; /* GPU still rendering this buffer: let DispScanThread wait cleanly */
+    {
+        ULONG fastFence = MsmBoLastFenceFast(Al->Bo);
+        if (fastFence != 0u && !HwIsFenceDonePublic(fastFence)) {
+            return FALSE; /* GPU still rendering this buffer (explicit or BDA/VM_BIND): let DispScanThread wait cleanly */
+        }
     }
     srcPitch = Al->Desc.pitch ? Al->Desc.pitch : g_PostInfo.Pitch;
     if (srcPitch < 4u) {
@@ -1608,6 +1641,9 @@ static BOOLEAN DispTryImmediateDirectFlip(A740_ALLOCATION *Al, PHYSICAL_ADDRESS 
     frameBefore = g_IntfTimingValid
                 ? MmioR32(g_MdpVa, DPU_INTF1_OFFSET + DPU_INTF_FRAME_COUNT_REG)
                 : 0u;
+    ULONG ctlFlushBefore = g_IntfTimingValid
+                         ? MmioR32(g_MdpVa, g_ActiveCtlOff + DPU_CTL_FLUSH)
+                         : 0u;
     if (addrChanged) {
         MmioW32(g_MdpVa, g_LeftSsppOff + DPU_SSPP_SRC0_ADDR, (ULONG)basePa);
         MmioW32(g_MdpVa, g_LeftSsppOff + DPU_SSPP_SRC_YSTRIDE0, srcPitch);
@@ -1618,7 +1654,7 @@ static BOOLEAN DispTryImmediateDirectFlip(A740_ALLOCATION *Al, PHYSICAL_ADDRESS 
     g_DirectFlipCount++;
     flipNum = g_DirectFlipCount;
     g_LastDirectPa = basePa;
-    DispRecordCommittedFlip(PrimaryAddr, PresentId, addrChanged, frameBefore, g_IntfTimingValid);
+    DispRecordCommittedFlip(PrimaryAddr, PresentId, addrChanged, frameBefore, ctlFlushBefore, g_IntfTimingValid);
     g_ScanCount++;
     g_ShadowDirty = TRUE;
     InterlockedExchange(&g_DirectFlipBusy, 0);
@@ -1671,9 +1707,10 @@ VOID DispScanoutWork(VOID)
             if (sizeH < copyH) copyH = sizeH;
             BOOLEAN addrChanged = FALSE;
             ULONG frameBefore = 0u;
+            ULONG ctlFlushBefore = 0u;
             if (copyW > 0u && copyH > 0u &&
-                DispTryZeroCopyDirectScanout(al, srcPitch, copyW, copyH, &addrChanged, &frameBefore)) {
-                DispRecordCommittedFlip(addr, pendingId, addrChanged, frameBefore, g_IntfTimingValid);
+                DispTryZeroCopyDirectScanout(al, srcPitch, copyW, copyH, &addrChanged, &frameBefore, &ctlFlushBefore)) {
+                DispRecordCommittedFlip(addr, pendingId, addrChanged, frameBefore, ctlFlushBefore, g_IntfTimingValid);
                 g_ScanCount++;
                 g_ShadowDirty = TRUE;
                 KeReleaseMutex(&g_ScanLock, FALSE);
@@ -1740,11 +1777,14 @@ VOID DispScanoutWork(VOID)
                     ULONG revertFrame = (g_IntfTimingValid && g_MdpVa != NULL)
                                       ? MmioR32(g_MdpVa, DPU_INTF1_OFFSET + DPU_INTF_FRAME_COUNT_REG)
                                       : 0u;
+                    ULONG revertCtlFlush = (g_IntfTimingValid && g_MdpVa != NULL)
+                                         ? MmioR32(g_MdpVa, g_ActiveCtlOff + DPU_CTL_FLUSH)
+                                         : 0u;
                     if (g_LastDirectPa != 0ULL) {
                         KeMemoryBarrier();
                         DispRevertToSplashFbEx(FALSE, al);
                     }
-                    DispRecordCommittedFlip(addr, pendingId, needRevert, revertFrame, g_IntfTimingValid);
+                    DispRecordCommittedFlip(addr, pendingId, needRevert, revertFrame, revertCtlFlush, g_IntfTimingValid);
                     g_ScanCount++;
                     g_ScanWinCount++;
                     g_ScanRowsSum += dirtyRows;

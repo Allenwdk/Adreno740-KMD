@@ -1224,10 +1224,13 @@ A740_AS *HwDefaultAs(VOID)
     return g_DefaultAs;
 }
 
+static volatile LONG g_AsidLastFence[256] = {0};
+
 ULONGLONG HwAsTtbr0Pa(const A740_AS *As)   { return (As != NULL) ? As->L1Pa : 0ULL; }
 USHORT    HwAsId(const A740_AS *As)        { return (As != NULL) ? As->Asid : 0u; }
 PVOID     HwAsProcessTag(const A740_AS *As){ return (As != NULL) ? As->ProcessTag : NULL; }
 ULONG     HwAsLastFence(const A740_AS *As) { return (As != NULL) ? As->LastSubmitFence : 0u; }
+ULONG     HwAsidLastFence(USHORT Asid)     { return (ULONG)InterlockedCompareExchange(&g_AsidLastFence[Asid & 0xFFu], 0, 0); }
 
 /* Kernel TTBR1 global 3-level table mapper (L1 slot 0 only, covers SQE/RING/MEMPTRS/PWRUP/PREEMPT) */
 static BOOLEAN KernTtbr1MapLocked(ULONGLONG Off, ULONGLONG ContigPa, SIZE_T Pages, ULONGLONG Attr)
@@ -4443,6 +4446,7 @@ NTSTATUS HwSubmitPrioEx(ULONG Prio, A740_AS *As, const ULONGLONG *IbIova, const 
     if (g_NextFence == 0) g_NextFence = 1;
     if (targetAs != NULL) {
         targetAs->LastSubmitFence = seq;
+        InterlockedExchange(&g_AsidLastFence[targetAs->Asid & 0xFFu], (LONG)seq);
     }
     A740SchedOnSubmit(&g_Sched, ring, seq);
     volatile ULONG *rva = g_RingVa[ring];
