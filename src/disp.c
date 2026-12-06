@@ -3617,13 +3617,15 @@ static NTSTATUS AddSourceModes(const DXGK_VIDPN_INTERFACE *VidPnIf, D3DKMDT_HVID
     const D3DKMDT_VIDPN_SOURCE_MODE *pinned = NULL;
     NTSTATUS st;
     static const D3DDDIFORMAT kFmts[2] = { D3DDDIFMT_A8R8G8B8, D3DDDIFMT_X8R8G8B8 };
-    UINT modeW[6], modeH[6], modeStride[6];
+    UINT modeW[16], modeH[16], modeStride[16];
     ULONG modeCount = 0u;
     UINT panelW = g_PostInfo.Width ? g_PostInfo.Width : SHENG_FB_WIDTH;
     UINT panelH = g_PostInfo.Height ? g_PostInfo.Height : SHENG_FB_HEIGHT;
     UINT panelStride = g_PostInfo.Pitch ? g_PostInfo.Pitch : SHENG_FB_PITCH;
+    A740_DP_TIMING dpModes[A740_DP_MAX_MODES];
     A740_DP_TIMING dpT;
-    UINT dpW, dpH;
+    ULONG dpModeCnt = 0u;
+    UINT maxDpW = 0u, maxDpH = 0u;
 
     st = VidPnIf->pfnAcquireSourceModeSet(VidPn, SrcId, &hSet, &setIf);
     if (!NT_SUCCESS(st)) {
@@ -3637,9 +3639,8 @@ static NTSTATUS AddSourceModes(const DXGK_VIDPN_INTERFACE *VidPnIf, D3DKMDT_HVID
     }
     VidPnIf->pfnReleaseSourceModeSet(VidPn, hSet);
 
-    DpGetPreferredTiming(&dpT);
-    dpW = dpT.h_active ? dpT.h_active : 1920u;
-    dpH = dpT.v_active ? dpT.v_active : 1080u;
+    RtlZeroMemory(dpModes, sizeof(dpModes));
+    RtlZeroMemory(&dpT, sizeof(dpT));
 
     /* Helper macro to append deduplicated (w, h, stride) source mode */
 #define APPEND_SRC_MODE(_w, _h, _st) do { \
@@ -3647,7 +3648,7 @@ static NTSTATUS AddSourceModes(const DXGK_VIDPN_INTERFACE *VidPnIf, D3DKMDT_HVID
         for (ULONG _k = 0u; _k < modeCount; _k++) { \
             if (modeW[_k] == (_w) && modeH[_k] == (_h)) { _dup = TRUE; break; } \
         } \
-        if (!_dup && modeCount < 6u && (_w) > 0u && (_h) > 0u) { \
+        if (!_dup && modeCount < 16u && (_w) > 0u && (_h) > 0u) { \
             modeW[modeCount] = (_w); \
             modeH[modeCount] = (_h); \
             modeStride[modeCount] = (_st); \
@@ -3665,14 +3666,33 @@ static NTSTATUS AddSourceModes(const DXGK_VIDPN_INTERFACE *VidPnIf, D3DKMDT_HVID
         }
     }
     if ((TargetMask & 2u) != 0u) {
-        APPEND_SRC_MODE(dpW, dpH, dpW * 4u);
+        dpModeCnt = DpGetSupportedTimings(dpModes, A740_DP_MAX_MODES);
+        for (ULONG di = 0u; di < dpModeCnt; di++) {
+            UINT w = dpModes[di].h_active;
+            UINT h = dpModes[di].v_active;
+            if (w > 0u && h > 0u) {
+                if (w > maxDpW) maxDpW = w;
+                if (h > maxDpH) maxDpH = h;
+                APPEND_SRC_MODE(w, h, w * 4u);
+            }
+        }
+        if (dpModeCnt == 0u) {
+            UINT dpW = 1920u, dpH = 1080u;
+            if (DpGetPreferredTiming(&dpT) && dpT.h_active > 0u && dpT.v_active > 0u) {
+                dpW = dpT.h_active;
+                dpH = dpT.v_active;
+            }
+            maxDpW = dpW;
+            maxDpH = dpH;
+            APPEND_SRC_MODE(dpW, dpH, dpW * 4u);
+        }
     }
     if (modeCount == 0u) {
         APPEND_SRC_MODE(panelW, panelH, panelStride);
     }
     /* Common standard modes for Clone / scaled selection across mismatched aspect ratios */
     if ((TargetMask & 2u) != 0u) {
-        if (dpW >= 2560u && dpH >= 1440u) {
+        if (maxDpW >= 2560u && maxDpH >= 1440u) {
             APPEND_SRC_MODE(2560u, 1440u, 2560u * 4u);
         }
         APPEND_SRC_MODE(1920u, 1080u, 1920u * 4u);
@@ -3742,7 +3762,9 @@ static NTSTATUS AddTargetModes(const DXGK_VIDPN_INTERFACE *VidPnIf, D3DKMDT_HVID
     }
     if (TgtId == 1u) {
         A740_DP_TIMING modes[A740_DP_MAX_MODES];
-        ULONG mCnt = DpGetSupportedTimings(modes, A740_DP_MAX_MODES);
+        ULONG mCnt;
+        RtlZeroMemory(modes, sizeof(modes));
+        mCnt = DpGetSupportedTimings(modes, A740_DP_MAX_MODES);
         if (mCnt == 0u) {
             DpGetPreferredTiming(&modes[0]);
             mCnt = 1u;
@@ -3961,7 +3983,9 @@ NTSTATUS DispRecommendMonitorModes(const DXGKARG_RECOMMENDMONITORMODES *A)
     ifm = A->pMonitorSourceModeSetInterface;
     if (A->VideoPresentTargetId == 1u) {
         A740_DP_TIMING modes[A740_DP_MAX_MODES];
-        ULONG mCnt = DpGetSupportedTimings(modes, A740_DP_MAX_MODES);
+        ULONG mCnt;
+        RtlZeroMemory(modes, sizeof(modes));
+        mCnt = DpGetSupportedTimings(modes, A740_DP_MAX_MODES);
         if (mCnt == 0u) {
             DpGetPreferredTiming(&modes[0]);
             mCnt = 1u;

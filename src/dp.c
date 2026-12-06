@@ -699,6 +699,7 @@ static KSPIN_LOCK       g_DpIpcLock;
 static BOOLEAN          g_DpIpcInit = FALSE;
 static volatile ULONG   g_DpPendingPacked = 0u;
 static volatile BOOLEAN g_DpHasPending = FALSE;
+static volatile LONG    g_DpHpdBounceHidden = 0;
 static KEVENT           g_DpWorkEvent;
 static KEVENT           g_DpStopEvent;
 static PKTHREAD         g_DpWorkerThread = NULL;
@@ -1317,15 +1318,19 @@ static VOID DpProcessAltModeEvent(const A740_DP_ALTMODE_EVENT *ev)
     KeReleaseMutex(&g_DpLock, FALSE);
 
     /* Notify WDDM outside g_DpLock; if monitor reconnected without a separate disconnect
-     * (e.g. rapid Dual-Mode switch), bounce disconnected->connected so OS re-reads EDID! */
+     * (e.g. rapid Dual-Mode switch or Short-HPD EDID change), hide connection via
+     * g_DpHpdBounceHidden while bouncing disconnected->connected so QueryChildStatus
+     * reports FALSE and Windows tears down stale EDID/mode caches cleanly! */
     if (notifyHpd) {
         if (notifyState && wasConnected) {
+            InterlockedExchange(&g_DpHpdBounceHidden, 1);
             DispNotifyDpHotplug(FALSE);
             {
                 LARGE_INTEGER dt;
-                dt.QuadPart = -1000000LL; /* 100 ms so Windows sees clean unplug->replug */
+                dt.QuadPart = -1500000LL; /* 150 ms so Windows sees clean unplug->replug */
                 KeDelayExecutionThread(KernelMode, FALSE, &dt);
             }
+            InterlockedExchange(&g_DpHpdBounceHidden, 0);
         }
         DispNotifyDpHotplug(notifyState);
     }
@@ -1394,6 +1399,7 @@ VOID DpInitAndProbe(VOID)
     volatile UCHAR *dp  = NULL;
 
     RtlZeroMemory(&g_DpState, sizeof(g_DpState));
+    InterlockedExchange(&g_DpHpdBounceHidden, 0);
     if (KeGetCurrentIrql() != PASSIVE_LEVEL) {
         return;
     }
@@ -1777,16 +1783,18 @@ VOID DpStop(VOID)
     g_DpState.stream_active = 0U;
     g_DpState.connected = 0U;
     g_DpState.link_trained = 0U;
+    InterlockedExchange(&g_DpHpdBounceHidden, 0);
 }
 
 BOOLEAN DpIsConnected(VOID)
 {
-    return g_DpState.connected ? TRUE : FALSE;
+    return (g_DpState.connected && InterlockedCompareExchange(&g_DpHpdBounceHidden, 0, 0) == 0)
+         ? TRUE : FALSE;
 }
 
 BOOLEAN DpGetEdid(PUCHAR OutBuf, ULONG BufLen, PULONG OutLen)
 {
-    if (!g_DpState.connected || g_DpState.edid_len < 128U || OutBuf == NULL || BufLen < g_DpState.edid_len) {
+    if (!DpIsConnected() || g_DpState.edid_len < 128U || OutBuf == NULL || BufLen < g_DpState.edid_len) {
         return FALSE;
     }
     RtlCopyMemory(OutBuf, g_DpState.edid, g_DpState.edid_len);
@@ -1796,7 +1804,17 @@ BOOLEAN DpGetEdid(PUCHAR OutBuf, ULONG BufLen, PULONG OutLen)
 
 BOOLEAN DpGetPreferredTiming(A740_DP_TIMING *OutTiming)
 {
-    if (!g_DpState.connected || OutTiming == NULL || g_DpState.active_timing.h_active == 0U) {
+    if (!DpIsConnected() || OutTiming == NULL) {
+        return FALSE;
+    }
+    /* Always return the monitor's immutable EDID preferred mode (supported_modes[0]) rather than
+     * active_timing, which tracks the currently streaming resolution (e.g. 1080p) and would
+     * otherwise erase higher resolutions (4K / 1440p) from Windows's Source Mode Set! */
+    if (g_DpState.supported_mode_count > 0U && g_DpState.supported_modes[0].h_active > 0U) {
+        *OutTiming = g_DpState.supported_modes[0];
+        return TRUE;
+    }
+    if (g_DpState.active_timing.h_active == 0U) {
         return FALSE;
     }
     *OutTiming = g_DpState.active_timing;
@@ -1806,7 +1824,7 @@ BOOLEAN DpGetPreferredTiming(A740_DP_TIMING *OutTiming)
 ULONG DpGetSupportedTimings(A740_DP_TIMING *OutModes, ULONG MaxModes)
 {
     ULONG cnt, i;
-    if (!g_DpState.connected || OutModes == NULL || MaxModes == 0u) {
+    if (!DpIsConnected() || OutModes == NULL || MaxModes == 0u) {
         return 0u;
     }
     cnt = g_DpState.supported_mode_count;
