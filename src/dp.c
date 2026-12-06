@@ -837,7 +837,10 @@ typedef struct _DP_KERNEL_IO_CTX {
     volatile UCHAR *GccVa;
     volatile UCHAR *Se0Va;
     BOOLEAN         Se0ClockLive;
+    BOOLEAN         QmpClockLive;
 } DP_KERNEL_IO_CTX;
+
+static BOOLEAN DpEnsureQmpGccClocks(DP_KERNEL_IO_CTX *k);
 
 static BOOLEAN DpKernelEnsureQup1Se0(DP_KERNEL_IO_CTX *k)
 {
@@ -883,7 +886,9 @@ static uint32_t DpKernelRd32(void *ctx, A740_DP_MMIO_REGION reg, uint32_t off)
     case A740_DP_MMIO_DISPCC:
         return (k->DispCcVa != NULL && off < SM8550_SZ_DISP_CC) ? DpRd32(k->DispCcVa, off) : 0U;
     case A740_DP_MMIO_QMP:
-        return (k->QmpVa != NULL && off < SM8550_SZ_QMP_COMBO_PHY) ? DpRd32(k->QmpVa, off) : 0U;
+        /* STRICT clock/GDSC gate: NEVER touch QMP Combo PHY (0x088E8000) unless USB3 PHY GDSC & AUX clocks are live! */
+        if (k->QmpVa == NULL || off >= SM8550_SZ_QMP_COMBO_PHY || !DpEnsureQmpGccClocks(k)) return 0U;
+        return DpRd32(k->QmpVa, off);
     case A740_DP_MMIO_DP:
         /* STRICT clock gate: NEVER read 0x0AE90000 unless AUX_CBCR (0x8058) CLK_OFF == 0! */
         if (k->DpVa == NULL || k->DispCcVa == NULL || off >= SM8550_SZ_DP_ALL) return 0U;
@@ -902,7 +907,8 @@ static void DpKernelWr32(void *ctx, A740_DP_MMIO_REGION reg, uint32_t off, uint3
         if (k->DispCcVa != NULL && off < SM8550_SZ_DISP_CC) DpWr32(k->DispCcVa, off, val);
         break;
     case A740_DP_MMIO_QMP:
-        if (k->QmpVa != NULL && off < SM8550_SZ_QMP_COMBO_PHY) DpWr32(k->QmpVa, off, val);
+        if (k->QmpVa == NULL || off >= SM8550_SZ_QMP_COMBO_PHY || !DpEnsureQmpGccClocks(k)) return;
+        DpWr32(k->QmpVa, off, val);
         break;
     case A740_DP_MMIO_DP:
         if (k->DpVa == NULL || k->DispCcVa == NULL || off >= SM8550_SZ_DP_ALL) return;
@@ -988,6 +994,7 @@ static VOID DpKernelIoClose(DP_KERNEL_IO_CTX *k)
         k->DispCcVa = NULL;
     }
     k->Se0ClockLive = FALSE;
+    k->QmpClockLive = FALSE;
 }
 
 static BOOLEAN DpConfigureFsa4480(A740_DP_ORIENTATION orient, A740_DP_PIN_ASSIGN pin)
@@ -1059,13 +1066,16 @@ static VOID DpEnsurePs5169Init(const A740_DP_HW_IO *io)
     }
 }
 
-static VOID DpEnsureQmpGccClocks(DP_KERNEL_IO_CTX *k)
+static BOOLEAN DpEnsureQmpGccClocks(DP_KERNEL_IO_CTX *k)
 {
     PHYSICAL_ADDRESS pa;
+    if (k->QmpClockLive && k->GccVa != NULL) {
+        return TRUE;
+    }
     if (k->GccVa == NULL) {
         pa.QuadPart = 0x00100000LL;
         k->GccVa = (volatile UCHAR *)MmMapIoSpaceEx(pa, 0x60000u, PAGE_READWRITE | PAGE_NOCACHE);
-        if (k->GccVa == NULL) return;
+        if (k->GccVa == NULL) return FALSE;
     }
 
     ULONG gdscr  = DpRd32(k->GccVa, 0x50018u); /* GCC USB3_PHY_GDSC */
@@ -1097,7 +1107,13 @@ static VOID DpEnsureQmpGccClocks(DP_KERNEL_IO_CTX *k)
             KeStallExecutionProcessor(10u);
         }
     }
-    LogPrint("dp: GCC QMP gdscr=%08x aux=%08x comAux=%08x pipe=%08x\n", gdscr, aux, comAux, pipe);
+    BOOLEAN ok = (BOOLEAN)((gdscr & 0x80000000u) != 0u &&
+                           (aux & 0x80000000u) == 0u &&
+                           (comAux & 0x80000000u) == 0u);
+    k->QmpClockLive = ok;
+    LogPrint("dp: GCC QMP gdscr=%08x aux=%08x comAux=%08x pipe=%08x ok=%u\n",
+             gdscr, aux, comAux, pipe, ok ? 1u : 0u);
+    return ok;
 }
 
 static VOID DpProcessAltModeEvent(const A740_DP_ALTMODE_EVENT *ev)
@@ -1567,11 +1583,15 @@ VOID DpStopVideoStream(VOID)
     KeWaitForSingleObject(&g_DpLock, Executive, KernelMode, FALSE, NULL);
     if (g_DpState.stream_active && g_DpState.clocks_active) {
         DpKernelIoOpen(&kctx, &io);
-        dp_link_wr(&io, DP_LINK_STATE_CTRL, DP_STATE_CTRL_PUSH_IDLE);
-        DpKernelUdelay(&kctx, 1000U);
-        dp_link_wr(&io, DP_LINK_STATE_CTRL, 0U);
-        /* Only gate PIXEL0 clock here; keep LINK + LINK_INTF clocks live while link stays trained! */
-        dispcc_cbcr_disable(&io, DISP_CC_MDSS_DPTX0_PIXEL0_CBCR);
+        if (a740_dispcc_mdss_ready(&io)) {
+            if ((DpKernelRd32(&kctx, A740_DP_MMIO_DISPCC, DISP_CC_MDSS_DPTX0_LINK_CBCR) & 0x80000001u) == 1u) {
+                dp_link_wr(&io, DP_LINK_STATE_CTRL, DP_STATE_CTRL_PUSH_IDLE);
+                DpKernelUdelay(&kctx, 1000U);
+                dp_link_wr(&io, DP_LINK_STATE_CTRL, 0U);
+            }
+            /* Only gate PIXEL0 clock here; keep LINK + LINK_INTF clocks live while link stays trained! */
+            dispcc_cbcr_disable_wait(&io, DISP_CC_MDSS_DPTX0_PIXEL0_CBCR);
+        }
         DpKernelIoClose(&kctx);
         g_DpState.stream_active = 0U;
     }
@@ -1713,6 +1733,7 @@ VOID DpStop(VOID)
     }
 
     if (KeGetCurrentIrql() == PASSIVE_LEVEL && g_DpLockInit) {
+        DispDpQuiescePipelineBeforeClockGate();
         if (g_DpState.audio_enabled) {
             (VOID)DpAudioConfigure(0U, 0U, 0U, FALSE);
         }

@@ -1242,6 +1242,15 @@ static void dispcc_cbcr_disable(const A740_DP_HW_IO *io, uint32_t cbcr)
     hw_wr32(io, A740_DP_MMIO_DISPCC, cbcr, v & ~0x01U);
 }
 
+static void dispcc_cbcr_disable_wait(const A740_DP_HW_IO *io, uint32_t cbcr)
+{
+    uint32_t v = hw_rd32(io, A740_DP_MMIO_DISPCC, cbcr);
+    if ((v & 0x01U) != 0U) {
+        hw_wr32(io, A740_DP_MMIO_DISPCC, cbcr, v & ~0x01U);
+        (void)hw_poll_mask(io, A740_DP_MMIO_DISPCC, cbcr, 0x80000000U, 0x80000000U, 10U, 5000U);
+    }
+}
+
 int a740_dispcc_mdss_ready(const A740_DP_HW_IO *io)
 {
     uint32_t gdscr, ahb;
@@ -1272,18 +1281,27 @@ int a740_dispcc_enable_aux_clk(const A740_DP_HW_IO *io)
 
 int a740_dispcc_enable_link_clks(const A740_DP_HW_IO *io)
 {
+    uint32_t link_cbcr, link_cfg;
     if (!a740_dispcc_mdss_ready(io)) {
         return -1;
     }
-    /* LINK RCGR @ 0x8170: parent_map_7 src_sel=1 (P_DP0_PHY_PLL_LINK_CLK), pre_div=0 (div 1) */
-    hw_wr32(io, A740_DP_MMIO_DISPCC, DISP_CC_MDSS_DPTX0_LINK_RCGR + 0x04U, (1U << 8));
-    if (dispcc_rcg_update(io, DISP_CC_MDSS_DPTX0_LINK_RCGR) != 0) {
-        return -2;
+    /* Never reprogram LINK_RCGR while LINK_CBCR is already actively clocked on the right parent */
+    link_cbcr = hw_rd32(io, A740_DP_MMIO_DISPCC, DISP_CC_MDSS_DPTX0_LINK_CBCR);
+    link_cfg  = hw_rd32(io, A740_DP_MMIO_DISPCC, DISP_CC_MDSS_DPTX0_LINK_RCGR + 0x04U);
+    if ((link_cbcr & 0x80000001U) != 0x00000001U || link_cfg != (1U << 8)) {
+        dispcc_cbcr_disable_wait(io, DISP_CC_MDSS_DPTX0_LINK_INTF_CBCR);
+        dispcc_cbcr_disable_wait(io, DISP_CC_MDSS_DPTX0_LINK_CBCR);
+        /* LINK RCGR @ 0x8170: parent_map_7 src_sel=1 (P_DP0_PHY_PLL_LINK_CLK), pre_div=0 (div 1) */
+        hw_wr32(io, A740_DP_MMIO_DISPCC, DISP_CC_MDSS_DPTX0_LINK_RCGR + 0x04U, (1U << 8));
+        if (dispcc_rcg_update(io, DISP_CC_MDSS_DPTX0_LINK_RCGR) != 0) {
+            return -2;
+        }
+        /* Enable DPTX0_LINK_CBCR (0x8040) */
+        if (dispcc_cbcr_enable(io, DISP_CC_MDSS_DPTX0_LINK_CBCR) != 0) {
+            return -3;
+        }
     }
-    /* Enable DPTX0_LINK_CBCR (0x8040) and DPTX0_LINK_INTF_CBCR (0x8048) */
-    if (dispcc_cbcr_enable(io, DISP_CC_MDSS_DPTX0_LINK_CBCR) != 0) {
-        return -3;
-    }
+    /* Ensure DPTX0_LINK_INTF_CBCR (0x8048) is live */
     if (dispcc_cbcr_enable(io, DISP_CC_MDSS_DPTX0_LINK_INTF_CBCR) != 0) {
         return -4;
     }
@@ -1302,6 +1320,10 @@ int a740_dispcc_enable_pixel0_clk(const A740_DP_HW_IO *io, uint8_t link_rate_cod
     if (a740_dp_calc_pixel_mnd(vco_div_khz, pixel_clk_khz, &mnd) != 0) {
         return -2;
     }
+
+    /* Disable PIXEL0_CBCR (wait CLK_OFF==1) BEFORE reprogramming PIXEL0_RCGR M/N/D/CFG
+     * to prevent glitching DP0/DISP_CC during 4K <-> 1080p mode switches. */
+    dispcc_cbcr_disable_wait(io, DISP_CC_MDSS_DPTX0_PIXEL0_CBCR);
 
     /* PIXEL0 RCGR @ 0x818C: CFG=+0x04, M=+0x08, N=+0x0C, D=+0x10 */
     hw_wr32(io, A740_DP_MMIO_DISPCC, DISP_CC_MDSS_DPTX0_PIXEL0_RCGR + 0x08U, mnd.m);
@@ -1322,12 +1344,12 @@ void a740_dispcc_disable_dp_clks(const A740_DP_HW_IO *io, uint8_t disable_aux)
     if (!a740_dispcc_mdss_ready(io)) {
         return;
     }
-    dispcc_cbcr_disable(io, DISP_CC_MDSS_DPTX0_PIXEL0_CBCR);
+    dispcc_cbcr_disable_wait(io, DISP_CC_MDSS_DPTX0_PIXEL0_CBCR);
     dispcc_cbcr_disable(io, DISP_CC_MDSS_DPTX0_CRYPTO_CBCR);
-    dispcc_cbcr_disable(io, DISP_CC_MDSS_DPTX0_LINK_INTF_CBCR);
-    dispcc_cbcr_disable(io, DISP_CC_MDSS_DPTX0_LINK_CBCR);
+    dispcc_cbcr_disable_wait(io, DISP_CC_MDSS_DPTX0_LINK_INTF_CBCR);
+    dispcc_cbcr_disable_wait(io, DISP_CC_MDSS_DPTX0_LINK_CBCR);
     if (disable_aux) {
-        dispcc_cbcr_disable(io, DISP_CC_MDSS_DPTX0_AUX_CBCR);
+        dispcc_cbcr_disable_wait(io, DISP_CC_MDSS_DPTX0_AUX_CBCR);
     }
 }
 
@@ -1919,9 +1941,11 @@ int a740_dp_ctrl_on_stream(const A740_DP_HW_IO *io, A740_DP_STATE *st,
 
     /* If reconfiguring an active stream, push idle cleanly before re-programming PIXEL0_RCGR */
     if (st->stream_active) {
-        dp_link_wr(io, DP_LINK_STATE_CTRL, DP_STATE_CTRL_PUSH_IDLE);
-        hw_udelay(io, 1000U);
-        dp_link_wr(io, DP_LINK_STATE_CTRL, 0U);
+        if ((hw_rd32(io, A740_DP_MMIO_DISPCC, DISP_CC_MDSS_DPTX0_LINK_CBCR) & 0x80000001U) == 0x00000001U) {
+            dp_link_wr(io, DP_LINK_STATE_CTRL, DP_STATE_CTRL_PUSH_IDLE);
+            hw_udelay(io, 1000U);
+            dp_link_wr(io, DP_LINK_STATE_CTRL, 0U);
+        }
         st->stream_active = 0U;
     }
 
@@ -2024,25 +2048,29 @@ int a740_dp_ctrl_on_stream(const A740_DP_HW_IO *io, A740_DP_STATE *st,
 
 void a740_dp_ctrl_teardown(const A740_DP_HW_IO *io, A740_DP_STATE *st)
 {
-    int aux_live;
+    int aux_live, link_live;
     if (!io || !st) return;
 
     aux_live = a740_dispcc_mdss_ready(io) &&
-               ((hw_rd32(io, A740_DP_MMIO_DISPCC, DISP_CC_MDSS_DPTX0_AUX_CBCR) & 0x80000000U) == 0U);
+               ((hw_rd32(io, A740_DP_MMIO_DISPCC, DISP_CC_MDSS_DPTX0_AUX_CBCR) & 0x80000001U) == 0x00000001U);
+    link_live = aux_live &&
+                ((hw_rd32(io, A740_DP_MMIO_DISPCC, DISP_CC_MDSS_DPTX0_LINK_CBCR) & 0x80000001U) == 0x00000001U);
     if (aux_live) {
-        if (st->stream_active) {
-            dp_link_wr(io, DP_LINK_STATE_CTRL, DP_STATE_CTRL_PUSH_IDLE);
-            hw_udelay(io, 1000U);
-            dp_link_wr(io, DP_LINK_STATE_CTRL, 0U);
-        }
-        /* Disable DP audio engine */
-        {
-            uint32_t acfg = dp_link_rd(io, REG_DP_AUDIO_CFG);
-            if ((acfg & DP_AUDIO_CFG_ENABLE) != 0U) {
-                dp_link_wr(io, REG_DP_AUDIO_CFG, acfg & ~DP_AUDIO_CFG_ENABLE);
+        if (link_live) {
+            if (st->stream_active) {
+                dp_link_wr(io, DP_LINK_STATE_CTRL, DP_STATE_CTRL_PUSH_IDLE);
+                hw_udelay(io, 1000U);
+                dp_link_wr(io, DP_LINK_STATE_CTRL, 0U);
             }
+            /* Disable DP audio engine */
+            {
+                uint32_t acfg = dp_link_rd(io, REG_DP_AUDIO_CFG);
+                if ((acfg & DP_AUDIO_CFG_ENABLE) != 0U) {
+                    dp_link_wr(io, REG_DP_AUDIO_CFG, acfg & ~DP_AUDIO_CFG_ENABLE);
+                }
+            }
+            dp_ctrl_mainlink_disable(io);
         }
-        dp_ctrl_mainlink_disable(io);
         a740_dp_ctrl_reset(io);
         a740_dp_aux_deinit_hw(io);
     }
@@ -2290,7 +2318,21 @@ void a740_dpu9_dp_flip_ex(const A740_DP_HW_IO *io, uint32_t fb_pa_32, uint32_t s
 void a740_dpu9_dp_disable(const A740_DP_HW_IO *io)
 {
     if (!io) return;
+
+    /* 1:1 Linux dpu_encoder_phys_vid_disable() + dpu_hw_intf_get_status() + dpu_hw_ctl_reset_control():
+     * INTF_TIMING_ENGINE_EN is double-buffered and only latches at next VSync.
+     * NEVER clear CTL_2 / LM2 / LM3 / MERGE_3D_1 while INTF_0 is still scanning out mid-frame! */
     hw_wr32(io, A740_DP_MMIO_MDP, DPU9_INTF0_OFFSET + DPU9_INTF_TIMING_ENGINE_EN, 0U);
+    (void)hw_poll_mask(io, A740_DP_MMIO_MDP, DPU9_INTF0_OFFSET + DPU9_INTF_STATUS,
+                       0x01U, 0x00U, 2000U, 60000U);
+
+    /* Reset CTL_2 cleanly once INTF_0 is confirmed idle (dpu_hw_ctl_reset_control) */
+    hw_wr32(io, A740_DP_MMIO_MDP, DPU9_CTL2_OFFSET + DPU9_CTL_SW_RESET, 1U);
+    (void)hw_poll_mask(io, A740_DP_MMIO_MDP, DPU9_CTL2_OFFSET + DPU9_CTL_SW_RESET,
+                       0x01U, 0x00U, 50U, 20000U);
+
+    /* Unbind INTF_0 mux & clear CTL_2 / LM2+LM3 / MERGE_3D_1 routing */
+    hw_wr32(io, A740_DP_MMIO_MDP, DPU9_INTF0_OFFSET + DPU9_INTF_MUX, 0x0FU);
     hw_wr32(io, A740_DP_MMIO_MDP, DPU9_CTL2_OFFSET + DPU9_CTL_LAYER_LM2, 0U);
     hw_wr32(io, A740_DP_MMIO_MDP, DPU9_CTL2_OFFSET + DPU9_CTL_LAYER_LM3, 0U);
     hw_wr32(io, A740_DP_MMIO_MDP, DPU9_CTL2_OFFSET + DPU9_CTL_MERGE_3D_ACTIVE, 0U);

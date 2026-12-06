@@ -74,6 +74,8 @@ typedef struct MOCK_HW {
 
     /* Track Target 0 MDP region touches to guarantee ZERO regression */
     uint32_t mdp_target0_writes;
+    uint32_t mdp_intf0_busy_polls;
+    uint32_t mdp_ctl2_sw_resets;
 
     /* QMP status control */
     int      qmp_fail_c_ready;
@@ -318,6 +320,13 @@ static uint32_t mock_rd32(void *ctx, A740_DP_MMIO_REGION reg, uint32_t off)
 
     case A740_DP_MMIO_MDP:
         assert(off < MOCK_MDP_SIZE && (off & 3U) == 0U);
+        if (off == DPU9_INTF0_OFFSET + DPU9_INTF_STATUS && hw->mdp_intf0_busy_polls > 0U &&
+            hw->mdp[(DPU9_INTF0_OFFSET + DPU9_INTF_TIMING_ENGINE_EN) / 4U] == 0U) {
+            hw->mdp_intf0_busy_polls--;
+            if (hw->mdp_intf0_busy_polls == 0U) {
+                hw->mdp[off / 4U] = 0U;
+            }
+        }
         return hw->mdp[off / 4U];
     }
     return 0U;
@@ -329,6 +338,14 @@ static void mock_wr32(void *ctx, A740_DP_MMIO_REGION reg, uint32_t off, uint32_t
     switch (reg) {
     case A740_DP_MMIO_DISPCC:
         assert(off < MOCK_DISPCC_SIZE && (off & 3U) == 0U);
+        if (off >= DISP_CC_MDSS_DPTX0_PIXEL0_RCGR && off <= DISP_CC_MDSS_DPTX0_PIXEL0_RCGR + 0x10U) {
+            /* Hardware invariant: PIXEL0_CBCR must be CLK_OFF before updating PIXEL0_RCGR! */
+            assert((hw->dispcc[DISP_CC_MDSS_DPTX0_PIXEL0_CBCR / 4U] & 0x80000000U) != 0U);
+        }
+        if (off >= DISP_CC_MDSS_DPTX0_LINK_RCGR && off <= DISP_CC_MDSS_DPTX0_LINK_RCGR + 0x04U) {
+            /* Hardware invariant: LINK_CBCR must be CLK_OFF before updating LINK_RCGR! */
+            assert((hw->dispcc[DISP_CC_MDSS_DPTX0_LINK_CBCR / 4U] & 0x80000000U) != 0U);
+        }
         if (off == DISP_CC_MDSS_DPTX0_AUX_RCGR || off == DISP_CC_MDSS_DPTX0_LINK_RCGR ||
             off == DISP_CC_MDSS_DPTX0_PIXEL0_RCGR) {
             hw->dispcc[off / 4U] = val & ~0x00000001U; /* CMD_UPDATE self-clears */
@@ -390,7 +407,24 @@ static void mock_wr32(void *ctx, A740_DP_MMIO_REGION reg, uint32_t off, uint32_t
             (off >= 0x44000U && off < 0x46000U)) {
             hw->mdp_target0_writes++;
         }
-        hw->mdp[off / 4U] = val;
+        if (off == DPU9_INTF0_OFFSET + DPU9_INTF_TIMING_ENGINE_EN) {
+            hw->mdp[off / 4U] = val;
+            if ((val & 1U) != 0U) {
+                hw->mdp[(DPU9_INTF0_OFFSET + DPU9_INTF_STATUS) / 4U] = 1U;
+                hw->mdp_intf0_busy_polls = 3U; /* simulate double-buffered VSync stop delay */
+            }
+        } else if (off == DPU9_CTL2_OFFSET + DPU9_CTL_SW_RESET && (val & 1U) != 0U) {
+            /* Hardware invariant: INTF_STATUS bit 0 must be 0 BEFORE CTL_2 SW_RESET! */
+            assert((hw->mdp[(DPU9_INTF0_OFFSET + DPU9_INTF_STATUS) / 4U] & 1U) == 0U);
+            hw->mdp_ctl2_sw_resets++;
+            hw->mdp[off / 4U] = 0U; /* self-clears */
+        } else {
+            if ((off == DPU9_CTL2_OFFSET + DPU9_CTL_INTF_ACTIVE ||
+                 off == DPU9_CTL2_OFFSET + DPU9_CTL_LAYER_LM2) && val == 0U) {
+                assert((hw->mdp[(DPU9_INTF0_OFFSET + DPU9_INTF_STATUS) / 4U] & 1U) == 0U);
+            }
+            hw->mdp[off / 4U] = val;
+        }
         break;
     }
 }
@@ -912,9 +946,12 @@ static void test_dpu9_intf0_pipeline(void)
     assert(hw.mdp[(DPU9_CTL2_OFFSET + DPU9_CTL_FLUSH) / 4U] == (1U << 2));
     assert(hw.mdp_target0_writes == 0U);
 
-    /* Clean disable */
+    /* Clean disable (verifies INTF_STATUS==0 poll + CTL_SW_RESET BEFORE clearing CTL_2!) */
     a740_dpu9_dp_disable(&io);
     assert(hw.mdp[(DPU9_INTF0_OFFSET + DPU9_INTF_TIMING_ENGINE_EN) / 4U] == 0U);
+    assert(hw.mdp[(DPU9_INTF0_OFFSET + DPU9_INTF_STATUS) / 4U] == 0U);
+    assert(hw.mdp_ctl2_sw_resets == 1U);
+    assert(hw.mdp[(DPU9_INTF0_OFFSET + DPU9_INTF_MUX) / 4U] == 0x0FU);
     assert(hw.mdp[(DPU9_CTL2_OFFSET + DPU9_CTL_INTF_ACTIVE) / 4U] == 0U);
     assert(hw.mdp_target0_writes == 0U);
 
@@ -960,6 +997,8 @@ static void test_dpu9_intf0_pipeline(void)
 
         /* Clean disable tears down MERGE_3D_1 + LM3 + VIG3 + INTF_0 */
         a740_dpu9_dp_disable(&io);
+        assert(hw.mdp[(DPU9_INTF0_OFFSET + DPU9_INTF_STATUS) / 4U] == 0U);
+        assert(hw.mdp_ctl2_sw_resets == 1U);
         assert(hw.mdp[(DPU9_MERGE_3D_1_OFFSET + DPU9_MERGE_3D_MODE) / 4U] == 0U);
         assert(hw.mdp[(DPU9_CTL2_OFFSET + DPU9_CTL_MERGE_3D_ACTIVE) / 4U] == 0U);
         assert(hw.mdp[(DPU9_CTL2_OFFSET + DPU9_CTL_LAYER_LM3) / 4U] == 0U);

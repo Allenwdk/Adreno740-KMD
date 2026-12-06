@@ -185,6 +185,7 @@
 #define DPU9_CTL_TOP                            0x014U
 #define DPU9_CTL_FLUSH                          0x018U
 #define DPU9_CTL_START                          0x01CU
+#define DPU9_CTL_SW_RESET                       0x030U
 #define DPU9_CTL_MERGE_3D_ACTIVE                0x0E4U
 #define DPU9_CTL_INTF_ACTIVE                    0x0F4U
 #define DPU9_CTL_FETCH_PIPE_ACTIVE              0x0FCU

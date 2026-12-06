@@ -2159,6 +2159,10 @@ VOID DispScanoutWork(VOID)
                     }
                     DispRecordCommittedFlip(addr, pendingId, needRevert, revertFrame, revertCtlFlush, g_IntfTimingValid);
                     g_ScanCount++;
+                    if (g_ScanCount <= 10u || (g_ScanCount % 120u) == 0u) {
+                        LogPrint("disp: scaled/clone scanout #%u (%ux%u->%ux%u pitch=%u pid=%llu)\n",
+                                 g_ScanCount, rawW, rawH, fbW, fbH, srcPitch, pendingId);
+                    }
                 } else {
                     if (swRot != 0u) {
                         copyW = rawW;
@@ -2347,11 +2351,25 @@ static void DispMdpIoWr32(void *ctx, A740_DP_MMIO_REGION reg, uint32_t off, uint
     MmioW32(g_MdpVa, off, val);
 }
 
+static void DispMdpIoUdelay(void *ctx, uint32_t us)
+{
+    UNREFERENCED_PARAMETER(ctx);
+    if (us == 0U) return;
+    if (us <= 500U || KeGetCurrentIrql() != PASSIVE_LEVEL) {
+        KeStallExecutionProcessor(us);
+    } else {
+        LARGE_INTEGER dt;
+        dt.QuadPart = -(LONGLONG)us * 10LL;
+        KeDelayExecutionThread(KernelMode, FALSE, &dt);
+    }
+}
+
 static VOID DispDpMakeMdpIo(A740_DP_HW_IO *io)
 {
     RtlZeroMemory(io, sizeof(*io));
     io->rd32 = DispMdpIoRd32;
     io->wr32 = DispMdpIoWr32;
+    io->udelay = DispMdpIoUdelay;
 }
 
 static VOID DispDpFreeStaging(VOID)
@@ -2378,7 +2396,14 @@ static BOOLEAN DispDpEnsureStaging(UINT W, UINT H)
     if (W == 0u || H == 0u || bytes == 0u) {
         return FALSE;
     }
-    if (g_DpStagingMdl != NULL && g_DpStagingBytes == bytes && g_DpStagingPitch == pitch) {
+    /* Grow-only contiguous staging buffer: reusing an already-allocated >=bytes buffer
+     * across 4K <-> 1080p mode switches avoids <4GB fragmentation and stale-DMA risks. */
+    if (g_DpStagingMdl != NULL && g_DpStagingBytes >= bytes) {
+        if (g_DpStagingPitch != pitch) {
+            RtlZeroMemory(g_DpStagingVa, bytes);
+            KeMemoryBarrier();
+            g_DpStagingPitch = pitch;
+        }
         return TRUE;
     }
     DispDpFreeStaging();
@@ -2408,14 +2433,19 @@ static VOID DispDpPipelineDisable(VOID)
 {
     A740_DP_HW_IO io;
     if (InterlockedExchange(&g_DpActive, 0) != 0) {
+        /* Drain any in-flight DIRQL immediate DP flip, then release the atomic flag BEFORE
+         * polling INTF_STATUS (which sleeps via KeDelayExecutionThread up to 1 frame). */
         while (InterlockedCompareExchange(&g_DpDirectFlipBusy, 1, 0) != 0) {
             KeStallExecutionProcessor(1u);
         }
-        DispDpMakeMdpIo(&io);
-        a740_dpu9_dp_disable(&io);
         g_DpLastDirectPa = 0ULL;
         InterlockedExchange(&g_DpDirectFlipBusy, 0);
-        LogPrint("disp: DPU9 INTF_0 (DP) pipeline disabled\n");
+
+        DispDpMakeMdpIo(&io);
+        a740_dpu9_dp_disable(&io);
+        LogPrint("disp: DPU9 INTF_0 (DP) pipeline disabled (intfSt=0x%x)\n",
+                 (g_MdpVa != NULL && g_DispCcVa != NULL && IsG116GateOpenQuiet(g_DispCcVa))
+                     ? MmioR32(g_MdpVa, DPU9_INTF0_OFFSET + DPU9_INTF_STATUS) : 0u);
     }
 }
 
@@ -4323,9 +4353,9 @@ NTSTATUS DispCheckMultiPlaneOverlaySupport3(DXGKARG_CHECKMULTIPLANEOVERLAYSUPPOR
                 (ULONG)p->PlaneAttributes.Flags.Value,
                 panelW, panelH)) {
             static LONG s_MpoRejLog = 0;
-            if (p->VidPnSourceId == 1u && InterlockedIncrement(&s_MpoRejLog) <= 8) {
-                LogPrint("disp: CheckMPO3 REJECT src=1 cnt=%u src=(%d,%d,%d,%d) dst=(%d,%d,%d,%d) rot=%u alpha=%u fl=0x%x panel=%ux%u\n",
-                         A->PlaneCount,
+            if (InterlockedIncrement(&s_MpoRejLog) <= 16) {
+                LogPrint("disp: CheckMPO3 REJECT src=%u cnt=%u src=(%d,%d,%d,%d) dst=(%d,%d,%d,%d) rot=%u alpha=%u fl=0x%x panel=%ux%u\n",
+                         p->VidPnSourceId, A->PlaneCount,
                          p->PlaneAttributes.SrcRect.left, p->PlaneAttributes.SrcRect.top,
                          p->PlaneAttributes.SrcRect.right, p->PlaneAttributes.SrcRect.bottom,
                          p->PlaneAttributes.DstRect.left, p->PlaneAttributes.DstRect.top,
