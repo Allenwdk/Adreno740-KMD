@@ -12,6 +12,7 @@
 
 #include "../mdp_scanout.h"
 #ifdef ADRENO_TARGET_UKE
+#include <ntddvdeo.h>
 #define SHENG_FB_PA_DEFAULT   0xE3940000ULL
 #define SHENG_FB_WIDTH        3200u
 #define SHENG_FB_HEIGHT       2136u
@@ -75,6 +76,10 @@ static KEVENT                   g_BrightStop;
 static PKTHREAD                 g_BrightThread = NULL;
 static volatile LONG            g_TargetDbv = -1;
 static volatile LONG            g_AppliedDbv = -1;
+#ifdef ADRENO_TARGET_UKE
+static volatile LONG            g_UkeTargetPct = -1;
+static volatile LONG            g_UkeAppliedPct = -1;
+#endif
 static KEVENT                   g_ScanKickEvent;
 static KEVENT                   g_ScanStopEvent;
 static PKTHREAD                 g_ScanThread = NULL;
@@ -472,6 +477,110 @@ static BOOLEAN ShengI2cWriteReg(volatile UCHAR *Se, UCHAR Addr, UCHAR Reg, UCHAR
     return ((st & 1u) != 0u && (st & 0x7E0Eu) == 0u) ? TRUE : FALSE;
 }
 
+#ifdef ADRENO_TARGET_UKE
+static BOOLEAN UkeBacklightQueryPct(PUCHAR OutPct)
+{
+    UNICODE_STRING devPath;
+    OBJECT_ATTRIBUTES oa;
+    IO_STATUS_BLOCK iosb;
+    HANDLE hDev = NULL;
+    DISPLAY_BRIGHTNESS db;
+    NTSTATUS st;
+
+    if (OutPct == NULL || KeGetCurrentIrql() != PASSIVE_LEVEL) {
+        return FALSE;
+    }
+
+    RtlInitUnicodeString(&devPath, L"\\DosDevices\\UkeBacklight");
+    InitializeObjectAttributes(&oa, &devPath, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, NULL, NULL);
+    st = ZwCreateFile(
+        &hDev,
+        FILE_READ_DATA | SYNCHRONIZE,
+        &oa,
+        &iosb,
+        NULL,
+        FILE_ATTRIBUTE_NORMAL,
+        FILE_SHARE_READ | FILE_SHARE_WRITE,
+        FILE_OPEN,
+        FILE_SYNCHRONOUS_IO_NONALERT,
+        NULL,
+        0
+    );
+    if (!NT_SUCCESS(st) || hDev == NULL) {
+        return FALSE;
+    }
+
+    RtlZeroMemory(&db, sizeof(db));
+    st = ZwDeviceIoControlFile(
+        hDev, NULL, NULL, NULL, &iosb,
+        IOCTL_VIDEO_QUERY_DISPLAY_BRIGHTNESS,
+        NULL, 0, &db, sizeof(db)
+    );
+    ZwClose(hDev);
+    if (!NT_SUCCESS(st)) {
+        return FALSE;
+    }
+
+    *OutPct = (db.ucACBrightness > 100u) ? 100u : db.ucACBrightness;
+    return TRUE;
+}
+
+static BOOLEAN UkeBacklightSetPct(UCHAR Pct)
+{
+    static ULONG s_SetLog = 0;
+    UNICODE_STRING devPath;
+    OBJECT_ATTRIBUTES oa;
+    IO_STATUS_BLOCK iosb;
+    HANDLE hDev = NULL;
+    DISPLAY_BRIGHTNESS db;
+    NTSTATUS st;
+
+    if (KeGetCurrentIrql() != PASSIVE_LEVEL) {
+        return FALSE;
+    }
+    if (Pct > 100u) {
+        Pct = 100u;
+    }
+
+    RtlInitUnicodeString(&devPath, L"\\DosDevices\\UkeBacklight");
+    InitializeObjectAttributes(&oa, &devPath, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, NULL, NULL);
+    st = ZwCreateFile(
+        &hDev,
+        FILE_READ_DATA | FILE_WRITE_DATA | SYNCHRONIZE,
+        &oa,
+        &iosb,
+        NULL,
+        FILE_ATTRIBUTE_NORMAL,
+        FILE_SHARE_READ | FILE_SHARE_WRITE,
+        FILE_OPEN,
+        FILE_SYNCHRONOUS_IO_NONALERT,
+        NULL,
+        0
+    );
+    if (!NT_SUCCESS(st) || hDev == NULL) {
+        if (++s_SetLog <= 64u) {
+            LogPrint("disp: uke backlight open failed -> 0x%08x\n", st);
+        }
+        return FALSE;
+    }
+
+    RtlZeroMemory(&db, sizeof(db));
+    db.ucDisplayPolicy = DISPLAYPOLICY_BOTH;
+    db.ucACBrightness = Pct;
+    db.ucDCBrightness = Pct;
+    st = ZwDeviceIoControlFile(
+        hDev, NULL, NULL, NULL, &iosb,
+        IOCTL_VIDEO_SET_DISPLAY_BRIGHTNESS,
+        &db, sizeof(db), NULL, 0
+    );
+    ZwClose(hDev);
+    if (!NT_SUCCESS(st) || ++s_SetLog <= 64u) {
+        LogPrint("disp: uke backlight set pct=%u -> 0x%08x\n", (ULONG)Pct, st);
+    }
+    return NT_SUCCESS(st) ? TRUE : FALSE;
+}
+#endif
+
 static BOOLEAN DispHwSetDbv(USHORT Dbv)
 {
 #ifdef ADRENO_TARGET_UKE
@@ -563,6 +672,18 @@ static VOID DispBrightThread(PVOID Ctx)
             break;
         }
         for (;;) {
+#ifdef ADRENO_TARGET_UKE
+            LONG target = InterlockedCompareExchange(&g_UkeTargetPct, 0, 0);
+            LONG applied = InterlockedCompareExchange(&g_UkeAppliedPct, 0, 0);
+            if (!g_DispStarted || target < 0 || target == applied) {
+                break;
+            }
+            if (UkeBacklightSetPct((UCHAR)target)) {
+                InterlockedExchange(&g_UkeAppliedPct, target);
+            } else {
+                break;
+            }
+#else
             LONG target = InterlockedCompareExchange(&g_TargetDbv, 0, 0);
             LONG applied = InterlockedCompareExchange(&g_AppliedDbv, 0, 0);
             if (!g_DispStarted || target < 0 || target == applied) {
@@ -573,6 +694,7 @@ static VOID DispBrightThread(PVOID Ctx)
             } else {
                 break;
             }
+#endif
         }
     }
     PsTerminateSystemThread(STATUS_SUCCESS);
@@ -908,6 +1030,16 @@ NTSTATUS DispStart(PDXGKRNL_INTERFACE Dxgk)
     g_LastVsyncQpc = 0;
     g_TargetDbv = -1;
     g_AppliedDbv = -1;
+#ifdef ADRENO_TARGET_UKE
+    g_UkeTargetPct = -1;
+    g_UkeAppliedPct = -1;
+    if (KeGetCurrentIrql() == PASSIVE_LEVEL) {
+        UCHAR initPct = 0;
+        if (UkeBacklightQueryPct(&initPct)) {
+            InterlockedExchange(&g_BrightnessPct, (LONG)initPct);
+        }
+    }
+#endif
     g_ScanPending = 0;
     InterlockedExchange(&g_CurrentRotation, D3DKMDT_VPPR_IDENTITY);
 
@@ -946,7 +1078,6 @@ NTSTATUS DispStart(PDXGKRNL_INTERFACE Dxgk)
         }
     }
 
-#ifndef ADRENO_TARGET_UKE
     {
         HANDLE th = NULL;
         KeInitializeEvent(&g_BrightKick, SynchronizationEvent, FALSE);
@@ -960,7 +1091,6 @@ NTSTATUS DispStart(PDXGKRNL_INTERFACE Dxgk)
             ZwClose(th);
         }
     }
-#endif
 
     g_HwPanelHz = 120u;
     DpInitAndProbe();
@@ -2734,13 +2864,30 @@ static NTSTATUS DispGetPossibleBrightness(PVOID Context, ULONG BufferSize, PUCHA
 static NTSTATUS DispSetBrightness(PVOID Context, UCHAR Brightness)
 {
     static ULONG sbLog = 0;
+#ifndef ADRENO_TARGET_UKE
     USHORT dbv;
+#endif
 
     UNREFERENCED_PARAMETER(Context);
     if (Brightness > 100u) {
         Brightness = 100u;
     }
     InterlockedExchange(&g_BrightnessPct, (LONG)Brightness);
+#ifdef ADRENO_TARGET_UKE
+    if (++sbLog <= 64u) {
+        LogPrint("disp: SetBrightness pct=%u\n", (ULONG)Brightness);
+    }
+    /* Do not wake backlight while display is blanked / powered off */
+    if (InterlockedCompareExchange(&g_DisplayBlank, 0, 0) != 0) {
+        return STATUS_SUCCESS;
+    }
+    InterlockedExchange(&g_UkeTargetPct, (LONG)Brightness);
+    if (g_BrightThread != NULL) {
+        KeSetEvent(&g_BrightKick, IO_NO_INCREMENT, FALSE);
+    } else if (UkeBacklightSetPct(Brightness)) {
+        InterlockedExchange(&g_UkeAppliedPct, (LONG)Brightness);
+    }
+#else
     dbv = g_PctToDbv[Brightness];
     if (++sbLog <= 64u) {
         LogPrint("disp: SetBrightness pct=%u -> dbv=0x%03x\n", (ULONG)Brightness, dbv);
@@ -2755,6 +2902,7 @@ static NTSTATUS DispSetBrightness(PVOID Context, UCHAR Brightness)
     } else if (DispHwSetDbv(dbv)) {
         InterlockedExchange(&g_AppliedDbv, (LONG)dbv);
     }
+#endif
     return STATUS_SUCCESS;
 }
 
@@ -2764,6 +2912,16 @@ static NTSTATUS DispGetBrightness(PVOID Context, PUCHAR Brightness)
     if (Brightness == NULL) {
         return STATUS_INVALID_PARAMETER;
     }
+#ifdef ADRENO_TARGET_UKE
+    if (KeGetCurrentIrql() == PASSIVE_LEVEL) {
+        UCHAR pct = 0;
+        if (UkeBacklightQueryPct(&pct)) {
+            InterlockedExchange(&g_BrightnessPct, (LONG)pct);
+            *Brightness = pct;
+            return STATUS_SUCCESS;
+        }
+    }
+#endif
     *Brightness = (UCHAR)InterlockedCompareExchange(&g_BrightnessPct, 0, 0);
     return STATUS_SUCCESS;
 }
@@ -2819,11 +2977,6 @@ NTSTATUS DispQueryInterface(PVOID Ctx, PQUERY_INTERFACE Qi)
     if (Qi == NULL || Qi->InterfaceType == NULL || Qi->Interface == NULL) {
         return STATUS_INVALID_PARAMETER;
     }
-#ifdef ADRENO_TARGET_UKE
-    /* uke-backlight (ACPI\UKEL0001) owns WMI brightness control on uke */
-    UNREFERENCED_PARAMETER(Ctx);
-    return STATUS_NOT_SUPPORTED;
-#else
     if (GuidEq(Qi->InterfaceType, &A740_GUID_BRIGHTNESS_2)) {
         DXGK_BRIGHTNESS_INTERFACE_2 *b2 = (DXGK_BRIGHTNESS_INTERFACE_2 *)Qi->Interface;
         if (Qi->Version != DXGK_BRIGHTNESS_INTERFACE_VERSION_2 || Qi->Size < sizeof(*b2)) {
@@ -2860,9 +3013,9 @@ NTSTATUS DispQueryInterface(PVOID Ctx, PQUERY_INTERFACE Qi)
         LogPrint("disp: QueryInterface BRIGHTNESS_1 uid=0x%x -> OK\n", Qi->DeviceUid);
         return STATUS_SUCCESS;
     }
-    LogPrint("disp: QueryInterface unsupported size=%u ver=%u uid=0x%x\n", Qi->Size, Qi->Version, Qi->DeviceUid);
+    LogPrint("disp: QueryInterface unsupported size=%u ver=%u uid=0x%x guid0=0x%08x\n",
+             Qi->Size, Qi->Version, Qi->DeviceUid, Qi->InterfaceType->Data1);
     return STATUS_NOT_SUPPORTED;
-#endif
 }
 
 /*
