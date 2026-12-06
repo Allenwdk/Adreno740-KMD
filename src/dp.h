@@ -410,6 +410,11 @@ typedef struct _A740_DP_ALTMODE_EVENT {
     uint8_t magic;             /* bits [31:24]: 0x5A */
 } A740_DP_ALTMODE_EVENT;
 
+/* SM8550 single-pixel DP interface max pixel clock (1350 MHz VCO / 2 = 675 MHz):
+ * safely supports 4K@60Hz (594 MHz), 1440p@144Hz (580 MHz), and 1080p@240Hz (594 MHz). */
+#define A740_DP_MAX_PIXEL_CLK_KHZ   675000U
+#define A740_DP_MAX_MODES           12U
+
 typedef struct _A740_DP_TIMING {
     uint32_t h_active;
     uint32_t h_blank;
@@ -472,6 +477,8 @@ typedef struct _A740_DP_STATE {
     uint8_t  edid[256];
     uint32_t edid_len;
     A740_DP_TIMING active_timing;
+    A740_DP_TIMING supported_modes[A740_DP_MAX_MODES];
+    uint32_t supported_mode_count;
     A740_DP_AUDIO_CAPS audio_caps;
     uint8_t  active_link_rate;
     uint8_t  active_lanes;
@@ -499,6 +506,10 @@ int a740_dp_select_link_config(const A740_DP_LINK_CAPS *caps, const A740_DP_TIMI
 void a740_dp_compute_mvid_nvid(uint32_t pixel_clk_khz, uint8_t link_rate_code,
                                uint32_t *out_mvid, uint32_t *out_nvid);
 int a740_dp_parse_edid_preferred(const uint8_t *edid, size_t len, A740_DP_TIMING *out);
+int a740_dp_timing_fits_hw(const A740_DP_TIMING *t, uint8_t link_rate_code, uint8_t lanes);
+uint32_t a740_dp_build_supported_modes(const uint8_t *edid, size_t len,
+                                       uint8_t link_rate_code, uint8_t lanes,
+                                       A740_DP_TIMING *out_modes, uint32_t max_modes);
 int a740_dp_check_cr_done(const uint8_t link_status[6], uint8_t lanes);
 int a740_dp_check_eq_done(const uint8_t link_status[6], uint8_t lanes);
 
@@ -521,12 +532,14 @@ VOID DpStop(VOID);
 BOOLEAN DpIsConnected(VOID);
 BOOLEAN DpGetEdid(PUCHAR OutBuf, ULONG BufLen, PULONG OutLen);
 BOOLEAN DpGetPreferredTiming(A740_DP_TIMING *OutTiming);
+ULONG DpGetSupportedTimings(A740_DP_TIMING *OutModes, ULONG MaxModes);
 const A740_DP_STATE *DpGetState(VOID);
 NTSTATUS DpStartVideoStream(const A740_DP_TIMING *Timing);
 VOID DpStopVideoStream(VOID);
 NTSTATUS DpAudioConfigure(uint32_t sample_rate_hz, uint32_t channels,
                           uint32_t bits, BOOLEAN enable);
 
-/* Hotplug callback exposed by disp.c for dp.c Alt-Mode worker */
+/* Hotplug & safe pre-clock-gate INTF_0 quiesce callbacks exposed by disp.c for dp.c */
 VOID DispNotifyDpHotplug(BOOLEAN Connected);
+VOID DispDpQuiescePipelineBeforeClockGate(VOID);
 #endif

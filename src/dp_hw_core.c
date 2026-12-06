@@ -1913,6 +1913,22 @@ int a740_dp_ctrl_on_stream(const A740_DP_HW_IO *io, A740_DP_STATE *st,
     if (!io || !st || !timing || !st->link_trained || timing->pixel_clk_khz == 0U) {
         return -1;
     }
+    if (!a740_dp_timing_fits_hw(timing, st->active_link_rate, st->active_lanes)) {
+        return -4; /* Pixel clock exceeds SM8550 675 MHz single-pixel limit or link bandwidth */
+    }
+
+    /* If reconfiguring an active stream, push idle cleanly before re-programming PIXEL0_RCGR */
+    if (st->stream_active) {
+        dp_link_wr(io, DP_LINK_STATE_CTRL, DP_STATE_CTRL_PUSH_IDLE);
+        hw_udelay(io, 1000U);
+        dp_link_wr(io, DP_LINK_STATE_CTRL, 0U);
+        st->stream_active = 0U;
+    }
+
+    /* Ensure DISP_CC DPTX0 LINK + LINK_INTF clocks are live (in case stream was paused earlier) */
+    if (a740_dispcc_enable_link_clks(io) != 0) {
+        return -5;
+    }
 
     /* 1. Enable DISP_CC DPTX0_PIXEL0 clock with exact 16-bit M/N/D rational divider */
     if (a740_dispcc_enable_pixel0_clk(io, st->active_link_rate, timing->pixel_clk_khz) != 0) {

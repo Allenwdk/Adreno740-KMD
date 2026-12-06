@@ -173,20 +173,10 @@ void a740_dp_compute_mvid_nvid(uint32_t pixel_clk_khz, uint8_t link_rate_code,
     if (out_nvid) *out_nvid = nvid;
 }
 
-int a740_dp_parse_edid_preferred(const uint8_t *edid, size_t len, A740_DP_TIMING *out)
+static int dp_parse_dtd_18(const uint8_t d[18], A740_DP_TIMING *out)
 {
-    if (!edid || len < 128U || !out) return -1;
-    static const uint8_t hdr[8] = { 0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x00 };
-    for (unsigned i = 0; i < 8U; i++) {
-        if (edid[i] != hdr[i]) return -2;
-    }
-    uint8_t sum = 0;
-    for (unsigned i = 0; i < 128U; i++) sum = (uint8_t)(sum + edid[i]);
-    if (sum != 0U) return -3;
-
-    const uint8_t *d = edid + 54;
     uint32_t pclk_10khz = (uint32_t)d[0] | ((uint32_t)d[1] << 8);
-    if (pclk_10khz == 0U) return -4;
+    if (pclk_10khz == 0U || !out) return -1;
 
     uint32_t h_act = (uint32_t)d[2] | (((uint32_t)(d[4] >> 4) & 0x0FU) << 8);
     uint32_t h_blk = (uint32_t)d[3] | (((uint32_t)(d[4] & 0x0FU)) << 8);
@@ -197,10 +187,14 @@ int a740_dp_parse_edid_preferred(const uint8_t *edid, size_t len, A740_DP_TIMING
     uint32_t v_fp  = ((uint32_t)(d[10] >> 4) & 0x0FU) | (((uint32_t)(d[11] >> 2) & 0x03U) << 4);
     uint32_t v_sw  = ((uint32_t)(d[10] & 0x0FU)) | (((uint32_t)(d[11] & 0x03U)) << 4);
 
-    if (h_act == 0U || v_act == 0U) return -5;
+    if (h_act < 640U || v_act < 480U || h_act > 5120U || v_act > 2880U ||
+        h_blk < 32U || v_blk < 8U || (d[17] & 0x80U) != 0U /* skip interlaced */) {
+        return -2;
+    }
     uint64_t total_px = (uint64_t)(h_act + h_blk) * (uint64_t)(v_act + v_blk);
     uint32_t pclk_khz = pclk_10khz * 10U;
     uint32_t hz = (total_px > 0ULL) ? (uint32_t)(((uint64_t)pclk_khz * 1000ULL + total_px / 2ULL) / total_px) : 60U;
+    if (hz < 24U || hz > 480U) return -3;
 
     out->h_active = h_act;
     out->h_blank = h_blk;
@@ -215,6 +209,171 @@ int a740_dp_parse_edid_preferred(const uint8_t *edid, size_t len, A740_DP_TIMING
     out->hsync_pos = (d[17] & 0x02U) ? 1U : 0U;
     out->vsync_pos = (d[17] & 0x04U) ? 1U : 0U;
     return 0;
+}
+
+int a740_dp_parse_edid_preferred(const uint8_t *edid, size_t len, A740_DP_TIMING *out)
+{
+    if (!edid || len < 128U || !out) return -1;
+    static const uint8_t hdr[8] = { 0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x00 };
+    for (unsigned i = 0; i < 8U; i++) {
+        if (edid[i] != hdr[i]) return -2;
+    }
+    uint8_t sum = 0;
+    for (unsigned i = 0; i < 128U; i++) sum = (uint8_t)(sum + edid[i]);
+    if (sum != 0U) return -3;
+
+    if (dp_parse_dtd_18(edid + 54, out) != 0) {
+        return -4;
+    }
+    return 0;
+}
+
+int a740_dp_timing_fits_hw(const A740_DP_TIMING *t, uint8_t link_rate_code, uint8_t lanes)
+{
+    uint32_t lclk_khz;
+    if (!t || t->h_active == 0U || t->v_active == 0U || t->pixel_clk_khz == 0U) {
+        return 0;
+    }
+    if (t->h_active > 4096U || t->v_active > 2160U) {
+        return 0;
+    }
+    if (t->pixel_clk_khz > A740_DP_MAX_PIXEL_CLK_KHZ) {
+        return 0;
+    }
+    lclk_khz = dp_link_rate_khz(link_rate_code);
+    if (lclk_khz == 0U || lanes == 0U || lanes > 4U) {
+        return 0;
+    }
+    /* Uncompressed 8bpc RGB (24 bpp) vs available 8b/10b link symbol bandwidth */
+    if ((uint64_t)t->pixel_clk_khz * 24ULL > (uint64_t)lclk_khz * 8ULL * (uint64_t)lanes) {
+        return 0;
+    }
+    return 1;
+}
+
+static void dp_append_mode_unique(A740_DP_TIMING *modes, uint32_t *count, uint32_t max_modes,
+                                  const A740_DP_TIMING *cand, uint8_t link_rate_code, uint8_t lanes)
+{
+    if (!modes || !count || !cand || *count >= max_modes) return;
+    if (!a740_dp_timing_fits_hw(cand, link_rate_code, lanes)) return;
+    for (uint32_t i = 0U; i < *count; i++) {
+        if (modes[i].h_active == cand->h_active &&
+            modes[i].v_active == cand->v_active &&
+            modes[i].refresh_hz == cand->refresh_hz) {
+            return;
+        }
+    }
+    modes[(*count)++] = *cand;
+}
+
+/*
+ * Parse all valid EDID DTDs (Block 0 + CTA-861 Block 1) plus safe standard/high-Hz modes
+ * within the monitor's EDID max resolution & max vertical refresh rate and strictly
+ * within SM8550's 675 MHz single-pixel DP clock + trained link bandwidth.
+ */
+uint32_t a740_dp_build_supported_modes(const uint8_t *edid, size_t len,
+                                       uint8_t link_rate_code, uint8_t lanes,
+                                       A740_DP_TIMING *out_modes, uint32_t max_modes)
+{
+    static const A740_DP_TIMING kStdModes[] = {
+        /* 4K60 CTA-861 VIC 97 (594.000 MHz) */
+        { 3840U, 560U, 176U, 88U, 2160U, 90U, 8U, 10U, 594000U,  60U, 1U, 1U },
+        /* 1440p144 CVT-RB (580.080 MHz) */
+        { 2560U, 160U,  48U, 32U, 1440U, 41U, 3U,  5U, 580080U, 144U, 1U, 0U },
+        /* 1440p120 CVT-RB (483.400 MHz) */
+        { 2560U, 160U,  48U, 32U, 1440U, 41U, 3U,  5U, 483400U, 120U, 1U, 0U },
+        /* 1440p60 CVT-RB (241.500 MHz) */
+        { 2560U, 160U,  48U, 32U, 1440U, 41U, 3U,  5U, 241500U,  60U, 1U, 0U },
+        /* 1080p240 CTA-861 (594.000 MHz) */
+        { 1920U, 280U,  88U, 44U, 1080U, 45U, 4U,  5U, 594000U, 240U, 1U, 1U },
+        /* 1080p144 CVT-RB (332.770 MHz) */
+        { 1920U, 160U,  48U, 32U, 1080U, 31U, 3U,  5U, 332770U, 144U, 1U, 0U },
+        /* 1080p120 CTA-861 VIC 63 (297.000 MHz) */
+        { 1920U, 280U,  88U, 44U, 1080U, 45U, 4U,  5U, 297000U, 120U, 1U, 1U },
+        /* 1080p60 CTA-861 VIC 16 (148.500 MHz) */
+        { 1920U, 280U,  88U, 44U, 1080U, 45U, 4U,  5U, 148500U,  60U, 1U, 1U },
+    };
+    uint32_t count = 0U;
+    uint32_t max_w = 0U, max_h = 0U, max_vrate = 60U;
+    uint32_t pref_w = 0U, pref_h = 0U;
+
+    if (!out_modes || max_modes == 0U) return 0U;
+
+    if (edid && len >= 128U) {
+        static const uint8_t hdr[8] = { 0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x00 };
+        int hdr_ok = 1;
+        uint8_t sum = 0U;
+        for (unsigned i = 0U; i < 8U; i++) {
+            if (edid[i] != hdr[i]) hdr_ok = 0;
+        }
+        for (unsigned i = 0U; i < 128U; i++) sum = (uint8_t)(sum + edid[i]);
+
+        if (hdr_ok && sum == 0U) {
+            /* Scan Block 0 descriptors (4 x 18B at 54, 72, 90, 108) */
+            for (unsigned off = 54U; off <= 108U; off += 18U) {
+                const uint8_t *d = edid + off;
+                if (d[0] == 0U && d[1] == 0U && d[2] == 0U && d[3] == 0xFDU) {
+                    /* Monitor Range Limits: byte 6 = max vertical rate (Hz) */
+                    uint32_t vr = (uint32_t)d[6];
+                    if ((d[4] & 0x02U) != 0U) vr += 255U; /* EDID 1.4 +255 Hz offset */
+                    if (vr > max_vrate && vr <= 480U) max_vrate = vr;
+                } else {
+                    A740_DP_TIMING t;
+                    if (dp_parse_dtd_18(d, &t) == 0) {
+                        if (pref_w == 0U) { pref_w = t.h_active; pref_h = t.v_active; }
+                        if (t.h_active > max_w) max_w = t.h_active;
+                        if (t.v_active > max_h) max_h = t.v_active;
+                        if (t.refresh_hz > max_vrate) max_vrate = t.refresh_hz;
+                        dp_append_mode_unique(out_modes, &count, max_modes, &t, link_rate_code, lanes);
+                    }
+                }
+            }
+            /* Scan CTA-861 Block 1 DTDs if present */
+            if (len >= 256U && edid[126] >= 1U && edid[128] == A740_DP_EDID_EXT_CTA) {
+                uint8_t csum = 0U;
+                for (unsigned i = 128U; i < 256U; i++) csum = (uint8_t)(csum + edid[i]);
+                uint8_t dtd_off = edid[130];
+                if (csum == 0U && dtd_off >= 4U && dtd_off <= 108U) {
+                    for (unsigned off = 128U + (unsigned)dtd_off; off + 18U <= 255U; off += 18U) {
+                        A740_DP_TIMING t;
+                        if (dp_parse_dtd_18(edid + off, &t) == 0) {
+                            if (t.h_active > max_w) max_w = t.h_active;
+                            if (t.v_active > max_h) max_h = t.v_active;
+                            if (t.refresh_hz > max_vrate) max_vrate = t.refresh_hz;
+                            dp_append_mode_unique(out_modes, &count, max_modes, &t, link_rate_code, lanes);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if (max_w == 0U || max_h == 0U) {
+        max_w = 1920U;
+        max_h = 1080U;
+    }
+    /* First, if preferred EDID resolution had pclk > 675 MHz (e.g. 1080p@320Hz or 4K@160Hz),
+     * prefer the highest standard mode at that exact resolution! */
+    if (count == 0U && pref_w > 0U && pref_h > 0U) {
+        for (size_t i = 0; i < sizeof(kStdModes) / sizeof(kStdModes[0]); i++) {
+            if (kStdModes[i].h_active == pref_w && kStdModes[i].v_active == pref_h &&
+                kStdModes[i].refresh_hz <= max_vrate) {
+                dp_append_mode_unique(out_modes, &count, max_modes, &kStdModes[i], link_rate_code, lanes);
+            }
+        }
+    }
+    /* Append remaining standard modes <= monitor max resolution & max vertical refresh rate */
+    for (size_t i = 0; i < sizeof(kStdModes) / sizeof(kStdModes[0]); i++) {
+        if (kStdModes[i].h_active <= max_w && kStdModes[i].v_active <= max_h &&
+            kStdModes[i].refresh_hz <= max_vrate) {
+            dp_append_mode_unique(out_modes, &count, max_modes, &kStdModes[i], link_rate_code, lanes);
+        }
+    }
+    if (count == 0U) {
+        /* Absolute fallback 1080p60 */
+        out_modes[count++] = kStdModes[sizeof(kStdModes) / sizeof(kStdModes[0]) - 1U];
+    }
+    return count;
 }
 
 static uint8_t dp_lane_status(const uint8_t link_status[6], uint8_t lane)
@@ -959,14 +1118,26 @@ static VOID DpProcessAltModeEvent(const A740_DP_ALTMODE_EVENT *ev)
              ev->port_idx, ev->orientation, ev->mux_ctrl, ev->dp_pin_assignment,
              (ULONG)pin, ev->hpd_state, ev->hpd_irq);
 
+    /* CRITICAL SM8550 HARDWARE ORDERING:
+     * MUST stop DPU9 INTF_0 and wait 1 full frame BEFORE gating DISP_CC DPTX0 clocks,
+     * resetting DP controller/PHY, or re-training QMP PHY! Gating PIXEL0/LINK clocks
+     * while INTF_0_TIMING_ENGINE_EN==1 hard-hangs the MDSS bus!
+     * Also done OUTSIDE g_DpLock to preserve lock order (g_ScanLock never nested under g_DpLock). */
+    BOOLEAN isShortIrq = (ev->hpd_state != 0U && pin != A740_DP_PIN_NONE &&
+                          ev->hpd_irq != 0U && g_DpState.connected != 0U && g_DpState.link_trained != 0U);
+    if (!isShortIrq) {
+        DispDpQuiescePipelineBeforeClockGate();
+    }
+
     KeWaitForSingleObject(&g_DpLock, Executive, KernelMode, FALSE, NULL);
     wasConnected = g_DpState.connected ? TRUE : FALSE;
     DpKernelIoOpen(&kctx, &io);
 
     if (ev->hpd_state == 0U || pin == A740_DP_PIN_NONE) {
-        /* Unplug / switch back to USB-only */
+        /* Unplug / switch back to USB-only (INTF_0 already quiesced above!) */
         g_DpState.orientation = orient;
         g_DpState.pin_assign = A740_DP_PIN_NONE;
+        g_DpState.supported_mode_count = 0U;
         if (wasConnected || g_DpState.link_trained || g_DpState.stream_active) {
             a740_dp_ctrl_teardown(&io, &g_DpState);
             notifyHpd = TRUE;
@@ -977,22 +1148,46 @@ static VOID DpProcessAltModeEvent(const A740_DP_ALTMODE_EVENT *ev)
         (VOID)DpConfigureFsa4480(orient, A740_DP_PIN_NONE);
         LogPrint("dp: unplugged -> PS5169+FSA4480 USB-only, DP PHY & clocks torn down\n");
     } else if (ev->hpd_irq != 0U && wasConnected && g_DpState.link_trained) {
-        /* Short HPD IRQ attention: verify link status and retrain if needed */
+        /* Short HPD IRQ attention: verify link status; if lost, quiesce INTF_0 BEFORE retraining! */
         uint8_t lstat[6] = { 0 };
         if (a740_dp_dpcd_read(&io, DPCD_LANE0_1_STATUS, lstat, 6U) == 0 &&
             !a740_dp_check_eq_done(lstat, g_DpState.active_lanes)) {
             uint8_t maxPinLanes = (pin == A740_DP_PIN_C_4LANE) ? 4U : 2U;
-            LogPrint("dp: short HPD IRQ -> link lost, retraining...\n");
-            if (a740_dp_ctrl_train_link(&io, &g_DpState, maxPinLanes) == 0 &&
-                g_DpState.active_timing.pixel_clk_khz != 0U) {
-                (void)a740_dp_ctrl_on_stream(&io, &g_DpState, &g_DpState.active_timing);
+            LogPrint("dp: short HPD IRQ -> link lost, quiescing INTF_0 & retraining...\n");
+            DpKernelIoClose(&kctx);
+            KeReleaseMutex(&g_DpLock, FALSE);
+
+            DispDpQuiescePipelineBeforeClockGate();
+
+            KeWaitForSingleObject(&g_DpLock, Executive, KernelMode, FALSE, NULL);
+            DpKernelIoOpen(&kctx, &io);
+            if (a740_dp_ctrl_train_link(&io, &g_DpState, maxPinLanes) == 0) {
+                uint32_t edidLen = 0U;
+                if (a740_dp_edid_read(&io, g_DpState.edid, sizeof(g_DpState.edid), &edidLen) == 0 &&
+                    edidLen >= 128U) {
+                    g_DpState.edid_len = edidLen;
+                    (void)a740_dp_parse_edid_audio(g_DpState.edid, edidLen, &g_DpState.audio_caps);
+                }
+                g_DpState.supported_mode_count = a740_dp_build_supported_modes(
+                    g_DpState.edid, g_DpState.edid_len,
+                    g_DpState.active_link_rate, g_DpState.active_lanes,
+                    g_DpState.supported_modes, A740_DP_MAX_MODES);
+                g_DpState.active_timing = g_DpState.supported_modes[0];
+                notifyHpd = TRUE;
+                notifyState = TRUE;
+            } else {
+                a740_dp_ctrl_teardown(&io, &g_DpState);
+                notifyHpd = TRUE;
+                notifyState = FALSE;
             }
         }
     } else {
-        /* Connected DP Alt-Mode bring-up (exact 1:1 Linux sequence:
-         *   DISP_CC AUX clk -> DP ctrl SW_RESET -> DP PHY reset ->
-         *   FSA4480 SBU mux + PS5169 retimer + QMP DP COM/AUX init -> DP AUX init -> train) */
+        /* Connected DP Alt-Mode bring-up (INTF_0 already quiesced above!) */
         uint8_t maxPinLanes = (pin == A740_DP_PIN_C_4LANE) ? 4U : 2U;
+        if (wasConnected || g_DpState.stream_active) {
+            /* Cleanly tear down previous stream/clocks on rapid dual-mode HPD re-assert */
+            a740_dp_ctrl_teardown(&io, &g_DpState);
+        }
         g_DpState.orientation = orient;
         g_DpState.pin_assign = pin;
 
@@ -1027,32 +1222,24 @@ static VOID DpProcessAltModeEvent(const A740_DP_ALTMODE_EVENT *ev)
                     if (a740_dp_edid_read(&io, g_DpState.edid, sizeof(g_DpState.edid), &edidLen) == 0 &&
                         edidLen >= 128U) {
                         g_DpState.edid_len = edidLen;
-                        (void)a740_dp_parse_edid_preferred(g_DpState.edid, edidLen, &g_DpState.active_timing);
                         (void)a740_dp_parse_edid_audio(g_DpState.edid, edidLen, &g_DpState.audio_caps);
                     } else {
-                        /* Fallback safe 1080p60 timing if monitor EDID NAKs */
                         g_DpState.edid_len = 0U;
-                        g_DpState.active_timing.h_active = 1920U;
-                        g_DpState.active_timing.h_blank = 280U;
-                        g_DpState.active_timing.h_front_porch = 88U;
-                        g_DpState.active_timing.h_sync_width = 44U;
-                        g_DpState.active_timing.v_active = 1080U;
-                        g_DpState.active_timing.v_blank = 45U;
-                        g_DpState.active_timing.v_front_porch = 4U;
-                        g_DpState.active_timing.v_sync_width = 5U;
-                        g_DpState.active_timing.pixel_clk_khz = 148500U;
-                        g_DpState.active_timing.refresh_hz = 60U;
-                        g_DpState.active_timing.hsync_pos = 1U;
-                        g_DpState.active_timing.vsync_pos = 1U;
                     }
+                    g_DpState.supported_mode_count = a740_dp_build_supported_modes(
+                        g_DpState.edid, g_DpState.edid_len,
+                        g_DpState.active_link_rate, g_DpState.active_lanes,
+                        g_DpState.supported_modes, A740_DP_MAX_MODES);
+                    g_DpState.active_timing = g_DpState.supported_modes[0];
                     g_DpState.connected = 1U;
                     notifyHpd = TRUE;
                     notifyState = TRUE;
-                    LogPrint("dp: LINK TRAINED ver=0x%08x rate=0x%02x lanes=%u edid=%uB mode=%ux%u@%uHz audio=%u\n",
+                    LogPrint("dp: LINK TRAINED ver=0x%08x rate=0x%02x lanes=%u edid=%uB modes=%u pref=%ux%u@%uHz(pclk=%ukHz) audio=%u\n",
                              g_DpState.dp_hw_version,
                              g_DpState.active_link_rate, g_DpState.active_lanes, g_DpState.edid_len,
+                             g_DpState.supported_mode_count,
                              g_DpState.active_timing.h_active, g_DpState.active_timing.v_active,
-                             g_DpState.active_timing.refresh_hz,
+                             g_DpState.active_timing.refresh_hz, g_DpState.active_timing.pixel_clk_khz,
                              (g_DpState.audio_caps.basic_audio || g_DpState.audio_caps.max_lpcm_channels > 0U) ? 1U : 0U);
                 } else {
                     uint8_t p40 = 0xFFU, pa0 = 0xFFU, pa1 = 0xFFU;
@@ -1074,6 +1261,10 @@ static VOID DpProcessAltModeEvent(const A740_DP_ALTMODE_EVENT *ev)
                              DpKernelRd32(&kctx, A740_DP_MMIO_QMP, QMP_V3_DP_PHY_BASE + QSERDES_V6_DP_PHY_STATUS),
                              p40, pa0, pa1,
                              g_DpState.dpcd_raw[0], g_DpState.dpcd_raw[1], g_DpState.dpcd_raw[2]);
+                    if (wasConnected) {
+                        notifyHpd = TRUE;
+                        notifyState = FALSE;
+                    }
                 }
             }
         } else {
@@ -1084,8 +1275,17 @@ static VOID DpProcessAltModeEvent(const A740_DP_ALTMODE_EVENT *ev)
     DpKernelIoClose(&kctx);
     KeReleaseMutex(&g_DpLock, FALSE);
 
-    /* Notify WDDM outside g_DpLock so QueryChildStatus/QueryDeviceDescriptor never deadlocks */
+    /* Notify WDDM outside g_DpLock; if monitor reconnected without a separate disconnect
+     * (e.g. rapid Dual-Mode switch), bounce disconnected->connected so OS re-reads EDID! */
     if (notifyHpd) {
+        if (notifyState && wasConnected) {
+            DispNotifyDpHotplug(FALSE);
+            {
+                LARGE_INTEGER dt;
+                dt.QuadPart = -1000000LL; /* 100 ms so Windows sees clean unplug->replug */
+                KeDelayExecutionThread(KernelMode, FALSE, &dt);
+            }
+        }
         DispNotifyDpHotplug(notifyState);
     }
 }
@@ -1370,7 +1570,8 @@ VOID DpStopVideoStream(VOID)
         dp_link_wr(&io, DP_LINK_STATE_CTRL, DP_STATE_CTRL_PUSH_IDLE);
         DpKernelUdelay(&kctx, 1000U);
         dp_link_wr(&io, DP_LINK_STATE_CTRL, 0U);
-        a740_dispcc_disable_dp_clks(&io, 0U);
+        /* Only gate PIXEL0 clock here; keep LINK + LINK_INTF clocks live while link stays trained! */
+        dispcc_cbcr_disable(&io, DISP_CC_MDSS_DPTX0_PIXEL0_CBCR);
         DpKernelIoClose(&kctx);
         g_DpState.stream_active = 0U;
     }
@@ -1554,6 +1755,25 @@ BOOLEAN DpGetPreferredTiming(A740_DP_TIMING *OutTiming)
     }
     *OutTiming = g_DpState.active_timing;
     return TRUE;
+}
+
+ULONG DpGetSupportedTimings(A740_DP_TIMING *OutModes, ULONG MaxModes)
+{
+    ULONG cnt, i;
+    if (!g_DpState.connected || OutModes == NULL || MaxModes == 0u) {
+        return 0u;
+    }
+    cnt = g_DpState.supported_mode_count;
+    if (cnt == 0u && g_DpState.active_timing.h_active > 0u) {
+        OutModes[0] = g_DpState.active_timing;
+        return 1u;
+    }
+    if (cnt > MaxModes) cnt = MaxModes;
+    if (cnt > A740_DP_MAX_MODES) cnt = A740_DP_MAX_MODES;
+    for (i = 0u; i < cnt; i++) {
+        OutModes[i] = g_DpState.supported_modes[i];
+    }
+    return cnt;
 }
 
 const A740_DP_STATE *DpGetState(VOID)

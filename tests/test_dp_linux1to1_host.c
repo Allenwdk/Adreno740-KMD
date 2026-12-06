@@ -970,6 +970,65 @@ static void test_dpu9_intf0_pipeline(void)
     printf("[PASS] Test 6: DPU 9.0 INTF_0 (1080p single-LM + 4K60 dual-LM 3DMux + SW_PIX_EXT) + Target 0 isolation\n");
 }
 
+static void test_dp_high_hz_edid_cap(void)
+{
+    uint8_t edid[256];
+    A740_DP_TIMING modes[A740_DP_MAX_MODES];
+    uint32_t cnt, i, sum = 0U;
+
+    /* Simulate HKC G27H7Pro 1080p320 Dual-Mode EDID:
+     * Block 0 DTD1 = 1920x1080@240Hz (594 MHz) OR Range Limit max V-rate = 320 Hz (+255 flag),
+     * plus verify 1080p@320Hz (~792 MHz) is strictly rejected by a740_dp_timing_fits_hw(). */
+    mock_build_edid_256(edid, 1920U, 1080U, 280U, 45U, 88U, 44U, 4U, 5U, 594000U, 1);
+    /* Put Range Limits descriptor at byte 72: 48..320 Hz (byte 4 bit 1 = +255 -> 65+255=320) */
+    memset(edid + 72, 0, 18);
+    edid[72 + 3] = 0xFDU;
+    edid[72 + 4] = 0x02U; /* max V-rate +255 */
+    edid[72 + 5] = 48U;
+    edid[72 + 6] = 65U;   /* 65 + 255 = 320 Hz */
+    for (i = 0U; i < 127U; i++) sum += edid[i];
+    edid[127] = (uint8_t)((256U - (sum & 0xFFU)) & 0xFFU);
+
+    /* 1080p320 (792 MHz) MUST be rejected (> 675 MHz SM8550 single-pixel limit) */
+    {
+        A740_DP_TIMING t320 = { 1920U, 280U, 88U, 44U, 1080U, 45U, 4U, 5U, 792000U, 320U, 1U, 1U };
+        assert(a740_dp_timing_fits_hw(&t320, DP_LINK_RATE_HBR3, 4U) == 0);
+    }
+
+    cnt = a740_dp_build_supported_modes(edid, sizeof(edid), DP_LINK_RATE_HBR3, 4U, modes, A740_DP_MAX_MODES);
+    assert(cnt >= 3U);
+    assert(modes[0].h_active == 1920U && modes[0].v_active == 1080U && modes[0].refresh_hz == 240U);
+    for (i = 0U; i < cnt; i++) {
+        assert(modes[i].pixel_clk_khz <= A740_DP_MAX_PIXEL_CLK_KHZ);
+        assert(a740_dp_timing_fits_hw(&modes[i], DP_LINK_RATE_HBR3, 4U) == 1);
+    }
+
+    /* Simulate 4K160 EDID: Block 0 DTD1 = 3840x2160@60Hz + Range Limit 160 Hz */
+    mock_build_edid_256(edid, 3840U, 2160U, 560U, 90U, 176U, 88U, 8U, 10U, 594000U, 1);
+    memset(edid + 72, 0, 18);
+    edid[72 + 3] = 0xFDU;
+    edid[72 + 5] = 48U;
+    edid[72 + 6] = 160U;
+    sum = 0U;
+    for (i = 0U; i < 127U; i++) sum += edid[i];
+    edid[127] = (uint8_t)((256U - (sum & 0xFFU)) & 0xFFU);
+
+    cnt = a740_dp_build_supported_modes(edid, sizeof(edid), DP_LINK_RATE_HBR3, 4U, modes, A740_DP_MAX_MODES);
+    assert(cnt >= 5U);
+    assert(modes[0].h_active == 3840U && modes[0].v_active == 2160U && modes[0].refresh_hz == 60U);
+    {
+        int has1440p144 = 0, has1080p144 = 0;
+        for (i = 0U; i < cnt; i++) {
+            assert(modes[i].pixel_clk_khz <= A740_DP_MAX_PIXEL_CLK_KHZ);
+            if (modes[i].h_active == 2560U && modes[i].v_active == 1440U && modes[i].refresh_hz == 144U) has1440p144 = 1;
+            if (modes[i].h_active == 1920U && modes[i].v_active == 1080U && modes[i].refresh_hz == 144U) has1080p144 = 1;
+        }
+        assert(has1440p144 && has1080p144);
+    }
+
+    printf("[PASS] Test 7: Dual-Mode 1080p320 / 4K160 EDID 675 MHz cap & multi-Hz mode enumeration\n");
+}
+
 int main(void)
 {
     printf("=== SM8550 Adreno740-KMD 1:1 Linux DisplayPort Host Verification ===\n");
@@ -979,6 +1038,7 @@ int main(void)
     test_dispcc_dp0_clocks();
     test_dp_sink_training_and_video();
     test_dpu9_intf0_pipeline();
-    printf("=== ALL 6 TEST SUITES PASSED (0 ERRORS) ===\n");
+    test_dp_high_hz_edid_cap();
+    printf("=== ALL 7 TEST SUITES PASSED (0 ERRORS) ===\n");
     return 0;
 }
