@@ -313,3 +313,11 @@ uint32_t A740BuildSplitSmmuTcr(uint32_t ias_bits, int coherent_walk);
 
 /* Mainline A740 fault block decoder (a6xx_gpu.c: a6xx_fault_block / a6xx_uche_fault_block) */
 const char *A740DecodeFaultBlock(uint32_t fsynr1_mid, uint32_t uche_client_pf);
+
+/* Mainline msm_gpu_devfreq.c: msm_devfreq_active() wake-boost decision & 2x boost frequency */
+int      A740DcvsShouldWakeBoost(int gpu_inactive, uint32_t cur_opp_idx,
+                                 uint64_t idle_gap_ms, uint32_t poll_ms);
+uint64_t A740DcvsWakeBoostMinHz(uint64_t base_opp_hz, uint64_t min_floor_hz);
+
+/* O(1) Munmap hash bucket combiner (power-of-two mask, e.g. 1023) */
+uint32_t A740MapHashBucket(uint64_t proc_key, uint64_t user_va, uint32_t bucket_mask);

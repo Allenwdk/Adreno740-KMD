@@ -152,8 +152,9 @@
 #define MEMPTRS_OFF_TTBR0_LO       8U  /* (+0x20) [8]=TTBR0_LO [9]=TTBR0_HI [10]=CTX_SEQNO */
 #define MEMPTRS_RING(r)            ((r) * MEMPTRS_RING_DW)
 
-/* Hardware globals guarded by g_HwLock */
+/* Hardware globals guarded by g_HwLock (lock order: g_HwLock -> g_DcvsLock -> g_TlbLock) */
 static KMUTEX g_HwLock;
+static KMUTEX g_DcvsLock; /* Dedicated GMU HFI DCVS/thermal mutex (mainline msm_gpu_devfreq df->lock) */
 static KMUTEX g_TlbLock;
 static BOOLEAN g_HwReady = FALSE;
 static BOOLEAN g_HwWedged = FALSE;
@@ -188,7 +189,6 @@ static volatile LONG g_ErrIrqCount = 0;
 static volatile ULONG g_PendingErrStatus = 0u;
 static ULONG g_NextFence = 3;
 static volatile LONG g_LastSubmittedFence = 0;
-static volatile LONG g_PendingGpuBusyUs = 0;
 
 static volatile UCHAR * g_CmdDb = NULL;
 static volatile UCHAR * g_Rsc = NULL;
@@ -240,6 +240,8 @@ static KSPIN_LOCK        g_FenceWaiterLock;
 static LIST_ENTRY        g_FenceWaiterList;
 static BOOLEAN           g_FenceEventInit = FALSE;
 static KEVENT            g_DcvsStopEvent;
+static KEVENT            g_DcvsWakeEvent;
+static volatile LONG     g_DcvsWakeBoostPending = 0;
 static BOOLEAN           g_DcvsStopInit = FALSE;
 static PETHREAD          g_DcvsThread = NULL;
 static volatile LONG     g_IrqCount = 0;
@@ -2330,7 +2332,9 @@ static VOID HwStopLockedEx(BOOLEAN PreserveUserAs)
     BOOLEAN safeFreeCb0 = TRUE, safeFreeGmu = TRUE;
 
     HaltCpLocked();
+    KeWaitForSingleObject(&g_DcvsLock, Executive, KernelMode, FALSE, NULL);
     g_HwReady = FALSE;
+    g_HfiVa = NULL;
     safeFreeCb0 = DisableCb0Locked();
 
     if (g_ZapLoaded) {
@@ -2420,6 +2424,7 @@ static VOID HwStopLockedEx(BOOLEAN PreserveUserAs)
     UnmapIo(&g_Rsc, SZ_APPS_RSC_DRV2); UnmapIo(&g_CmdDb, SZ_CMD_DB);
     UnmapIo(&g_Tsens2, SZ_TSENS2);     UnmapIo(&g_Gicd, SZ_GICD);
     g_HwWedged = FALSE;
+    KeReleaseMutex(&g_DcvsLock, FALSE);
 }
 
 static VOID HwStopLocked(VOID)
@@ -2676,6 +2681,7 @@ static BOOLEAN HwStartLocked(VOID)
         }
     }
 
+    KeWaitForSingleObject(&g_DcvsLock, Executive, KernelMode, FALSE, NULL);
     g_HwReady = TRUE;
     g_HwWedged = FALSE;
     InterlockedExchange(&g_FenceIrqArmed, 0);
@@ -2692,6 +2698,7 @@ static BOOLEAN HwStartLocked(VOID)
     DsbSy();
     (void)KgslR32(0x0038u);
     HwDcvsResetStateLocked();
+    KeReleaseMutex(&g_DcvsLock, FALSE);
     ok = TRUE;
     {
         ULONG g300En = 0, g300P = 0, g300A = 0, gCtlr = 0, gGrp = 0, gPrio = 0, gCfg = 0;
@@ -2767,6 +2774,7 @@ static VOID HwDcvsThreadStop(VOID);
 VOID HwInit(VOID)
 {
     KeInitializeMutex(&g_HwLock, 0);
+    KeInitializeMutex(&g_DcvsLock, 0);
     KeInitializeMutex(&g_TlbLock, 0);
     KeInitializeSpinLock(&g_HwAsidLock);
     A740AsidPoolInit(&g_HwAsidPool);
@@ -2778,6 +2786,8 @@ VOID HwInit(VOID)
     g_FenceEventInit = TRUE;
     g_LastCheckedIrqCount = 0u;
     KeInitializeEvent(&g_DcvsStopEvent, NotificationEvent, FALSE);
+    KeInitializeEvent(&g_DcvsWakeEvent, SynchronizationEvent, FALSE);
+    g_DcvsWakeBoostPending = 0;
     g_DcvsStopInit = TRUE;
     g_DcvsThread = NULL;
     g_HwReady = FALSE; g_HwWedged = FALSE; g_FaultCount = 0;
@@ -3604,31 +3614,9 @@ BOOLEAN HwIsFenceDonePublic(ULONG Fence)
     return HwIsFenceDone(Fence);
 }
 
-ULONG HwConsumeGpuBusyUs(ULONG MaxUs)
-{
-    for (;;) {
-        LONG cur = InterlockedCompareExchange(&g_PendingGpuBusyUs, 0, 0);
-        LONG take;
-        if (cur <= 0) return 0;
-        take = (cur > (LONG)MaxUs) ? (LONG)MaxUs : cur;
-        if (InterlockedCompareExchange(&g_PendingGpuBusyUs, cur - take, cur) == cur) {
-            return (ULONG)take;
-        }
-    }
-}
-
-VOID HwRefundGpuBusyUs(ULONG Us)
-{
-    if (Us == 0) return;
-    if (InterlockedAdd(&g_PendingGpuBusyUs, (LONG)Us) > 80000) {
-        InterlockedExchange(&g_PendingGpuBusyUs, 80000);
-    }
-}
-
 BOOLEAN HwWaitFenceEx(ULONG Fence, ULONG TimeoutMs, BOOLEAN WedgeOnTimeout)
 {
     LARGE_INTEGER freq = { 0 }, t0, now;
-    ULONGLONG busyBefore = HwReadGpuBusyCycles();
 
     if (Fence == 0 || HwIsFenceDone(Fence)) return TRUE;
     if (TimeoutMs == 0u) {
@@ -3648,13 +3636,6 @@ BOOLEAN HwWaitFenceEx(ULONG Fence, ULONG TimeoutMs, BOOLEAN WedgeOnTimeout)
         while ((ULONGLONG)(KeQueryPerformanceCounter(NULL).QuadPart - t0.QuadPart) < spinLimit) {
             YieldProcessor();
             if (HwIsFenceDone(Fence)) {
-                ULONGLONG busyDelta = HwReadGpuBusyCycles() - busyBefore;
-                ULONG busyUs = (ULONG)((busyDelta * 1000ULL) / 19200ULL);
-                if (busyUs > 0u) {
-                    if (InterlockedAdd(&g_PendingGpuBusyUs, (LONG)busyUs) > 80000) {
-                        InterlockedExchange(&g_PendingGpuBusyUs, 80000);
-                    }
-                }
                 return TRUE;
             }
         }
@@ -3679,13 +3660,6 @@ BOOLEAN HwWaitFenceEx(ULONG Fence, ULONG TimeoutMs, BOOLEAN WedgeOnTimeout)
         KeReleaseInStackQueuedSpinLock(&lq);
 
         if (done) {
-            ULONGLONG busyDelta = HwReadGpuBusyCycles() - busyBefore;
-            ULONG busyUs = (ULONG)((busyDelta * 1000ULL) / 19200ULL);
-            if (busyUs > 0u) {
-                if (InterlockedAdd(&g_PendingGpuBusyUs, (LONG)busyUs) > 80000) {
-                    InterlockedExchange(&g_PendingGpuBusyUs, 80000);
-                }
-            }
             return TRUE;
         }
 
@@ -3721,13 +3695,6 @@ BOOLEAN HwWaitFenceEx(ULONG Fence, ULONG TimeoutMs, BOOLEAN WedgeOnTimeout)
         KeReleaseInStackQueuedSpinLock(&lq);
 
         if (done || HwIsFenceDone(Fence)) {
-            ULONGLONG busyDelta = HwReadGpuBusyCycles() - busyBefore;
-            ULONG busyUs = (ULONG)((busyDelta * 1000ULL) / 19200ULL);
-            if (busyUs > 0u) {
-                if (InterlockedAdd(&g_PendingGpuBusyUs, (LONG)busyUs) > 80000) {
-                    InterlockedExchange(&g_PendingGpuBusyUs, 80000);
-                }
-            }
             return TRUE;
         }
     } else {
@@ -3809,30 +3776,29 @@ typedef struct _A740_GPU_TZ {
     LONG    Target; /* -1 = THERMAL_NO_TARGET, 0..7 = cooling state */
 } A740_GPU_TZ;
 
-static ULONG       g_DcvsOppIdx = 7u; /* initial_freq = gpu->fast_rate (680 MHz) */
-static ULONG       g_IdleSavedOppIdx = 0u;
-static BOOLEAN     g_GpuInactive = FALSE;
-static ULONGLONG   g_DcvsLastBusy = 0;
-static LONGLONG    g_DcvsLastQpc = 0;
-static LONGLONG    g_LastSubmitQpc = 0;
-static LONGLONG    g_IdleStartQpc = 0;
-static ULONGLONG   g_BoostMinHz = 0;
-static LONGLONG    g_BoostEndQpc = 0;
-static ULONG       g_DcvsVotes = 0;
-static ULONG       g_IdleDrops = 0;
-static ULONG       g_GpuCoolState = 0; /* aggregated max across gpuss-0..7-thermal (0..7) */
-static A740_GPU_TZ g_GpuTz[8];
+static volatile LONG     g_DcvsOppIdx = 7; /* initial_freq = gpu->fast_rate (680 MHz) */
+static ULONG             g_IdleSavedOppIdx = 0u;
+static volatile LONG     g_GpuInactive = 0;
+static ULONGLONG         g_DcvsLastBusy = 0;
+static LONGLONG          g_DcvsLastQpc = 0;
+static volatile LONGLONG g_LastSubmitQpc = 0;
+static ULONGLONG         g_BoostMinHz = 0;
+static LONGLONG          g_BoostEndQpc = 0;
+static ULONG             g_DcvsVotes = 0;
+static ULONG             g_IdleDrops = 0;
+static ULONG             g_GpuCoolState = 0; /* aggregated max across gpuss-0..7-thermal (0..7) */
+static A740_GPU_TZ       g_GpuTz[8];
 
 static VOID HwDcvsResetStateLocked(VOID)
 {
     LARGE_INTEGER now = KeQueryPerformanceCounter(NULL);
-    g_DcvsOppIdx = 7u;
+    InterlockedExchange(&g_DcvsOppIdx, 7);
     g_IdleSavedOppIdx = 0u;
-    g_GpuInactive = FALSE;
+    InterlockedExchange(&g_GpuInactive, 0);
+    InterlockedExchange(&g_DcvsWakeBoostPending, 0);
     g_DcvsLastBusy = HwReadGpuBusyCycles();
     g_DcvsLastQpc = now.QuadPart;
-    g_LastSubmitQpc = now.QuadPart;
-    g_IdleStartQpc = 0;
+    InterlockedExchange64(&g_LastSubmitQpc, now.QuadPart);
     g_BoostMinHz = 0;
     g_BoostEndQpc = 0;
     g_GpuCoolState = 0;
@@ -3945,36 +3911,60 @@ static BOOLEAN HwUpdateGpuThermalLocked(PLONG OutPeakMc)
     return passiveActive;
 }
 
-/* Mainline msm_devfreq_active() + msm_devfreq_boost(gpu, 2) on wake from 66 ms idle */
-static VOID HwDcvsOnSubmitLocked(VOID)
+/* Lock-free submit hook (mainline msm_devfreq_active() + msm_devfreq_boost(gpu, 2)):
+ * Never acquires g_DcvsLock or blocks HwSubmitPrioEx on GMU HFI polling; signals HwDcvsThread
+ * immediately whenever waking from deep idle OR after an idle gap >= 50 ms at low OPP (< 475 MHz). */
+static VOID HwDcvsOnSubmitFast(VOID)
 {
     LARGE_INTEGER freq = { 0 }, now = KeQueryPerformanceCounter(&freq);
-    g_LastSubmitQpc = now.QuadPart;
-    if (!g_GpuInactive || !g_HwReady || g_HwWedged || g_HfiVa == NULL || g_Sched.active_fstate != 0u) {
+    LONGLONG prevQpc = InterlockedExchange64(&g_LastSubmitQpc, now.QuadPart);
+    LONG inactive = InterlockedCompareExchange(&g_GpuInactive, 0, 0);
+    ULONG curOpp = (ULONG)InterlockedCompareExchange(&g_DcvsOppIdx, 0, 0);
+    ULONGLONG idleGapMs = 0ULL;
+
+    if (prevQpc > 0 && now.QuadPart > prevQpc && freq.QuadPart > 0) {
+        idleGapMs = ((ULONGLONG)(now.QuadPart - prevQpc) * 1000ULL) / (ULONGLONG)freq.QuadPart;
+    }
+    if (g_DcvsStopInit &&
+        A740DcvsShouldWakeBoost((int)inactive, curOpp, idleGapMs, A740_DEVFREQ_POLL_MS)) {
+        if (InterlockedExchange(&g_DcvsWakeBoostPending, 1) == 0) {
+            KeSetEvent(&g_DcvsWakeEvent, IO_VIDEO_INCREMENT, FALSE);
+        }
+    }
+}
+
+/* Executes under g_DcvsLock on HwDcvsThread (decoupled from g_HwLock submit mutex!) */
+static VOID HwDcvsApplyWakeBoostLocked(VOID)
+{
+    LARGE_INTEGER freq = { 0 }, now = KeQueryPerformanceCounter(&freq);
+    if (!g_HwReady || g_HwWedged || g_HfiVa == NULL || g_Sched.active_fstate != 0u) {
         return;
     }
-
-    g_GpuInactive = FALSE;
     ULONG maxAllowedOpp = (g_GpuCoolState < 7u) ? (7u - g_GpuCoolState) : 0u;
-    ULONG targetIdx = (g_IdleSavedOppIdx <= maxAllowedOpp) ? g_IdleSavedOppIdx : maxAllowedOpp;
-    /* Always apply 60 ms wake boost (>= 348 MHz opp 2) when waking from 124 MHz idle so
-     * 120 Hz UI touch/scroll animations never drop their first 1-3 frames waiting for devfreq. */
-    g_BoostMinHz = g_Sm8550GpuOppHz[targetIdx] * 2ULL;
-    if (g_BoostMinHz < g_Sm8550GpuOppHz[2]) {
-        g_BoostMinHz = g_Sm8550GpuOppHz[2];
+    LONG wasInactive = InterlockedExchange(&g_GpuInactive, 0);
+    ULONG curOpp = (ULONG)InterlockedCompareExchange(&g_DcvsOppIdx, 0, 0);
+    ULONG baseIdx = wasInactive ? g_IdleSavedOppIdx : curOpp;
+    if (baseIdx > maxAllowedOpp) {
+        baseIdx = maxAllowedOpp;
     }
-    g_BoostEndQpc = now.QuadPart + ((freq.QuadPart * 60LL) / 1000LL);
-    targetIdx = HwFreqToOppIdx(g_BoostMinHz, maxAllowedOpp);
-
-    if (HwDcvsSendVoteLocked(g_Sm8550GpuOppLvl[targetIdx], g_Sm8550GpuBwLvl[targetIdx],
-                             g_Sm8550GpuOppHz[targetIdx], "DCVS_WAKE")) {
-        g_DcvsOppIdx = targetIdx;
+    /* Mainline msm_devfreq_boost(gpu, 2) for 60 ms (>= 348 MHz OPP 2) */
+    g_BoostMinHz = A740DcvsWakeBoostMinHz(g_Sm8550GpuOppHz[baseIdx], g_Sm8550GpuOppHz[2]);
+    if (freq.QuadPart > 0) {
+        g_BoostEndQpc = now.QuadPart + ((freq.QuadPart * 60LL) / 1000LL);
+    }
+    ULONG targetIdx = HwFreqToOppIdx(g_BoostMinHz, maxAllowedOpp);
+    if (wasInactive || targetIdx > curOpp) {
+        if (HwDcvsSendVoteLocked(g_Sm8550GpuOppLvl[targetIdx], g_Sm8550GpuBwLvl[targetIdx],
+                                 g_Sm8550GpuOppHz[targetIdx], "DCVS_WAKE")) {
+            InterlockedExchange(&g_DcvsOppIdx, (LONG)targetIdx);
+        }
     }
     g_DcvsLastQpc = now.QuadPart;
     g_DcvsLastBusy = HwReadGpuBusyCycles();
 }
 
-/* Periodic mainline devfreq simple_ondemand (50 ms) + gpuss thermal (10 ms passive) + 66 ms inactive */
+/* Periodic mainline devfreq simple_ondemand (50 ms) + gpuss thermal (10 ms passive) + idle drop.
+ * Guarded strictly by g_DcvsLock (mainline df->lock) — NEVER blocks g_HwLock ring submissions! */
 static BOOLEAN HwDcvsTickLocked(VOID)
 {
     LARGE_INTEGER freq = { 0 }, now;
@@ -3983,6 +3973,10 @@ static BOOLEAN HwDcvsTickLocked(VOID)
 
     if (!g_HwReady || g_HwWedged || g_HfiVa == NULL || g_Gmu == NULL) {
         return FALSE;
+    }
+
+    if (InterlockedExchange(&g_DcvsWakeBoostPending, 0) != 0) {
+        HwDcvsApplyWakeBoostLocked();
     }
 
     passiveActive = HwUpdateGpuThermalLocked(&peakMc);
@@ -3996,17 +3990,18 @@ static BOOLEAN HwDcvsTickLocked(VOID)
     }
 
     ULONG maxAllowedOpp = (g_GpuCoolState < 7u) ? (7u - g_GpuCoolState) : 0u;
+    ULONG curOpp = (ULONG)InterlockedCompareExchange(&g_DcvsOppIdx, 0, 0);
 
-    /* Mainline DRM_MSM_INACTIVE_PERIOD (66 ms): drop to 124.8 MHz / bw=1 (ACV=0) when GPU idle */
-    if (!g_GpuInactive) {
+    /* Inactive idle drop -> 124.8 MHz / bw=1 (ACV=0) when GPU idle >= A740_INACTIVE_PERIOD_MS */
+    if (InterlockedCompareExchange(&g_GpuInactive, 0, 0) == 0) {
         ULONG lastF = HwLastSubmittedFence();
-        if (HwIsFenceDone(lastF) && g_LastSubmitQpc > 0 && now.QuadPart > g_LastSubmitQpc) {
-            ULONGLONG idleUs = ((ULONGLONG)(now.QuadPart - g_LastSubmitQpc) * 1000000ULL) / (ULONGLONG)freq.QuadPart;
+        LONGLONG lastSubQpc = InterlockedCompareExchange64(&g_LastSubmitQpc, 0, 0);
+        if (HwIsFenceDone(lastF) && lastSubQpc > 0 && now.QuadPart > lastSubQpc) {
+            ULONGLONG idleUs = ((ULONGLONG)(now.QuadPart - lastSubQpc) * 1000000ULL) / (ULONGLONG)freq.QuadPart;
             if (idleUs >= ((ULONGLONG)A740_INACTIVE_PERIOD_MS * 1000ULL)) {
-                g_IdleSavedOppIdx = g_DcvsOppIdx;
-                g_IdleStartQpc = now.QuadPart;
+                g_IdleSavedOppIdx = curOpp;
                 if (HwDcvsSendVoteLocked(1u, 1u, 124800000ULL, "DCVS_IDLE")) {
-                    g_GpuInactive = TRUE;
+                    InterlockedExchange(&g_GpuInactive, 1);
                     g_IdleDrops++;
                     if (g_IdleDrops <= 8u || (g_IdleDrops % 64u) == 0u) {
                         LogPrint("hw: GPU inactive (%llums) -> 124MHz bw=1 Tgpu=%dC cool=%u drops=%u\n",
@@ -4021,10 +4016,11 @@ static BOOLEAN HwDcvsTickLocked(VOID)
     }
 
     /* Immediate thermal ceiling enforcement even on 10 ms passive ticks */
-    if (g_DcvsOppIdx > maxAllowedOpp) {
+    if (curOpp > maxAllowedOpp) {
         if (HwDcvsSendVoteLocked(g_Sm8550GpuOppLvl[maxAllowedOpp], g_Sm8550GpuBwLvl[maxAllowedOpp],
                                  g_Sm8550GpuOppHz[maxAllowedOpp], "DCVS_THERM")) {
-            g_DcvsOppIdx = maxAllowedOpp;
+            InterlockedExchange(&g_DcvsOppIdx, (LONG)maxAllowedOpp);
+            curOpp = maxAllowedOpp;
             g_DcvsVotes++;
             LogPrint("hw: thermal throttle Tgpu=%dC cool=%u -> opp=%u (%lluMHz)\n",
                      (int)(peakMc / 1000), g_GpuCoolState, maxAllowedOpp,
@@ -4049,10 +4045,10 @@ static BOOLEAN HwDcvsTickLocked(VOID)
 
     ULONGLONG busyUs = (dBusy * 1000ULL) / 19200ULL; /* 19.2 MHz XO clock -> us */
     if (busyUs > elapsedUs) busyUs = elapsedUs;
-    ULONGLONG curHz = g_Sm8550GpuOppHz[g_DcvsOppIdx];
+    ULONGLONG curHz = g_Sm8550GpuOppHz[curOpp];
     ULONGLONG desiredHz;
 
-    /* Exact mainline drivers/devfreq/governor_simpleondemand.c:57-83 (upthreshold=50, downdiff=10) */
+    /* Exact mainline drivers/devfreq/governor_simpleondemand.c:57-83 */
     if (busyUs * 100ULL > elapsedUs * A740_DFSO_UPTHRESHOLD) {
         desiredHz = g_Sm8550GpuOppHz[7];
     } else if (busyUs * 100ULL > elapsedUs * (A740_DFSO_UPTHRESHOLD - A740_DFSO_DOWNDIFFERENTIAL)) {
@@ -4071,10 +4067,10 @@ static BOOLEAN HwDcvsTickLocked(VOID)
     }
 
     ULONG targetIdx = HwFreqToOppIdx(desiredHz, maxAllowedOpp);
-    if (targetIdx != g_DcvsOppIdx) {
+    if (targetIdx != curOpp) {
         if (HwDcvsSendVoteLocked(g_Sm8550GpuOppLvl[targetIdx], g_Sm8550GpuBwLvl[targetIdx],
                                  g_Sm8550GpuOppHz[targetIdx], "DCVS_GOV")) {
-            g_DcvsOppIdx = targetIdx;
+            InterlockedExchange(&g_DcvsOppIdx, (LONG)targetIdx);
             g_DcvsVotes++;
             if (g_DcvsVotes <= 16u || (g_DcvsVotes % 64u) == 0u) {
                 ULONGLONG busyPct = (busyUs * 100ULL) / elapsedUs;
@@ -4090,17 +4086,18 @@ static BOOLEAN HwDcvsTickLocked(VOID)
 static KSTART_ROUTINE HwDcvsThread;
 static VOID HwDcvsThread(PVOID Ctx)
 {
+    PVOID waits[2] = { &g_DcvsStopEvent, &g_DcvsWakeEvent };
     UNREFERENCED_PARAMETER(Ctx);
     for (;;) {
         BOOLEAN passive = FALSE;
-        KeWaitForSingleObject(&g_HwLock, Executive, KernelMode, FALSE, NULL);
+        KeWaitForSingleObject(&g_DcvsLock, Executive, KernelMode, FALSE, NULL);
         passive = HwDcvsTickLocked();
-        KeReleaseMutex(&g_HwLock, FALSE);
+        KeReleaseMutex(&g_DcvsLock, FALSE);
 
         LARGE_INTEGER delay;
         delay.QuadPart = -((LONGLONG)(passive ? A740_THERMAL_PASSIVE_POLL_MS : A740_DEVFREQ_POLL_MS) * 10000LL);
-        NTSTATUS wt = KeWaitForSingleObject(&g_DcvsStopEvent, Executive, KernelMode, FALSE, &delay);
-        if (wt == STATUS_SUCCESS) {
+        NTSTATUS wt = KeWaitForMultipleObjects(2, waits, WaitAny, Executive, KernelMode, FALSE, &delay, NULL);
+        if (wt == STATUS_WAIT_0) {
             break;
         }
     }
@@ -4153,16 +4150,23 @@ NTSTATUS HwSetPowerFState(UINT FState)
     uint32_t gpuLvl = 9u, bwLvl = 9u;
     uint64_t freqHz = A740_MAX_FREQ_HZ;
     ULONG clamped = (FState > 2u) ? 2u : FState;
+    BOOLEAN needResumeHw = (clamped == 0u);
+    BOOLEAN transitioned = FALSE;
 
     A740IfpcFStateToOpp(clamped, &gpuLvl, &bwLvl, &freqHz);
     if (KeGetCurrentIrql() != PASSIVE_LEVEL) {
         return STATUS_SUCCESS;
     }
 
-    KeWaitForSingleObject(&g_HwLock, Executive, KernelMode, FALSE, NULL);
+    /* Strict lock hierarchy: g_HwLock -> g_DcvsLock (only F0 resume touches GX/IRQ under g_HwLock) */
+    if (needResumeHw) {
+        KeWaitForSingleObject(&g_HwLock, Executive, KernelMode, FALSE, NULL);
+    }
+    KeWaitForSingleObject(&g_DcvsLock, Executive, KernelMode, FALSE, NULL);
     if (clamped == 0u) {
         ULONG maxAllowed = (g_GpuCoolState < 7u) ? (7u - g_GpuCoolState) : 0u;
-        ULONG opp = (g_DcvsOppIdx <= maxAllowed) ? g_DcvsOppIdx : maxAllowed;
+        ULONG curOpp = (ULONG)InterlockedCompareExchange(&g_DcvsOppIdx, 0, 0);
+        ULONG opp = (curOpp <= maxAllowed) ? curOpp : maxAllowed;
         gpuLvl = g_Sm8550GpuOppLvl[opp];
         bwLvl  = g_Sm8550GpuBwLvl[opp];
         freqHz = g_Sm8550GpuOppHz[opp];
@@ -4172,13 +4176,15 @@ NTSTATUS HwSetPowerFState(UINT FState)
             if (HwDcvsSendVoteLocked(gpuLvl, bwLvl, freqHz, "DCVS_FSTATE")) {
                 g_Sched.active_fstate = clamped;
                 g_Sched.ifpc_transitions++;
+                transitioned = TRUE;
                 if (clamped == 2u) {
                     InterlockedIncrement(&g_SuspendCount);
                 }
                 if (clamped == 0u) {
-                    g_GpuInactive = FALSE;
-                    g_DcvsLastQpc = KeQueryPerformanceCounter(NULL).QuadPart;
-                    g_LastSubmitQpc = g_DcvsLastQpc;
+                    LONGLONG nowQpc = KeQueryPerformanceCounter(NULL).QuadPart;
+                    InterlockedExchange(&g_GpuInactive, 0);
+                    g_DcvsLastQpc = nowQpc;
+                    InterlockedExchange64(&g_LastSubmitQpc, nowQpc);
                     g_DcvsLastBusy = HwReadGpuBusyCycles();
                 }
                 InterlockedExchange(&g_CurrentFState, (LONG)clamped);
@@ -4187,30 +4193,32 @@ NTSTATUS HwSetPowerFState(UINT FState)
                              clamped, gpuLvl, bwLvl, freqHz / 1000000ULL,
                              g_IfpcEnabled ? 1u : 0u, g_Sched.ifpc_transitions);
                 }
-                /* On S0ix resume (F2/F1 -> F0), ensure GX AHB fence is open and base RBBM IRQ mask is armed (DIRQL-synchronized) */
-                if (clamped == 0u) {
-                    if (HwKeepaliveVote(TRUE)) {
-                        (void)GxAxiGateOpen();
-                        if (g_DxgkSyncValid && g_DxgkSync.DxgkCbSynchronizeExecution != NULL) {
-                            BOOLEAN syncRet = FALSE;
-                            NTSTATUS sst = g_DxgkSync.DxgkCbSynchronizeExecution(
-                                g_DxgkSync.DeviceHandle, HwRestoreBaseIrqMaskSyncCb, NULL, 0u, &syncRet);
-                            if (!NT_SUCCESS(sst)) {
-                                (void)HwRestoreBaseIrqMaskSyncCb(NULL);
-                            }
-                        } else {
-                            (void)HwRestoreBaseIrqMaskSyncCb(NULL);
-                        }
-                        (void)HwKeepaliveVote(FALSE);
-                    }
-                }
             }
         }
     } else {
         InterlockedExchange(&g_CurrentFState, (LONG)clamped);
         InterlockedExchange64(&g_CurrentFreqHz, (LONGLONG)freqHz);
     }
-    KeReleaseMutex(&g_HwLock, FALSE);
+    KeReleaseMutex(&g_DcvsLock, FALSE);
+
+    /* On S0ix resume (F2/F1 -> F0), ensure GX AHB fence is open and base RBBM IRQ mask is armed (DIRQL-synchronized) */
+    if (needResumeHw) {
+        if (transitioned && g_HwReady && !g_HwWedged && HwKeepaliveVote(TRUE)) {
+            (void)GxAxiGateOpen();
+            if (g_DxgkSyncValid && g_DxgkSync.DxgkCbSynchronizeExecution != NULL) {
+                BOOLEAN syncRet = FALSE;
+                NTSTATUS sst = g_DxgkSync.DxgkCbSynchronizeExecution(
+                    g_DxgkSync.DeviceHandle, HwRestoreBaseIrqMaskSyncCb, NULL, 0u, &syncRet);
+                if (!NT_SUCCESS(sst)) {
+                    (void)HwRestoreBaseIrqMaskSyncCb(NULL);
+                }
+            } else {
+                (void)HwRestoreBaseIrqMaskSyncCb(NULL);
+            }
+            (void)HwKeepaliveVote(FALSE);
+        }
+        KeReleaseMutex(&g_HwLock, FALSE);
+    }
     return STATUS_SUCCESS;
 }
 
@@ -4360,6 +4368,7 @@ NTSTATUS HwSubmitPrioEx(ULONG Prio, A740_AS *As, const ULONGLONG *IbIova, const 
     if (InterlockedCompareExchange(&g_CurrentFState, 0, 0) != 0) {
         (void)HwSetPowerFState(0u);
     }
+    HwDcvsOnSubmitFast();
 
     KeWaitForSingleObject(&g_HwLock, Executive, KernelMode, FALSE, NULL);
     if (!g_HwReady || g_HwWedged) {
@@ -4419,7 +4428,6 @@ NTSTATUS HwSubmitPrioEx(ULONG Prio, A740_AS *As, const ULONGLONG *IbIova, const 
         return STATUS_INVALID_PARAMETER;
     }
 
-    HwDcvsOnSubmitLocked();
     wptr = g_RingWptr[ring];
     if (!HwKeepaliveVote(TRUE)) {
         LogPrint("hw: submit keepalive AHB fence timeout (ctrl=0x%x)\n",
@@ -4534,13 +4542,7 @@ NTSTATUS HwSubmitPrioEx(ULONG Prio, A740_AS *As, const ULONGLONG *IbIova, const 
     }
     (void)HwKeepaliveVote(FALSE);
     InterlockedExchange(&g_LastSubmittedFence, (LONG)seq);
-    {
-        LONG estUs = (LONG)(150u + (totalDwords / 6u));
-        if (estUs > 700) estUs = 700;
-        if (InterlockedAdd(&g_PendingGpuBusyUs, estUs) > 80000) {
-            InterlockedExchange(&g_PendingGpuBusyUs, 80000);
-        }
-    }
+    (void)totalDwords;
     *Fence = seq;
     BOOLEAN doLog = (seq <= 8u || (seq % 4096u) == 0u);
     ULONG logIrqs = doLog ? HwIrqCount() : 0u;

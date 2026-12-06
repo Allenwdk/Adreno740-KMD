@@ -78,10 +78,14 @@ typedef struct _A740_FAULT_INFO {
     CHAR      BlockName[32];
 } A740_FAULT_INFO;
 
+struct _A740_BO;
+
 typedef struct _A740_MAP {
-    LIST_ENTRY Link;
-    PEPROCESS  Process;
-    PVOID      UserVa;
+    LIST_ENTRY       Link;
+    LIST_ENTRY       HashLink;
+    struct _A740_BO *Bo;
+    PEPROCESS        Process;
+    PVOID            UserVa;
 } A740_MAP;
 
 typedef struct _A740_BO_VMA {
@@ -111,6 +115,7 @@ typedef struct _A740_BO {
     ULONG      SubmitPins; /* Count of in-flight Submit() calls between Phase 1 and Phase 3 */
     LIST_ENTRY Maps;
     LIST_ENTRY Vmas;
+    LIST_ENTRY Owners;     /* Per-BO BO_OWN list (O(1) GEM_CLOSE / GEM_OPEN ownership checks) */
     CHAR       Name[32];
     ULONG      MetadataLen;
     UCHAR      Metadata[256];
@@ -166,6 +171,7 @@ typedef struct _A740_DEVICE {
     A740_ADAPTER *Adapter;
     A740_PROCESS *Process;
     A740_AS      *MsmAs;    /* Per-device (drm_file) isolated TTBR0 SMMU address space (lazy) */
+    LIST_ENTRY    OwnedBos; /* Per-device BO_OWN list (O(K) MsmReleaseOwner, guarded by g_BoLock) */
     HANDLE        hRtDevice;
     ULONG         Pasid;
     BOOLEAN       CtxRestoreDone;

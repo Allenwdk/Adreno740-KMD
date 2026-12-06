@@ -4,10 +4,14 @@
 #include "adreno740.h"
 #include "msm_validate.h"
 
-#define MSM_VERSION_MINOR 12
-#define BO_MAX            65536u
-#define SYNCOBJ_MAX       4096u
-#define SYNCOBJ_MAX_PTS   128u
+#define MSM_VERSION_MINOR  12
+#define BO_MAX             65536u
+#define SYNCOBJ_MAX        4096u
+#define SYNCOBJ_MAX_PTS    128u
+#define MAP_HASH_BUCKETS   1024u
+#define MAP_HASH_MASK      (MAP_HASH_BUCKETS - 1u)
+#define SUBMIT_STACK_CMDS  16u
+#define SUBMIT_STACK_BOS   24u
 
 typedef struct _A740_SYNC_PT {
     ULONGLONG Point;
@@ -26,9 +30,12 @@ typedef struct _A740_SYNCOBJ {
 } A740_SYNCOBJ;
 
 typedef struct _BO_OWN {
-    LIST_ENTRY Link;
+    LIST_ENTRY Link;    /* global g_Owns list (for MsmCleanup) */
+    LIST_ENTRY BoLink;  /* per-BO bo->Owners list (O(1) lookup/delete) */
+    LIST_ENTRY DevLink; /* per-device dev->OwnedBos list (O(K) MsmReleaseOwner) */
     PVOID      Owner;
     ULONG      Handle;
+    A740_BO   *Bo;
     PEPROCESS  Process;
 } BO_OWN;
 
@@ -49,6 +56,7 @@ static A740_SYNCOBJ    *g_SyncObjs = NULL;
 static LIST_ENTRY       g_Bos;
 static LIST_ENTRY       g_DontNeedLru;
 static LIST_ENTRY       g_Owns;
+static LIST_ENTRY       g_MapHash[MAP_HASH_BUCKETS];
 static A740_BO         *g_BoTable[BO_MAX];
 static A740_SUBMITQUEUE g_SubmitQueues[A740_MAX_SUBMITQUEUES + 1u];
 static ULONG            g_NextHandle = 1;
@@ -80,6 +88,9 @@ VOID MsmInit(VOID)
     InitializeListHead(&g_Bos);
     InitializeListHead(&g_DontNeedLru);
     InitializeListHead(&g_Owns);
+    for (ULONG bi = 0u; bi < MAP_HASH_BUCKETS; bi++) {
+        InitializeListHead(&g_MapHash[bi]);
+    }
     RtlZeroMemory(g_BoTable, sizeof(g_BoTable));
     RtlZeroMemory(g_SubmitQueues, sizeof(g_SubmitQueues));
     g_NextHandle = 1;
@@ -289,6 +300,7 @@ static VOID BoDetachMapsLocked(A740_BO *Bo, PEPROCESS OnlyProcess, PLIST_ENTRY O
             continue;
         }
         RemoveEntryList(&m->Link);
+        RemoveEntryList(&m->HashLink);
         InsertTailList(OutList, &m->Link);
     }
 }
@@ -383,6 +395,14 @@ static VOID BoFreeLockedEx(A740_BO *Bo, BOOLEAN ForceCleanup, BOOLEAN ReplaceWit
     BoRemoveFromPurgeLruLocked(Bo);
     BoDetachMapsLocked(Bo, NULL, &localMaps);
     BoDetachAllVmasLocked(Bo, &localVmas);
+    while (!IsListEmpty(&Bo->Owners)) {
+        BO_OWN *o = CONTAINING_RECORD(Bo->Owners.Flink, BO_OWN, BoLink);
+        RemoveEntryList(&o->Link);
+        RemoveEntryList(&o->BoLink);
+        RemoveEntryList(&o->DevLink);
+        ObDereferenceObject(o->Process);
+        ExFreePoolWithTag(o, A740_POOL_TAG);
+    }
 
     mdl = Bo->Mdl;
     kva = Bo->KernelVa;
@@ -504,51 +524,64 @@ static NTSTATUS BoEnsureVmaLocked(A740_BO *Bo, A740_AS *As, PULONGLONG OutIova)
     return STATUS_SUCCESS;
 }
 
-static BOOLEAN OwnHasLocked(PVOID Owner, ULONG Handle)
+static BOOLEAN OwnHasLocked(PVOID Owner, A740_BO *Bo)
 {
     PLIST_ENTRY e;
     PEPROCESS cur = PsGetCurrentProcess();
 
-    if (Owner == NULL) {
+    if (Owner == NULL || Bo == NULL) {
         return FALSE;
     }
-    for (e = g_Owns.Flink; e != &g_Owns; e = e->Flink) {
-        BO_OWN *o = CONTAINING_RECORD(e, BO_OWN, Link);
-        if (o->Owner == Owner && o->Handle == Handle && o->Process == cur) {
+    for (e = Bo->Owners.Flink; e != &Bo->Owners; e = e->Flink) {
+        BO_OWN *o = CONTAINING_RECORD(e, BO_OWN, BoLink);
+        if (o->Owner == Owner && o->Process == cur) {
             return TRUE;
         }
     }
     return FALSE;
 }
 
-static BOOLEAN OwnAdd(PVOID Owner, ULONG Handle)
+static BOOLEAN OwnAdd(PVOID Owner, A740_BO *Bo)
 {
     BO_OWN *o;
+    A740_DEVICE *dev;
 
     if (Owner == NULL) {
         return TRUE;
+    }
+    if (Bo == NULL) {
+        return FALSE;
     }
     o = (BO_OWN *)ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*o), A740_POOL_TAG);
     if (o == NULL) {
         return FALSE;
     }
+    dev = (A740_DEVICE *)Owner;
     o->Process = PsGetCurrentProcess();
     ObReferenceObject(o->Process);
     o->Owner = Owner;
-    o->Handle = Handle;
+    o->Handle = Bo->Handle;
+    o->Bo = Bo;
     InsertTailList(&g_Owns, &o->Link);
+    InsertTailList(&Bo->Owners, &o->BoLink);
+    InsertTailList(&dev->OwnedBos, &o->DevLink);
     return TRUE;
 }
 
-static BOOLEAN OwnDel(PVOID Owner, ULONG Handle)
+static BOOLEAN OwnDel(PVOID Owner, A740_BO *Bo)
 {
     PLIST_ENTRY e;
     PEPROCESS cur = PsGetCurrentProcess();
 
-    for (e = g_Owns.Flink; e != &g_Owns; e = e->Flink) {
-        BO_OWN *o = CONTAINING_RECORD(e, BO_OWN, Link);
-        if (o->Owner == Owner && o->Handle == Handle && o->Process == cur) {
+    if (Owner == NULL || Bo == NULL) {
+        return FALSE;
+    }
+    for (e = Bo->Owners.Flink; e != &Bo->Owners; e = e->Flink) {
+        BO_OWN *o = CONTAINING_RECORD(e, BO_OWN, BoLink);
+        if (o->Owner == Owner && o->Process == cur) {
             RemoveEntryList(&o->Link);
+            RemoveEntryList(&o->BoLink);
+            RemoveEntryList(&o->DevLink);
             ObDereferenceObject(o->Process);
             ExFreePoolWithTag(o, A740_POOL_TAG);
             return TRUE;
@@ -557,32 +590,32 @@ static BOOLEAN OwnDel(PVOID Owner, ULONG Handle)
     return FALSE;
 }
 
-static BOOLEAN OwnHasAnyProcessLocked(PVOID Owner, ULONG Handle)
+static BOOLEAN OwnHasAnyProcessLocked(PVOID Owner, A740_BO *Bo)
 {
     PLIST_ENTRY e;
 
-    if (Owner == NULL) {
+    if (Owner == NULL || Bo == NULL) {
         return FALSE;
     }
-    for (e = g_Owns.Flink; e != &g_Owns; e = e->Flink) {
-        BO_OWN *o = CONTAINING_RECORD(e, BO_OWN, Link);
-        if (o->Owner == Owner && o->Handle == Handle) {
+    for (e = Bo->Owners.Flink; e != &Bo->Owners; e = e->Flink) {
+        BO_OWN *o = CONTAINING_RECORD(e, BO_OWN, BoLink);
+        if (o->Owner == Owner) {
             return TRUE;
         }
     }
     return FALSE;
 }
 
-static BOOLEAN OwnProcessStillHoldsLocked(PEPROCESS Proc, ULONG Handle)
+static BOOLEAN OwnProcessStillHoldsLocked(PEPROCESS Proc, A740_BO *Bo)
 {
     PLIST_ENTRY e;
 
-    if (Proc == NULL) {
+    if (Proc == NULL || Bo == NULL) {
         return FALSE;
     }
-    for (e = g_Owns.Flink; e != &g_Owns; e = e->Flink) {
-        BO_OWN *o = CONTAINING_RECORD(e, BO_OWN, Link);
-        if (o->Process == Proc && o->Handle == Handle) {
+    for (e = Bo->Owners.Flink; e != &Bo->Owners; e = e->Flink) {
+        BO_OWN *o = CONTAINING_RECORD(e, BO_OWN, BoLink);
+        if (o->Process == Proc) {
             return TRUE;
         }
     }
@@ -677,68 +710,65 @@ VOID MsmReleaseOwner(PVOID Owner)
     }
 
     KeWaitForSingleObject(&g_BoLock, Executive, KernelMode, FALSE, NULL);
-    for (;;) {
-        BO_OWN *found = NULL;
-        for (PLIST_ENTRY e = g_Owns.Flink; e != &g_Owns; e = e->Flink) {
-            BO_OWN *o = CONTAINING_RECORD(e, BO_OWN, Link);
-            if (o->Owner == Owner) {
-                found = o;
-                break;
-            }
-        }
-        if (found == NULL) break;
-        RemoveEntryList(&found->Link);
-        ULONG handle = found->Handle;
-        PEPROCESS proc = found->Process;
-        ExFreePoolWithTag(found, A740_POOL_TAG);
+    if (Owner != NULL) {
+        A740_DEVICE *dev = (A740_DEVICE *)Owner;
+        while (!IsListEmpty(&dev->OwnedBos)) {
+            BO_OWN *found = CONTAINING_RECORD(dev->OwnedBos.Flink, BO_OWN, DevLink);
+            RemoveEntryList(&found->Link);
+            RemoveEntryList(&found->BoLink);
+            RemoveEntryList(&found->DevLink);
+            ULONG handle = found->Handle;
+            PEPROCESS proc = found->Process;
+            ExFreePoolWithTag(found, A740_POOL_TAG);
 
-        A740_BO *bo = BoGet(handle);
-        if (bo != NULL) {
-            if (--bo->Refs == 0) {
-                BoFreeLockedEx(bo, FALSE, TRUE);
-                if (BoGet(handle) == NULL) {
-                    freed++;
-                }
-            } else {
-                LIST_ENTRY procMaps, devVmas;
-                PMDL mdl;
-                SIZE_T sz;
-                InitializeListHead(&procMaps);
-                InitializeListHead(&devVmas);
-                if (devAs != NULL && !OwnHasAnyProcessLocked(Owner, handle) &&
-                    BoFindVmaLocked(bo, devAs) != NULL) {
-                    if (!BoWaitInFlightLocked(bo, devAs)) {
-                        if (BoGet(handle) == NULL) {
-                            freed++;
-                        }
-                        ObDereferenceObject(proc);
-                        n++;
-                        continue;
+            A740_BO *bo = BoGet(handle);
+            if (bo != NULL) {
+                if (--bo->Refs == 0) {
+                    BoFreeLockedEx(bo, FALSE, TRUE);
+                    if (BoGet(handle) == NULL) {
+                        freed++;
                     }
-                    BoDetachAsVmaLocked(bo, devAs, &devVmas);
-                }
-                if (!OwnProcessStillHoldsLocked(proc, handle)) {
-                    BoDetachMapsLocked(bo, proc, &procMaps);
-                }
-                mdl = bo->Mdl;
-                sz = bo->Size;
-                if (!IsListEmpty(&procMaps) || !IsListEmpty(&devVmas)) {
-                    bo->Refs++;
-                    KeReleaseMutex(&g_BoLock, FALSE);
-                    BoUnmapDetachedMaps(&procMaps, mdl, sz, TRUE);
-                    BoUnmapDetachedVmas(&devVmas, sz);
-                    KeWaitForSingleObject(&g_BoLock, Executive, KernelMode, FALSE, NULL);
-                    if (--bo->Refs == 0) {
-                        BoFreeLockedEx(bo, FALSE, TRUE);
-                        if (BoGet(handle) == NULL) {
-                            freed++;
+                } else {
+                    LIST_ENTRY procMaps, devVmas;
+                    PMDL mdl;
+                    SIZE_T sz;
+                    InitializeListHead(&procMaps);
+                    InitializeListHead(&devVmas);
+                    if (devAs != NULL && !OwnHasAnyProcessLocked(Owner, bo) &&
+                        BoFindVmaLocked(bo, devAs) != NULL) {
+                        if (!BoWaitInFlightLocked(bo, devAs)) {
+                            if (BoGet(handle) == NULL) {
+                                freed++;
+                            }
+                            ObDereferenceObject(proc);
+                            n++;
+                            continue;
+                        }
+                        BoDetachAsVmaLocked(bo, devAs, &devVmas);
+                    }
+                    if (!OwnProcessStillHoldsLocked(proc, bo)) {
+                        BoDetachMapsLocked(bo, proc, &procMaps);
+                    }
+                    mdl = bo->Mdl;
+                    sz = bo->Size;
+                    if (!IsListEmpty(&procMaps) || !IsListEmpty(&devVmas)) {
+                        bo->Refs++;
+                        KeReleaseMutex(&g_BoLock, FALSE);
+                        BoUnmapDetachedMaps(&procMaps, mdl, sz, TRUE);
+                        BoUnmapDetachedVmas(&devVmas, sz);
+                        KeWaitForSingleObject(&g_BoLock, Executive, KernelMode, FALSE, NULL);
+                        if (--bo->Refs == 0) {
+                            BoFreeLockedEx(bo, FALSE, TRUE);
+                            if (BoGet(handle) == NULL) {
+                                freed++;
+                            }
                         }
                     }
                 }
             }
+            ObDereferenceObject(proc);
+            n++;
         }
-        ObDereferenceObject(proc);
-        n++;
     }
     /* Sweep any remaining VMAs pointing to this dying device AS so devAs->Refs drops cleanly to 1 */
     if (devAs != NULL) {
@@ -1251,6 +1281,7 @@ static NTSTATUS GemNew(struct drm_msm_gem_new *A, PVOID Owner)
 
     InitializeListHead(&bo->Maps);
     InitializeListHead(&bo->Vmas);
+    InitializeListHead(&bo->Owners);
     bo->Size = alignedSize;
     bo->Flags = A->flags;
     bo->Madv = MSM_MADV_WILLNEED;
@@ -1271,7 +1302,15 @@ static NTSTATUS GemNew(struct drm_msm_gem_new *A, PVOID Owner)
     if (h == BO_MAX) {
         for (h = 1; h < BO_MAX && g_BoTable[h] != NULL; h++) {}
     }
-    if (h == BO_MAX || !OwnAdd(Owner, h)) {
+    if (h == BO_MAX) {
+        KeReleaseMutex(&g_BoLock, FALSE);
+        ExFreePoolWithTag(bo, A740_POOL_TAG);
+        if (contig) TgFreeContiguousMdl(mdl, kva, alignedSize);
+        else TgFreePhysicalMdl(mdl, kva);
+        return STATUS_NO_MEMORY;
+    }
+    bo->Handle = h;
+    if (!OwnAdd(Owner, bo)) {
         KeReleaseMutex(&g_BoLock, FALSE);
         ExFreePoolWithTag(bo, A740_POOL_TAG);
         if (contig) TgFreeContiguousMdl(mdl, kva, alignedSize);
@@ -1279,7 +1318,6 @@ static NTSTATUS GemNew(struct drm_msm_gem_new *A, PVOID Owner)
         return STATUS_NO_MEMORY;
     }
     g_NextHandle = (h + 1 < BO_MAX) ? (h + 1) : 1;
-    bo->Handle = h;
     g_BoTable[h] = bo;
     InsertTailList(&g_Bos, &bo->Link);
     g_BoCount++;
@@ -1651,7 +1689,10 @@ static NTSTATUS Mmap(struct topazgpu_mmap *A)
     m->Process = PsGetCurrentProcess();
     ObReferenceObject(m->Process);
     m->UserVa = va;
+    m->Bo = bo;
     InsertTailList(&bo->Maps, &m->Link);
+    InsertTailList(&g_MapHash[A740MapHashBucket((ULONG_PTR)m->Process, (ULONG_PTR)m->UserVa, MAP_HASH_MASK)],
+                   &m->HashLink);
     if (--bo->Refs == 0) {
         BoFreeLocked(bo, FALSE);
     }
@@ -1662,25 +1703,25 @@ static NTSTATUS Mmap(struct topazgpu_mmap *A)
 
 static NTSTATUS Munmap(struct topazgpu_mmap *A)
 {
-    PLIST_ENTRY eb, em;
+    PLIST_ENTRY em;
     PEPROCESS cur = PsGetCurrentProcess();
     A740_MAP *foundMap = NULL;
     PMDL foundMdl = NULL;
     A740_BO *foundBo = NULL;
+    ULONG bucket = A740MapHashBucket((ULONG_PTR)cur, (ULONG_PTR)A->addr, MAP_HASH_MASK);
 
     KeWaitForSingleObject(&g_BoLock, Executive, KernelMode, FALSE, NULL);
-    for (eb = g_Bos.Flink; eb != &g_Bos && foundMap == NULL; eb = eb->Flink) {
-        A740_BO *bo = CONTAINING_RECORD(eb, A740_BO, Link);
-        for (em = bo->Maps.Flink; em != &bo->Maps; em = em->Flink) {
-            A740_MAP *m = CONTAINING_RECORD(em, A740_MAP, Link);
-            if (m->Process == cur && (ULONGLONG)(ULONG_PTR)m->UserVa == A->addr) {
-                RemoveEntryList(&m->Link);
-                foundMap = m;
-                foundMdl = bo->Mdl;
-                foundBo = bo;
-                bo->Refs++;
-                break;
-            }
+    for (em = g_MapHash[bucket].Flink; em != &g_MapHash[bucket]; em = em->Flink) {
+        A740_MAP *m = CONTAINING_RECORD(em, A740_MAP, HashLink);
+        if (m->Process == cur && (ULONGLONG)(ULONG_PTR)m->UserVa == A->addr) {
+            A740_BO *bo = m->Bo;
+            RemoveEntryList(&m->Link);
+            RemoveEntryList(&m->HashLink);
+            foundMap = m;
+            foundMdl = bo->Mdl;
+            foundBo = bo;
+            bo->Refs++;
+            break;
         }
     }
     KeReleaseMutex(&g_BoLock, FALSE);
@@ -2110,11 +2151,20 @@ static NTSTATUS Submit(struct drm_msm_gem_submit *A, PVOID Owner)
     struct drm_msm_gem_submit_cmd *cmds = NULL;
     struct drm_msm_gem_submit_syncobj inSyncs[64];
     struct drm_msm_gem_submit_syncobj outSyncs[64];
+    UCHAR *submitSlab = NULL;
+    ULONGLONG ibStack[SUBMIT_STACK_CMDS];
+    ULONG dwStack[SUBMIT_STACK_CMDS];
+    BOOLEAN ibCtxRestoreStack[SUBMIT_STACK_CMDS];
+    struct drm_msm_gem_submit_cmd cmdsStack[SUBMIT_STACK_CMDS];
+    struct drm_msm_gem_submit_bo bosStack[SUBMIT_STACK_BOS];
+    A740_BO *pinnedBosStack[SUBMIT_STACK_BOS];
+    ULONGLONG boIovasStack[SUBMIT_STACK_BOS];
     A740_BO **pinnedBos = NULL;
     ULONGLONG *boIovas = NULL;
     ULONGLONG *ib = NULL;
     ULONG *dw = NULL, i, n_ib = 0, pinnedCount = 0, fence = 0;
     BOOLEAN *ibCtxRestore = NULL;
+    BOOLEAN pinsDropped = FALSE;
     NTSTATUS st = STATUS_SUCCESS;
     struct drm_msm_gem_submit snapshot = *A;
     __u64 boBytes = 0, cmdBytes = 0;
@@ -2222,16 +2272,40 @@ static NTSTATUS Submit(struct drm_msm_gem_submit *A, PVOID Owner)
         return STATUS_SUCCESS;
     }
 
-    ib        = (ULONGLONG *)ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*ib) * snapshot.nr_cmds, A740_POOL_TAG);
-    dw        = (ULONG *)ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*dw) * snapshot.nr_cmds, A740_POOL_TAG);
-    ibCtxRestore = (BOOLEAN *)ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*ibCtxRestore) * snapshot.nr_cmds, A740_POOL_TAG);
-    bos       = (struct drm_msm_gem_submit_bo *)ExAllocatePool2(POOL_FLAG_NON_PAGED, (SIZE_T)boBytes, A740_POOL_TAG);
-    cmds      = (struct drm_msm_gem_submit_cmd *)ExAllocatePool2(POOL_FLAG_NON_PAGED, (SIZE_T)cmdBytes, A740_POOL_TAG);
-    pinnedBos = (A740_BO **)ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(A740_BO *) * snapshot.nr_bos, A740_POOL_TAG);
-    boIovas   = (ULONGLONG *)ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(ULONGLONG) * snapshot.nr_bos, A740_POOL_TAG);
-    if (!ib || !dw || !ibCtxRestore || !bos || !cmds || !pinnedBos || !boIovas) {
-        st = STATUS_NO_MEMORY;
-        goto out;
+    if (snapshot.nr_cmds <= SUBMIT_STACK_CMDS && snapshot.nr_bos <= SUBMIT_STACK_BOS) {
+        ib = ibStack;
+        dw = dwStack;
+        ibCtxRestore = ibCtxRestoreStack;
+        cmds = cmdsStack;
+        bos = bosStack;
+        pinnedBos = pinnedBosStack;
+        boIovas = boIovasStack;
+    } else {
+        SIZE_T szIb = sizeof(*ib) * snapshot.nr_cmds;
+        SIZE_T szBoIovas = sizeof(*boIovas) * snapshot.nr_bos;
+        SIZE_T szPinned = sizeof(*pinnedBos) * snapshot.nr_bos;
+        SIZE_T szBos = ((SIZE_T)boBytes + 7u) & ~(SIZE_T)7u;
+        SIZE_T szCmds = ((SIZE_T)cmdBytes + 7u) & ~(SIZE_T)7u;
+        SIZE_T szDw = (sizeof(*dw) * snapshot.nr_cmds + 7u) & ~(SIZE_T)7u;
+        SIZE_T szCtx = (sizeof(*ibCtxRestore) * snapshot.nr_cmds + 7u) & ~(SIZE_T)7u;
+        SIZE_T totalSlab = szIb + szBoIovas + szPinned + szBos + szCmds + szDw + szCtx;
+        if (totalSlab == 0 || totalSlab > (16ULL * 1024ULL * 1024ULL)) {
+            st = STATUS_INVALID_PARAMETER;
+            goto out;
+        }
+        submitSlab = (UCHAR *)ExAllocatePool2(POOL_FLAG_NON_PAGED, totalSlab, A740_POOL_TAG);
+        if (submitSlab == NULL) {
+            st = STATUS_NO_MEMORY;
+            goto out;
+        }
+        SIZE_T off = 0;
+        ib = (ULONGLONG *)(submitSlab + off);                      off += szIb;
+        boIovas = (ULONGLONG *)(submitSlab + off);                 off += szBoIovas;
+        pinnedBos = (A740_BO **)(submitSlab + off);                off += szPinned;
+        bos = (struct drm_msm_gem_submit_bo *)(submitSlab + off);  off += szBos;
+        cmds = (struct drm_msm_gem_submit_cmd *)(submitSlab + off); off += szCmds;
+        dw = (ULONG *)(submitSlab + off);                          off += szDw;
+        ibCtxRestore = (BOOLEAN *)(submitSlab + off);
     }
 
     __try {
@@ -2362,9 +2436,11 @@ static NTSTATUS Submit(struct drm_msm_gem_submit *A, PVOID Owner)
         }
     }
 
-    /* Stamp LastFence monotonically BEFORE signaling out_syncobjs so no waiter waking on
-     * out_syncobj can observe a stale LastFence in GEM_CPU_PREP or GEM_CLOSE! */
+    /* Stamp LastFence monotonically AND release SubmitPins + non-final Refs in a single
+     * g_BoLock acquisition BEFORE signaling out_syncobjs (cuts per-submit g_BoLock roundtrips
+     * from 3 -> 2 while deferring any Refs==1->0 BoFreeLocked() until after out_syncobjs). */
     if (NT_SUCCESS(st) && n_ib > 0) {
+        ULONG deferredCount = 0u;
         KeWaitForSingleObject(&g_BoLock, Executive, KernelMode, FALSE, NULL);
         g_LastSubmitOwner = Owner;
         if (dev != NULL) {
@@ -2378,10 +2454,21 @@ static NTSTATUS Submit(struct drm_msm_gem_submit *A, PVOID Owner)
             }
         }
         for (i = 0; i < pinnedCount; i++) {
-            if (pinnedBos[i]->LastFence == 0u || (LONG)(fence - pinnedBos[i]->LastFence) > 0) {
-                pinnedBos[i]->LastFence = fence;
+            A740_BO *bo = pinnedBos[i];
+            if (bo->LastFence == 0u || (LONG)(fence - bo->LastFence) > 0) {
+                bo->LastFence = fence;
+            }
+            if (bo->SubmitPins > 0u) {
+                bo->SubmitPins--;
+            }
+            if (bo->Refs > 1) {
+                bo->Refs--;
+            } else {
+                pinnedBos[deferredCount++] = bo;
             }
         }
+        pinnedCount = deferredCount;
+        pinsDropped = TRUE;
         A->fence = fence;
         A->fence_fd = -1;
         KeReleaseMutex(&g_BoLock, FALSE);
@@ -2401,27 +2488,25 @@ signal_out:
     }
 
 unpin:
-    /* Phase 3 (brief g_BoLock): drop SubmitPins and temporary refs */
-    KeWaitForSingleObject(&g_BoLock, Executive, KernelMode, FALSE, NULL);
-    for (i = 0; i < pinnedCount; i++) {
-        if (pinnedBos[i]->SubmitPins > 0u) {
-            pinnedBos[i]->SubmitPins--;
+    /* Phase 3 (skipped on normal fast path when pinnedCount == 0): drop remaining pins/refs */
+    if (pinnedCount > 0u) {
+        KeWaitForSingleObject(&g_BoLock, Executive, KernelMode, FALSE, NULL);
+        for (i = 0; i < pinnedCount; i++) {
+            if (!pinsDropped && pinnedBos[i]->SubmitPins > 0u) {
+                pinnedBos[i]->SubmitPins--;
+            }
+            if (--pinnedBos[i]->Refs == 0) {
+                BoFreeLocked(pinnedBos[i], FALSE);
+            }
         }
-        if (--pinnedBos[i]->Refs == 0) {
-            BoFreeLocked(pinnedBos[i], FALSE);
-        }
+        KeReleaseMutex(&g_BoLock, FALSE);
     }
-    KeReleaseMutex(&g_BoLock, FALSE);
     HwAsRelease(submitAs);
 
 out:
-    if (boIovas != NULL) ExFreePoolWithTag(boIovas, A740_POOL_TAG);
-    if (pinnedBos != NULL) ExFreePoolWithTag(pinnedBos, A740_POOL_TAG);
-    if (bos != NULL) ExFreePoolWithTag(bos, A740_POOL_TAG);
-    if (cmds != NULL) ExFreePoolWithTag(cmds, A740_POOL_TAG);
-    if (ibCtxRestore != NULL) ExFreePoolWithTag(ibCtxRestore, A740_POOL_TAG);
-    if (ib != NULL) ExFreePoolWithTag(ib, A740_POOL_TAG);
-    if (dw != NULL) ExFreePoolWithTag(dw, A740_POOL_TAG);
+    if (submitSlab != NULL) {
+        ExFreePoolWithTag(submitSlab, A740_POOL_TAG);
+    }
     if (!NT_SUCCESS(st)) {
         LogPrint("msm: GEM_SUBMIT failed %08x (cmds %u)\n", st, snapshot.nr_cmds);
     }
@@ -2936,7 +3021,7 @@ NTSTATUS MsmEscape(struct topazgpu_escape *E, PVOID Owner)
         bo = BoGet(((struct drm_gem_close *)d)->handle);
         if (bo == NULL) {
             st = STATUS_INVALID_HANDLE;
-        } else if (Owner != NULL && !OwnDel(Owner, bo->Handle)) {
+        } else if (Owner != NULL && !OwnDel(Owner, bo)) {
             /* Guard against duplicate GEM_CLOSE after idempotent GEM_OPEN: never underflow bo->Refs
              * or free a BO still referenced by another owner / WDDM A740_ALLOCATION! */
             st = STATUS_INVALID_HANDLE;
@@ -2953,14 +3038,14 @@ NTSTATUS MsmEscape(struct topazgpu_escape *E, PVOID Owner)
                     : NULL;
                 InitializeListHead(&procMaps);
                 InitializeListHead(&devVmas);
-                if (devAs != NULL && !OwnHasAnyProcessLocked(Owner, bo->Handle) &&
+                if (devAs != NULL && !OwnHasAnyProcessLocked(Owner, bo) &&
                     BoFindVmaLocked(bo, devAs) != NULL) {
                     if (!BoWaitInFlightLocked(bo, devAs)) {
                         break;
                     }
                     BoDetachAsVmaLocked(bo, devAs, &devVmas);
                 }
-                if (!OwnProcessStillHoldsLocked(curProc, bo->Handle)) {
+                if (!OwnProcessStillHoldsLocked(curProc, bo)) {
                     BoDetachMapsLocked(bo, curProc, &procMaps);
                 }
                 mdl = bo->Mdl;
@@ -2991,7 +3076,7 @@ NTSTATUS MsmEscape(struct topazgpu_escape *E, PVOID Owner)
             st = STATUS_INVALID_HANDLE;
         } else if (bo->Mdl == NULL || bo->Madv == __MSM_MADV_PURGED) {
             st = STATUS_NO_MEMORY;
-        } else if (OwnHasLocked(Owner, bo->Handle)) {
+        } else if (OwnHasLocked(Owner, bo)) {
             /* Match Linux DRM per-fd idempotent handle table: Mesa fd_bo_from_name()
              * reuses its existing handle_table entry and only issues one GEM_CLOSE,
              * so re-opening an already-owned handle must NOT leak a duplicate Refs++. */
@@ -2999,7 +3084,7 @@ NTSTATUS MsmEscape(struct topazgpu_escape *E, PVOID Owner)
             bo->Madv = MSM_MADV_WILLNEED;
             o->handle = bo->Handle;
             o->size = bo->Size;
-        } else if (!OwnAdd(Owner, bo->Handle)) {
+        } else if (!OwnAdd(Owner, bo)) {
             st = STATUS_NO_MEMORY;
         } else {
             /* Shared BOs are unpurgeable while shared across owners */
@@ -3099,6 +3184,8 @@ VOID MsmCleanup(VOID)
             BO_OWN *o = CONTAINING_RECORD(e, BO_OWN, Link);
             next = e->Flink;
             RemoveEntryList(&o->Link);
+            RemoveEntryList(&o->BoLink);
+            RemoveEntryList(&o->DevLink);
             ObDereferenceObject(o->Process);
             ExFreePoolWithTag(o, A740_POOL_TAG);
         }
@@ -3276,6 +3363,7 @@ A740_BO *MsmBoCreateContiguous(SIZE_T Size)
 
     InitializeListHead(&bo->Maps);
     InitializeListHead(&bo->Vmas);
+    InitializeListHead(&bo->Owners);
     bo->Size = sz;
     bo->Flags = MSM_BO_WC;
     bo->Madv = MSM_MADV_WILLNEED;

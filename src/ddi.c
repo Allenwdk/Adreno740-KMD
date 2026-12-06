@@ -739,6 +739,7 @@ static NTSTATUS APIENTRY TgCreateDevice(const HANDLE hAdapter, DXGKARG_CREATEDEV
     }
     d->Adapter = (A740_ADAPTER *)hAdapter;
     d->Process = (A740_PROCESS *)A->hKmdProcess;
+    InitializeListHead(&d->OwnedBos);
     d->Pasid = A->Pasid;
     d->hRtDevice = A->hDevice;
     d->CtxRestoreDone = FALSE;

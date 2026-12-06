@@ -708,3 +708,36 @@ const char *A740DecodeFaultBlock(uint32_t fsynr1_mid, uint32_t uche_client_pf)
     if (mid == 1u) return "UCHE";
     return "UNKNOWN";
 }
+
+/* Exact mainline drivers/gpu/drm/msm/msm_gpu_devfreq.c:335 msm_devfreq_active() heuristic:
+ * boost 2x when waking from deep idle OR when returning from an idle gap >= polling_ms
+ * while clocked below mid-high OPP (< 4, i.e. < 475 MHz) so first 120 Hz UI frames never
+ * crawl at 220 MHz waiting for the next 50 ms devfreq polling window. */
+int A740DcvsShouldWakeBoost(int gpu_inactive, uint32_t cur_opp_idx,
+                            uint64_t idle_gap_ms, uint32_t poll_ms)
+{
+    if (gpu_inactive != 0) {
+        return 1;
+    }
+    if (cur_opp_idx < 4u && poll_ms > 0u && idle_gap_ms >= (uint64_t)poll_ms) {
+        return 1;
+    }
+    return 0;
+}
+
+uint64_t A740DcvsWakeBoostMinHz(uint64_t base_opp_hz, uint64_t min_floor_hz)
+{
+    uint64_t boosted = base_opp_hz * 2ULL;
+    return (boosted >= min_floor_hz) ? boosted : min_floor_hz;
+}
+
+uint32_t A740MapHashBucket(uint64_t proc_key, uint64_t user_va, uint32_t bucket_mask)
+{
+    uint64_t h = (user_va >> 12) ^ ((proc_key >> 4) * 0x9E3779B97F4A7C15ULL);
+    h ^= h >> 30;
+    h *= 0xBF58476D1CE4E5B9ULL;
+    h ^= h >> 27;
+    h *= 0x94D049BB133111EBULL;
+    h ^= h >> 31;
+    return (uint32_t)h & bucket_mask;
+}
