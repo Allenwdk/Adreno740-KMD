@@ -69,6 +69,8 @@ static PHYSICAL_ADDRESS         g_CommittedFlipAddr = {0};
 static PHYSICAL_ADDRESS         g_LatchedFlipAddr = {0};
 static volatile LONG            g_DirectFlipBusy = 0;
 static PEX_TIMER                g_VsyncTimer = NULL;
+static PEX_TIMER                g_DpVsyncTimer = NULL;
+static volatile LONG            g_DpVsyncEnabled = 0;
 static volatile LONGLONG        g_LastVsyncQpc = 0;
 static KEVENT                   g_BrightKick;
 static KEVENT                   g_BrightStop;
@@ -163,8 +165,6 @@ static volatile ULONG           g_DpMpoLayerIds[4] = { 0, 1, 2, 3 };
 static volatile LONG64          g_DpMpoPendingPresentId = 0;
 static volatile LONG64          g_DpMpoCommittedPresentId = 0;
 static ULONG                    g_DpScanCount = 0;
-static LONGLONG                 g_DpNextVsyncQpc = 0;
-static LONGLONG                 g_Tgt0NextVsyncQpc = 0;
 static volatile LONG            g_DpDirectFlipBusy = 0;
 static A740_DP_TIMING           g_DpCommitTiming;
 static PMDL                     g_DpStagingMdl = NULL;
@@ -905,111 +905,37 @@ static BOOLEAN VsyncNotifyRoutine(PVOID Ctx)
 
     BOOLEAN notified = FALSE;
     LONG t0Src = InterlockedCompareExchange(&g_Tgt0SrcId, 0, 0);
-    LONG t1Src = InterlockedCompareExchange(&g_Tgt1SrcId, 0, 0);
     BOOLEAN t0En = (BOOLEAN)(t0Src >= 0 && t0Src < 2 &&
                              InterlockedCompareExchange(&g_VsyncEnabledSrc[t0Src], 0, 0) != 0);
-    BOOLEAN t1En = (BOOLEAN)(t1Src >= 0 && t1Src < 2 &&
-                             InterlockedCompareExchange(&g_VsyncEnabledSrc[t1Src], 0, 0) != 0);
-    BOOLEAN dpInTopo = (BOOLEAN)(t1Src >= 0);
-    LONG tgt0Hz = InterlockedCompareExchange(&g_TargetHz, 0, 0);
-    if (tgt0Hz < 30) tgt0Hz = 120;
-    UINT dpHz = (dpInTopo && g_DpCommitTiming.refresh_hz >= 24u && g_DpCommitTiming.refresh_hz <= 360u)
-              ? g_DpCommitTiming.refresh_hz : 60u;
-    UINT timerHz = (t1En && dpHz > (UINT)tgt0Hz) ? dpHz : (UINT)tgt0Hz;
-    LONGLONG timerHalfQpc = (qFreq.QuadPart > 0 && timerHz > 0u) ? (qFreq.QuadPart / ((LONGLONG)timerHz * 2LL)) : 0LL;
 
     if (t0En) {
-        BOOLEAN fireTgt0 = TRUE;
-        if (t1En && dpHz > (UINT)tgt0Hz && qFreq.QuadPart > 0) {
-            LONGLONG t0Period = qFreq.QuadPart / (LONGLONG)tgt0Hz;
-            if (g_Tgt0NextVsyncQpc == 0 || qNow.QuadPart >= (g_Tgt0NextVsyncQpc - timerHalfQpc)) {
-                if (g_Tgt0NextVsyncQpc == 0 || (qNow.QuadPart - g_Tgt0NextVsyncQpc) > t0Period) {
-                    g_Tgt0NextVsyncQpc = qNow.QuadPart + t0Period;
-                } else {
-                    g_Tgt0NextVsyncQpc += t0Period;
-                }
-            } else {
-                fireTgt0 = FALSE;
+        RtlZeroMemory(&d, sizeof(d));
+        if (InterlockedCompareExchange(&g_MpoActive, 0, 0) != 0) {
+            LONG cnt = InterlockedCompareExchange(&g_MpoPlaneCount, 0, 0);
+            ULONGLONG latchedId = (ULONGLONG)InterlockedCompareExchange64(&g_MpoLatchedPresentId, 0, 0);
+            if (cnt < 1) cnt = 1;
+            if (cnt > 4) cnt = 4;
+            RtlZeroMemory(mpoInfo, sizeof(mpoInfo));
+            for (LONG i = 0; i < cnt; i++) {
+                mpoInfo[i].LayerIndex = (DWORD)g_MpoLayerIds[i];
+                mpoInfo[i].PresentId = (i == 0) ? latchedId : g_MpoPresentIds[i];
+                mpoInfo[i].Flags.Value = 0u;
             }
+            d.InterruptType = DXGK_INTERRUPT_CRTC_VSYNC_WITH_MULTIPLANE_OVERLAY2;
+            d.CrtcVsyncWithMultiPlaneOverlay2.VidPnTargetId = 0;
+            d.CrtcVsyncWithMultiPlaneOverlay2.PhysicalAdapterMask = 1u;
+            d.CrtcVsyncWithMultiPlaneOverlay2.MultiPlaneOverlayVsyncInfoCount = (UINT)cnt;
+            d.CrtcVsyncWithMultiPlaneOverlay2.pMultiPlaneOverlayVsyncInfo = mpoInfo;
+            d.CrtcVsyncWithMultiPlaneOverlay2.GpuFrequency = 19200000ULL;
+            d.CrtcVsyncWithMultiPlaneOverlay2.GpuClockCounter = HwReady() ? HwTimestamp() : (ULONGLONG)g_LastVsyncQpc;
         } else {
-            g_Tgt0NextVsyncQpc = 0;
+            d.InterruptType = DXGK_INTERRUPT_CRTC_VSYNC;
+            d.CrtcVsync.VidPnTargetId = 0;
+            d.CrtcVsync.PhysicalAddress = (g_LatchedFlipAddr.QuadPart != 0) ? g_LatchedFlipAddr
+                                        : ((g_CommittedFlipAddr.QuadPart != 0) ? g_CommittedFlipAddr : g_FlipAddr);
         }
-        if (fireTgt0) {
-            RtlZeroMemory(&d, sizeof(d));
-            if (InterlockedCompareExchange(&g_MpoActive, 0, 0) != 0) {
-                LONG cnt = InterlockedCompareExchange(&g_MpoPlaneCount, 0, 0);
-                ULONGLONG latchedId = (ULONGLONG)InterlockedCompareExchange64(&g_MpoLatchedPresentId, 0, 0);
-                if (cnt < 1) cnt = 1;
-                if (cnt > 4) cnt = 4;
-                RtlZeroMemory(mpoInfo, sizeof(mpoInfo));
-                for (LONG i = 0; i < cnt; i++) {
-                    mpoInfo[i].LayerIndex = (DWORD)g_MpoLayerIds[i];
-                    mpoInfo[i].PresentId = (i == 0) ? latchedId : g_MpoPresentIds[i];
-                    mpoInfo[i].Flags.Value = 0u;
-                }
-                d.InterruptType = DXGK_INTERRUPT_CRTC_VSYNC_WITH_MULTIPLANE_OVERLAY2;
-                d.CrtcVsyncWithMultiPlaneOverlay2.VidPnTargetId = 0;
-                d.CrtcVsyncWithMultiPlaneOverlay2.PhysicalAdapterMask = 1u;
-                d.CrtcVsyncWithMultiPlaneOverlay2.MultiPlaneOverlayVsyncInfoCount = (UINT)cnt;
-                d.CrtcVsyncWithMultiPlaneOverlay2.pMultiPlaneOverlayVsyncInfo = mpoInfo;
-                d.CrtcVsyncWithMultiPlaneOverlay2.GpuFrequency = 19200000ULL;
-                d.CrtcVsyncWithMultiPlaneOverlay2.GpuClockCounter = HwReady() ? HwTimestamp() : (ULONGLONG)g_LastVsyncQpc;
-            } else {
-                d.InterruptType = DXGK_INTERRUPT_CRTC_VSYNC;
-                d.CrtcVsync.VidPnTargetId = 0;
-                d.CrtcVsync.PhysicalAddress = (g_LatchedFlipAddr.QuadPart != 0) ? g_LatchedFlipAddr
-                                            : ((g_CommittedFlipAddr.QuadPart != 0) ? g_CommittedFlipAddr : g_FlipAddr);
-            }
-            g_DispDxgk.DxgkCbNotifyInterrupt(g_DispDxgk.DeviceHandle, &d);
-            notified = TRUE;
-        }
-    }
-    if (t1En) {
-        LONGLONG dpPeriodQpc = (qFreq.QuadPart > 0 && dpHz > 0u) ? (qFreq.QuadPart / (LONGLONG)dpHz) : 0LL;
-        BOOLEAN fireDp = TRUE;
-        if (dpPeriodQpc > 0 && dpHz < timerHz) {
-            if (g_DpNextVsyncQpc == 0 || qNow.QuadPart >= (g_DpNextVsyncQpc - timerHalfQpc)) {
-                if (g_DpNextVsyncQpc == 0 || (qNow.QuadPart - g_DpNextVsyncQpc) > dpPeriodQpc) {
-                    g_DpNextVsyncQpc = qNow.QuadPart + dpPeriodQpc;
-                } else {
-                    g_DpNextVsyncQpc += dpPeriodQpc;
-                }
-            } else {
-                fireDp = FALSE;
-            }
-        } else {
-            g_DpNextVsyncQpc = 0;
-        }
-        if (fireDp) {
-            DXGKARGCB_NOTIFY_INTERRUPT_DATA dpV;
-            DXGK_MULTIPLANE_OVERLAY_VSYNC_INFO2 dpMpoInfo[4];
-            RtlZeroMemory(&dpV, sizeof(dpV));
-            if (InterlockedCompareExchange(&g_DpMpoActive, 0, 0) != 0) {
-                LONG dcnt = InterlockedCompareExchange(&g_DpMpoPlaneCount, 0, 0);
-                ULONGLONG dCommId = (ULONGLONG)InterlockedCompareExchange64(&g_DpMpoCommittedPresentId, 0, 0);
-                if (dcnt < 1) dcnt = 1;
-                if (dcnt > 4) dcnt = 4;
-                RtlZeroMemory(dpMpoInfo, sizeof(dpMpoInfo));
-                for (LONG i = 0; i < dcnt; i++) {
-                    dpMpoInfo[i].LayerIndex = (DWORD)g_DpMpoLayerIds[i];
-                    dpMpoInfo[i].PresentId = (i == 0) ? dCommId : g_DpMpoPresentIds[i];
-                    dpMpoInfo[i].Flags.Value = 0u;
-                }
-                dpV.InterruptType = DXGK_INTERRUPT_CRTC_VSYNC_WITH_MULTIPLANE_OVERLAY2;
-                dpV.CrtcVsyncWithMultiPlaneOverlay2.VidPnTargetId = 1u;
-                dpV.CrtcVsyncWithMultiPlaneOverlay2.PhysicalAdapterMask = 1u;
-                dpV.CrtcVsyncWithMultiPlaneOverlay2.MultiPlaneOverlayVsyncInfoCount = (UINT)dcnt;
-                dpV.CrtcVsyncWithMultiPlaneOverlay2.pMultiPlaneOverlayVsyncInfo = dpMpoInfo;
-                dpV.CrtcVsyncWithMultiPlaneOverlay2.GpuFrequency = 19200000ULL;
-                dpV.CrtcVsyncWithMultiPlaneOverlay2.GpuClockCounter = HwReady() ? HwTimestamp() : (ULONGLONG)g_LastVsyncQpc;
-            } else {
-                dpV.InterruptType = DXGK_INTERRUPT_CRTC_VSYNC;
-                dpV.CrtcVsync.VidPnTargetId = 1u;
-                dpV.CrtcVsync.PhysicalAddress = (g_DpCommittedAddr.QuadPart != 0) ? g_DpCommittedAddr : g_DpFlipAddr;
-            }
-            g_DispDxgk.DxgkCbNotifyInterrupt(g_DispDxgk.DeviceHandle, &dpV);
-            notified = TRUE;
-        }
+        g_DispDxgk.DxgkCbNotifyInterrupt(g_DispDxgk.DeviceHandle, &d);
+        notified = TRUE;
     }
     if (notified) {
         g_DispDxgk.DxgkCbQueueDpc(g_DispDxgk.DeviceHandle);
@@ -1017,20 +943,124 @@ static BOOLEAN VsyncNotifyRoutine(PVOID Ctx)
     return notified;
 }
 
+static BOOLEAN DpVsyncNotifyRoutine(PVOID Ctx)
+{
+    LARGE_INTEGER qFreq = { 0 };
+    LARGE_INTEGER qNow = KeQueryPerformanceCounter(&qFreq);
+    LONG t1Src = InterlockedCompareExchange(&g_Tgt1SrcId, 0, 0);
+    BOOLEAN t1En = (BOOLEAN)(t1Src >= 0 && t1Src < 2 &&
+                             InterlockedCompareExchange(&g_VsyncEnabledSrc[t1Src], 0, 0) != 0);
+
+    UNREFERENCED_PARAMETER(Ctx);
+    if (!t1En || !g_DispStarted || g_DispDxgk.DxgkCbNotifyInterrupt == NULL) {
+        return FALSE;
+    }
+
+    DXGKARGCB_NOTIFY_INTERRUPT_DATA dpV;
+    DXGK_MULTIPLANE_OVERLAY_VSYNC_INFO2 dpMpoInfo[4];
+    RtlZeroMemory(&dpV, sizeof(dpV));
+    if (InterlockedCompareExchange(&g_DpMpoActive, 0, 0) != 0) {
+        LONG dcnt = InterlockedCompareExchange(&g_DpMpoPlaneCount, 0, 0);
+        ULONGLONG dCommId = (ULONGLONG)InterlockedCompareExchange64(&g_DpMpoCommittedPresentId, 0, 0);
+        if (dcnt < 1) dcnt = 1;
+        if (dcnt > 4) dcnt = 4;
+        RtlZeroMemory(dpMpoInfo, sizeof(dpMpoInfo));
+        for (LONG i = 0; i < dcnt; i++) {
+            dpMpoInfo[i].LayerIndex = (DWORD)g_DpMpoLayerIds[i];
+            dpMpoInfo[i].PresentId = (i == 0) ? dCommId : g_DpMpoPresentIds[i];
+            dpMpoInfo[i].Flags.Value = 0u;
+        }
+        dpV.InterruptType = DXGK_INTERRUPT_CRTC_VSYNC_WITH_MULTIPLANE_OVERLAY2;
+        dpV.CrtcVsyncWithMultiPlaneOverlay2.VidPnTargetId = 1u;
+        dpV.CrtcVsyncWithMultiPlaneOverlay2.PhysicalAdapterMask = 1u;
+        dpV.CrtcVsyncWithMultiPlaneOverlay2.MultiPlaneOverlayVsyncInfoCount = (UINT)dcnt;
+        dpV.CrtcVsyncWithMultiPlaneOverlay2.pMultiPlaneOverlayVsyncInfo = dpMpoInfo;
+        dpV.CrtcVsyncWithMultiPlaneOverlay2.GpuFrequency = 19200000ULL;
+        dpV.CrtcVsyncWithMultiPlaneOverlay2.GpuClockCounter = HwReady() ? HwTimestamp() : (ULONGLONG)qNow.QuadPart;
+    } else {
+        dpV.InterruptType = DXGK_INTERRUPT_CRTC_VSYNC;
+        dpV.CrtcVsync.VidPnTargetId = 1u;
+        dpV.CrtcVsync.PhysicalAddress = (g_DpCommittedAddr.QuadPart != 0) ? g_DpCommittedAddr : g_DpFlipAddr;
+    }
+    g_DispDxgk.DxgkCbNotifyInterrupt(g_DispDxgk.DeviceHandle, &dpV);
+    g_DispDxgk.DxgkCbQueueDpc(g_DispDxgk.DeviceHandle);
+    return TRUE;
+}
+
+static LONGLONG DispComputeNextDpVsyncDelay100ns(BOOLEAN InitialSnap)
+{
+    UINT hTot = g_DpCommitTiming.h_active + g_DpCommitTiming.h_blank;
+    UINT vTot = g_DpCommitTiming.v_active + g_DpCommitTiming.v_blank;
+    UINT vAct = g_DpCommitTiming.v_active;
+    UINT pclkKhz = g_DpCommitTiming.pixel_clk_khz;
+    UINT dpHz = (g_DpCommitTiming.refresh_hz >= 24u && g_DpCommitTiming.refresh_hz <= 360u)
+              ? g_DpCommitTiming.refresh_hz : 60u;
+    LONGLONG basePeriod = (hTot > 0u && vTot > 0u && pclkKhz > 0u)
+                        ? (LONGLONG)(((ULONGLONG)hTot * (ULONGLONG)vTot * 10000ULL) / (ULONGLONG)pclkKhz)
+                        : (10000000LL / (LONGLONG)dpHz);
+    if (basePeriod < 25000LL) basePeriod = 25000LL;     /* <= 400 Hz cap */
+    if (basePeriod > 500000LL) basePeriod = 500000LL;   /* >= 20 Hz floor */
+
+    /* Phase-lock Target 1 VSync directly to hardware DPU9 INTF_0 VBlank start (line = vAct) */
+    if (InterlockedCompareExchange(&g_DpActive, 0, 0) != 0 &&
+        g_MdpVa != NULL && g_DispCcVa != NULL && IsG116GateOpenQuiet(g_DispCcVa) &&
+        vAct > 0u && vTot > vAct && vTot <= 6000u) {
+        ULONG curLine = MmioR32(g_MdpVa, DPU9_INTF0_OFFSET + DPU9_INTF_LINE_COUNT);
+        if (curLine < vTot) {
+            ULONG targetLine = vAct;
+            if (InitialSnap) {
+                ULONG linesRem = (curLine < targetLine)
+                               ? (targetLine - curLine)
+                               : (vTot - curLine + targetLine);
+                if (linesRem < (vTot / 4u)) {
+                    linesRem += vTot;
+                }
+                return ((LONGLONG)linesRem * basePeriod) / (LONGLONG)vTot;
+            }
+            LONG errLines = (LONG)curLine - (LONG)targetLine;
+            LONG halfV = (LONG)(vTot / 2u);
+            if (errLines > halfV) errLines -= (LONG)vTot;
+            if (errLines < -halfV) errLines += (LONG)vTot;
+            LONGLONG err100ns = ((LONGLONG)errLines * basePeriod) / (LONGLONG)vTot;
+            LONGLONG corr = err100ns / 2LL;
+            LONGLONG maxCorr = basePeriod / 12LL;
+            if (corr > maxCorr) corr = maxCorr;
+            if (corr < -maxCorr) corr = -maxCorr;
+            return basePeriod - corr;
+        }
+    }
+    return basePeriod;
+}
+
+static EXT_CALLBACK DpVsyncTimerCb;
+static VOID DpVsyncTimerCb(PEX_TIMER Timer, PVOID Ctx)
+{
+    BOOLEAN ret = FALSE;
+    KIRQL irql;
+    UNREFERENCED_PARAMETER(Timer);
+    UNREFERENCED_PARAMETER(Ctx);
+
+    if (!g_DispStarted || InterlockedCompareExchange(&g_DpVsyncEnabled, 0, 0) == 0) {
+        return;
+    }
+    if (g_DispDxgk.DxgkCbSynchronizeExecution != NULL) {
+        (void)g_DispDxgk.DxgkCbSynchronizeExecution(
+            g_DispDxgk.DeviceHandle, DpVsyncNotifyRoutine, NULL, 0, &ret);
+    }
+    KeAcquireSpinLock(&g_VsyncLock, &irql);
+    if (g_DispStarted && g_DpVsyncTimer != NULL && InterlockedCompareExchange(&g_DpVsyncEnabled, 0, 0) != 0) {
+        EXT_SET_PARAMETERS params;
+        LONGLONG delay100ns = DispComputeNextDpVsyncDelay100ns(FALSE);
+        ExInitializeSetTimerParameters(&params);
+        params.NoWakeTolerance = 0;
+        (void)ExSetTimer(g_DpVsyncTimer, -delay100ns, 0, &params);
+    }
+    KeReleaseSpinLock(&g_VsyncLock, irql);
+}
+
 static LONGLONG DispComputeNextVsyncDelay100ns(LONG Hz, BOOLEAN InitialSnap)
 {
     LONGLONG basePeriod = (Hz >= 100) ? 83333LL : 166667LL; /* exact 120.000 Hz / 60.000 Hz */
-    {
-        LONG t1Src = InterlockedCompareExchange(&g_Tgt1SrcId, 0, 0);
-        if (t1Src >= 0 && t1Src < 2 &&
-            InterlockedCompareExchange(&g_VsyncEnabledSrc[t1Src], 0, 0) != 0) {
-            UINT dpHz = g_DpCommitTiming.refresh_hz;
-            LONG t0Hz = (Hz >= 30) ? Hz : 120;
-            if (dpHz > (UINT)t0Hz && dpHz <= 360u) {
-                return 10000000LL / (LONGLONG)dpHz; /* pace timer at higher DP Hz (e.g. 144/240 Hz) */
-            }
-        }
-    }
 
     if (g_IntfTimingValid && g_MdpVa != NULL && g_DispCcVa != NULL &&
         InterlockedCompareExchange(&g_DisplayBlank, 0, 0) == 0 &&
@@ -1289,6 +1319,7 @@ NTSTATUS DispStart(PDXGKRNL_INTERFACE Dxgk)
     g_MpoFlushFrameCount = 0;
     g_MpoFlushNeedsHwCheck = 0;
     g_VsyncEnabled = 0;
+    g_DpVsyncEnabled = 0;
     g_TargetHz = 120;
     g_HwPanelHz = 0;
     g_ScanCount = 0;
@@ -1303,8 +1334,17 @@ NTSTATUS DispStart(PDXGKRNL_INTERFACE Dxgk)
     g_ScanPending = 0;
 
     g_VsyncTimer = ExAllocateTimer(VsyncTimerCb, NULL, EX_TIMER_HIGH_RESOLUTION);
-    if (g_VsyncTimer == NULL) {
+    g_DpVsyncTimer = ExAllocateTimer(DpVsyncTimerCb, NULL, EX_TIMER_HIGH_RESOLUTION);
+    if (g_VsyncTimer == NULL || g_DpVsyncTimer == NULL) {
         LogPrint("disp: ExAllocateTimer(EX_TIMER_HIGH_RESOLUTION) failed!\n");
+        if (g_VsyncTimer != NULL) {
+            (void)ExDeleteTimer(g_VsyncTimer, TRUE, TRUE, NULL);
+            g_VsyncTimer = NULL;
+        }
+        if (g_DpVsyncTimer != NULL) {
+            (void)ExDeleteTimer(g_DpVsyncTimer, TRUE, TRUE, NULL);
+            g_DpVsyncTimer = NULL;
+        }
         if (g_ShadowVa != NULL) {
             ExFreePoolWithTag(g_ShadowVa, A740_POOL_TAG);
             g_ShadowVa = NULL;
@@ -1373,6 +1413,7 @@ VOID DispStop(VOID)
 {
     KIRQL irql;
     PEX_TIMER vt = NULL;
+    PEX_TIMER dvt = NULL;
 
     if (!g_DispStarted) {
         return;
@@ -1399,15 +1440,24 @@ VOID DispStop(VOID)
     InterlockedExchange(&g_VsyncEnabledSrc[0], 0);
     InterlockedExchange(&g_VsyncEnabledSrc[1], 0);
     InterlockedExchange(&g_VsyncEnabled, 0);
+    InterlockedExchange(&g_DpVsyncEnabled, 0);
     vt = g_VsyncTimer;
     g_VsyncTimer = NULL;
+    dvt = g_DpVsyncTimer;
+    g_DpVsyncTimer = NULL;
     if (vt != NULL) {
         (void)ExCancelTimer(vt, NULL);
+    }
+    if (dvt != NULL) {
+        (void)ExCancelTimer(dvt, NULL);
     }
     KeReleaseSpinLock(&g_VsyncLock, irql);
 
     if (vt != NULL) {
         (void)ExDeleteTimer(vt, TRUE, TRUE, NULL);
+    }
+    if (dvt != NULL) {
+        (void)ExDeleteTimer(dvt, TRUE, TRUE, NULL);
     }
 
     KeFlushQueuedDpcs();
@@ -1514,19 +1564,36 @@ VOID DispScanoutUnlock(VOID)
 
 static VOID DispVsyncRecomputeLocked(BOOLEAN RearmIfRunning)
 {
-    BOOLEAN anyEn = (BOOLEAN)(InterlockedCompareExchange(&g_VsyncEnabledSrc[0], 0, 0) != 0 ||
-                              InterlockedCompareExchange(&g_VsyncEnabledSrc[1], 0, 0) != 0);
-    LONG wasEn = InterlockedExchange(&g_VsyncEnabled, anyEn ? 1 : 0);
+    LONG t0Src = InterlockedCompareExchange(&g_Tgt0SrcId, 0, 0);
+    LONG t1Src = InterlockedCompareExchange(&g_Tgt1SrcId, 0, 0);
+    BOOLEAN t0En = (BOOLEAN)(t0Src >= 0 && t0Src < 2 &&
+                             InterlockedCompareExchange(&g_VsyncEnabledSrc[t0Src], 0, 0) != 0);
+    BOOLEAN t1En = (BOOLEAN)(t1Src >= 0 && t1Src < 2 &&
+                             InterlockedCompareExchange(&g_VsyncEnabledSrc[t1Src], 0, 0) != 0);
+    LONG wasT0 = InterlockedExchange(&g_VsyncEnabled, t0En ? 1 : 0);
+    LONG wasT1 = InterlockedExchange(&g_DpVsyncEnabled, t1En ? 1 : 0);
+
     if (g_DispStarted && g_VsyncTimer != NULL) {
-        if (anyEn && (!wasEn || RearmIfRunning)) {
+        if (t0En && (!wasT0 || RearmIfRunning)) {
             EXT_SET_PARAMETERS params;
             LONG hz = InterlockedCompareExchange(&g_TargetHz, 0, 0);
             LONGLONG delay100ns = DispComputeNextVsyncDelay100ns(hz, TRUE);
             ExInitializeSetTimerParameters(&params);
             params.NoWakeTolerance = 0;
             (void)ExSetTimer(g_VsyncTimer, -delay100ns, 0, &params);
-        } else if (!anyEn) {
+        } else if (!t0En) {
             (void)ExCancelTimer(g_VsyncTimer, NULL);
+        }
+    }
+    if (g_DispStarted && g_DpVsyncTimer != NULL) {
+        if (t1En && (!wasT1 || RearmIfRunning)) {
+            EXT_SET_PARAMETERS params;
+            LONGLONG delay100ns = DispComputeNextDpVsyncDelay100ns(TRUE);
+            ExInitializeSetTimerParameters(&params);
+            params.NoWakeTolerance = 0;
+            (void)ExSetTimer(g_DpVsyncTimer, -delay100ns, 0, &params);
+        } else if (!t1En) {
+            (void)ExCancelTimer(g_DpVsyncTimer, NULL);
         }
     }
 }
@@ -2579,8 +2646,6 @@ static BOOLEAN DispDpPipelineEnable(const A740_DP_TIMING *Timing)
         g_DpLastScaledSrcW = 0u;
         g_DpLastScaledSrcH = 0u;
         g_DpScanCount = 0u;
-        g_DpNextVsyncQpc = 0;
-        g_Tgt0NextVsyncQpc = 0;
         InterlockedExchange(&g_DpActiveDualLm, dualLm ? 1 : 0);
         InterlockedExchange(&g_DpMpoActive, 0);
         InterlockedExchange(&g_DpMpoFlipCount, 0);
@@ -2916,9 +2981,13 @@ static VOID DispEnterLowPower(VOID)
             InterlockedExchange(&g_VsyncSuspended, mask);
         }
         InterlockedExchange(&g_VsyncEnabled, 0);
+        InterlockedExchange(&g_DpVsyncEnabled, 0);
     }
     if (g_VsyncTimer != NULL) {
         (VOID)ExCancelTimer(g_VsyncTimer, NULL);
+    }
+    if (g_DpVsyncTimer != NULL) {
+        (VOID)ExCancelTimer(g_DpVsyncTimer, NULL);
     }
     KeReleaseSpinLock(&g_VsyncLock, irql);
     if (KeGetCurrentIrql() == PASSIVE_LEVEL && g_TimerResSet) {
@@ -3469,8 +3538,16 @@ NTSTATUS DispCommitVidPn(PDXGKRNL_INTERFACE Dxgk, const DXGKARG_COMMITVIDPN *A)
 
     /* Update live topology mapping (supports PC-only, Second-only, Extend, and Clone!) */
     InterlockedExchange(&g_PostCommitDiag, 10);
-    InterlockedExchange(&g_Tgt0SrcId, hasTgt0 ? tgt0Src : -1);
-    InterlockedExchange(&g_Tgt1SrcId, hasTgt1 ? tgt1Src : -1);
+    {
+        LONG oldT0 = InterlockedExchange(&g_Tgt0SrcId, hasTgt0 ? tgt0Src : -1);
+        LONG oldT1 = InterlockedExchange(&g_Tgt1SrcId, hasTgt1 ? tgt1Src : -1);
+        if (oldT0 != (hasTgt0 ? tgt0Src : -1) || oldT1 != (hasTgt1 ? tgt1Src : -1)) {
+            KIRQL vsIrql;
+            KeAcquireSpinLock(&g_VsyncLock, &vsIrql);
+            DispVsyncRecomputeLocked(TRUE);
+            KeReleaseSpinLock(&g_VsyncLock, vsIrql);
+        }
+    }
     if (srcW[0] > 0u && srcH[0] > 0u) {
         InterlockedExchange(&g_SrcWidth[0], (LONG)srcW[0]);
         InterlockedExchange(&g_SrcHeight[0], (LONG)srcH[0]);

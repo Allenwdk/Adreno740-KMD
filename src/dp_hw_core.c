@@ -2091,8 +2091,10 @@ void a740_dp_ctrl_teardown(const A740_DP_HW_IO *io, A740_DP_STATE *st)
     }
 
     a740_dispcc_disable_dp_clks(io, 0U);
-    a740_qmp_dp_power_off(io);
+    /* Reconfigure PS5169 to USB-only BEFORE clearing QMP_DP_COM_DP_MODE -> QMP_DP_COM_USB3_MODE
+     * so QMP[0x0000] bit 1 acts as the final atomic ownership release barrier for QcomUsb! */
     (void)a740_ps5169_configure(io, st->orientation, A740_DP_PIN_NONE, 0U);
+    a740_qmp_dp_power_off(io);
 
     st->audio_enabled = 0U;
     st->stream_active = 0U;
