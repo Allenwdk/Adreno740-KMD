@@ -16,16 +16,37 @@
 #include "msm_drm_k.h"
 #include "adreno740_escape.h"
 #include "a740_sched.h"
+#ifdef ADRENO_TARGET_UKE
+#include "uke_a732_cfg.h"
+#endif
 
 #define A740_POOL_TAG       '047A'
 
+#ifdef ADRENO_TARGET_UKE
+/* Adreno 732 (SM7675 / Cliffs, uke) identity and memory geometry */
+#define A740_CHIP_ID          UKE_A732_CHIP_ID
+#define A740_GPU_ID           UKE_A732_GPU_ID
+#define A740_GMU_CHIP_ID      UKE_A732_GMU_CHIP_ID
+#define A740_GMEM_BASE        UKE_A732_GMEM_BASE
+#define A740_GMEM_SIZE        UKE_A732_GMEM_SIZE
+#define A740_HBB              16ULL
+#define A740_MAX_FREQ_HZ      UKE_A732_MAX_FREQ_HZ
+#define A740_ACTIVE_OPP_COUNT 9u
+#define A740_ADAPTER_NAME     L"Adreno 732"
+#define A740_BIOS_VERSION     L"A732.1000.0001"
+#else
 /* Adreno 740 (SM8550) identity and memory geometry */
-#define A740_CHIP_ID        0x43050a01ULL
-#define A740_GPU_ID         740ULL
-#define A740_GMEM_BASE      0x01000000ULL
-#define A740_GMEM_SIZE      0x00300000ULL   /* 3 MiB GMEM */
-#define A740_HBB            16ULL
-#define A740_MAX_FREQ_HZ    680000000ULL
+#define A740_CHIP_ID          0x43050a01ULL
+#define A740_GPU_ID           740ULL
+#define A740_GMU_CHIP_ID      0x07020100U
+#define A740_GMEM_BASE        0x01000000ULL
+#define A740_GMEM_SIZE        0x00300000ULL   /* 3 MiB GMEM */
+#define A740_HBB              16ULL
+#define A740_MAX_FREQ_HZ      680000000ULL
+#define A740_ACTIVE_OPP_COUNT 8u
+#define A740_ADAPTER_NAME     L"Adreno 740"
+#define A740_BIOS_VERSION     L"A740.4001.0018"
+#endif
 #define A740_UCHE_TRAP      0x0001FFFFFFFFF000ULL /* 49-bit top page in TTBR1 (matches hw.c 0x0E09/0x0E0A) */
 #define A740_SMMU_PA_LIMIT  0x0000000FFFFFFFFFLL  /* 36-bit OAS (< 64 GB) */
 
@@ -216,6 +237,8 @@ VOID A740SmcCall(ULONGLONG Regs[8]);
 
 /* hw.c */
 VOID      HwInit(VOID);
+VOID      HwSetDisableHw3D(BOOLEAN Disable);
+BOOLEAN   HwIsDisableHw3D(VOID);
 VOID      HwBindInterruptLock(PDXGKRNL_INTERFACE Dxgk);
 BOOLEAN   HwStart(VOID);
 VOID      HwHaltForCleanup(VOID);

@@ -1170,6 +1170,7 @@ static NTSTATUS GemNew(struct drm_msm_gem_new *A, PVOID Owner)
     }
 
     /* Allocate physical pages OUTSIDE g_BoLock and OUTSIDE g_HwLock! */
+#ifndef ADRENO_TARGET_UKE
     if (alignedSize >= ROUND_TO_PAGES(3048u * 2032u * 4u) &&
         alignedSize <= (26ULL * 1024ULL * 1024ULL)) {
         mdl = TgAllocContiguousMdl(alignedSize, &kva);
@@ -1177,6 +1178,7 @@ static NTSTATUS GemNew(struct drm_msm_gem_new *A, PVOID Owner)
             contig = TRUE;
         }
     }
+#endif
     if (mdl == NULL) {
         mdl = TgAllocPhysicalMdl(alignedSize);
         if (mdl == NULL) {

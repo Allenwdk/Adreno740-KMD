@@ -156,7 +156,33 @@ VOID LogOpen(VOID)
     g_LogFlushRequested = 0;
 
     g_RingBuf = (PUCHAR)ExAllocatePool2(POOL_FLAG_NON_PAGED, A740_LOG_RING_BYTES, A740_POOL_TAG);
+#ifdef ADRENO_TARGET_UKE
+    {
+        HANDLE hOld = NULL;
+        RtlInitUnicodeString(&name, L"\\??\\C:\\Users\\Public\\adreno732.log");
+        InitializeObjectAttributes(&oa, &name, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, NULL, NULL);
+        if (NT_SUCCESS(ZwCreateFile(&hOld, DELETE | SYNCHRONIZE, &oa, &iosb, NULL,
+                                    FILE_ATTRIBUTE_NORMAL,
+                                    FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                    FILE_OPEN,
+                                    FILE_SYNCHRONOUS_IO_NONALERT | FILE_NON_DIRECTORY_FILE,
+                                    NULL, 0))) {
+            static const WCHAR kPrev[] = L"\\??\\C:\\Users\\Public\\adreno732_prev.log";
+            UCHAR renBuf[sizeof(FILE_RENAME_INFORMATION) + sizeof(kPrev)];
+            PFILE_RENAME_INFORMATION ren = (PFILE_RENAME_INFORMATION)renBuf;
+            RtlZeroMemory(renBuf, sizeof(renBuf));
+            ren->ReplaceIfExists = TRUE;
+            ren->RootDirectory = NULL;
+            ren->FileNameLength = (ULONG)(sizeof(kPrev) - sizeof(WCHAR));
+            RtlCopyMemory(ren->FileName, kPrev, ren->FileNameLength);
+            (void)ZwSetInformationFile(hOld, &iosb, ren, sizeof(FILE_RENAME_INFORMATION) + ren->FileNameLength, FileRenameInformation);
+            ZwClose(hOld);
+        }
+    }
+    RtlInitUnicodeString(&name, L"\\??\\C:\\Users\\Public\\adreno732.log");
+#else
     RtlInitUnicodeString(&name, L"\\??\\C:\\Users\\Public\\adreno740.log");
+#endif
     InitializeObjectAttributes(&oa, &name, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, NULL, NULL);
     /* Background LogWriterThread performs all ZwWriteFile calls off the GPU hot path,
      * so FILE_WRITE_THROUGH adds zero submit/DPC latency while ensuring logs survive hard resets. */

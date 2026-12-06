@@ -181,7 +181,9 @@ static NTSTATUS TgAddDevice(const PDEVICE_OBJECT Pdo, PVOID *Ctx)
     *Ctx = a;
     g_Adapter = a;
     LogPrint("AddDevice pdo=%p\n", Pdo);
-    TgMigrateLegacyUmdRegistry(Pdo);
+    if (!HwIsDisableHw3D()) {
+        TgMigrateLegacyUmdRegistry(Pdo);
+    }
     return STATUS_SUCCESS;
 }
 
@@ -213,12 +215,22 @@ static NTSTATUS TgStartDevice(const PVOID Ctx, PDXGK_START_INFO StartInfo, PDXGK
         *NumSources = 0;
         *NumChildren = 0;
     } else {
+#ifdef ADRENO_TARGET_UKE
+        *NumSources = 1;
+        *NumChildren = 1;
+#else
         *NumSources = 2;
         *NumChildren = 2;
+#endif
     }
     a->Started = TRUE;
+#ifdef ADRENO_TARGET_UKE
+    LogPrint("StartDevice: Adreno 732 WDDM 2.7 Display+3D GpuMmu adapter ready (NumSources=%u NumChildren=%u disable3d=%u)\n",
+             *NumSources, *NumChildren, HwIsDisableHw3D() ? 1u : 0u);
+#else
     LogPrint("StartDevice: Adreno 740 WDDM 2.7 Full Display+3D GpuMmu adapter ready (NumSources=%u NumChildren=%u)\n",
              *NumSources, *NumChildren);
+#endif
     LogFlush();
     return STATUS_SUCCESS;
 }
@@ -559,8 +571,8 @@ static NTSTATUS QueryAdapterInfoInner(const A740_ADAPTER *A, const DXGKARG_QUERY
             return STATUS_BUFFER_TOO_SMALL;
         }
         RtlZeroMemory(gv, Q->OutputDataSize);
-        RtlStringCbCopyW(gv->BiosVersion, sizeof(gv->BiosVersion), L"A740.4001.0018");
-        RtlStringCbCopyW(gv->GpuArchitecture, sizeof(gv->GpuArchitecture), L"Adreno 740");
+        RtlStringCbCopyW(gv->BiosVersion, sizeof(gv->BiosVersion), A740_BIOS_VERSION);
+        RtlStringCbCopyW(gv->GpuArchitecture, sizeof(gv->GpuArchitecture), A740_ADAPTER_NAME);
         return STATUS_SUCCESS;
     }
     case DXGKQAITYPE_DEVICE_TYPE_CAPS: {
@@ -632,7 +644,11 @@ static NTSTATUS QueryAdapterInfoInner(const A740_ADAPTER *A, const DXGKARG_QUERY
             pc->ComponentMapping.ComponentType = DXGK_POWER_COMPONENT_ENGINE;
             pc->ComponentMapping.EngineDesc.NodeIndex = 0u;
             pc->Flags.Value = 0u;
+#ifdef ADRENO_TARGET_UKE
+            RtlStringCbCopyA((LPSTR)pc->ComponentName, sizeof(pc->ComponentName), "ADRENO732_3D");
+#else
             RtlStringCbCopyA((LPSTR)pc->ComponentName, sizeof(pc->ComponentName), "ADRENO740_3D_IFPC");
+#endif
         } else {
             pc->StateCount = 1u;
             pc->States[0].TransitionLatency = 0ULL;
@@ -2341,7 +2357,52 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
     NTSTATUS st;
 
     LogOpen();
+#ifdef ADRENO_TARGET_UKE
+    LogPrint("==== Adreno 732 (SM7675 / uke) WDDM 2.7 KMD (SharkyWoA Base) ====\n");
+    if (RegistryPath != NULL && RegistryPath->Buffer != NULL) {
+        UNICODE_STRING subName, valName;
+        OBJECT_ATTRIBUTES oaSvc, oaParam;
+        HANDLE hSvc = NULL, hParam = NULL;
+        UCHAR qBuf[64];
+        ULONG retLen = 0u;
+        InitializeObjectAttributes(&oaSvc, RegistryPath, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, NULL, NULL);
+        if (NT_SUCCESS(ZwOpenKey(&hSvc, KEY_READ, &oaSvc)) && hSvc != NULL) {
+            RtlInitUnicodeString(&subName, L"Parameters");
+            InitializeObjectAttributes(&oaParam, &subName, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, hSvc, NULL);
+            if (NT_SUCCESS(ZwOpenKey(&hParam, KEY_READ | KEY_SET_VALUE, &oaParam)) && hParam != NULL) {
+                RtlInitUnicodeString(&valName, L"DisableHw3D");
+                RtlZeroMemory(qBuf, sizeof(qBuf));
+                if (NT_SUCCESS(ZwQueryValueKey(hParam, &valName, KeyValuePartialInformation, qBuf, sizeof(qBuf), &retLen))) {
+                    const KEY_VALUE_PARTIAL_INFORMATION *kv = (const KEY_VALUE_PARTIAL_INFORMATION *)qBuf;
+                    if (kv->Type == REG_DWORD && kv->DataLength >= sizeof(ULONG)) {
+                        ULONG v = *(const ULONG *)kv->Data;
+                        HwSetDisableHw3D(v != 0u);
+                        LogPrint("DriverEntry: Parameters\\DisableHw3D=%u\n", v);
+                    }
+                }
+                RtlInitUnicodeString(&valName, L"TryHw3DOnce");
+                RtlZeroMemory(qBuf, sizeof(qBuf));
+                if (NT_SUCCESS(ZwQueryValueKey(hParam, &valName, KeyValuePartialInformation, qBuf, sizeof(qBuf), &retLen))) {
+                    const KEY_VALUE_PARTIAL_INFORMATION *kv = (const KEY_VALUE_PARTIAL_INFORMATION *)qBuf;
+                    if (kv->Type == REG_DWORD && kv->DataLength >= sizeof(ULONG)) {
+                        ULONG t = *(const ULONG *)kv->Data;
+                        if (t != 0u) {
+                            ULONG zero = 0u;
+                            (void)ZwSetValueKey(hParam, &valName, 0u, REG_DWORD, &zero, sizeof(zero));
+                            (void)ZwFlushKey(hParam);
+                            HwSetDisableHw3D(FALSE);
+                            LogPrint("DriverEntry: TryHw3DOnce consumed -> Hw3D enabled for this load\n");
+                        }
+                    }
+                }
+                ZwClose(hParam);
+            }
+            ZwClose(hSvc);
+        }
+    }
+#else
     LogPrint("==== Adreno 740 WDDM 2.7 KMD v2.13.4-v278 (Syncobj FIFO Fence + Contiguous Timeline + Mainline a7xx_submit) ====\n");
+#endif
     LogFlush();
     MsmInit();
 

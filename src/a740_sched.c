@@ -198,6 +198,16 @@ void A740SchedFaultPreempt(A740_SCHED_STATE *s)
 
 void A740IfpcFStateToOpp(uint32_t fstate, uint32_t *out_gpu_lvl, uint32_t *out_bw_lvl, uint64_t *out_freq_hz)
 {
+#ifdef ADRENO_TARGET_UKE
+    uint32_t gl = 9u, bl = 6u;
+    uint64_t hz = 950000000ULL;
+
+    if (fstate == 1u) {
+        gl = 3u; bl = 3u; hz = 500000000ULL;
+    } else if (fstate >= 2u) {
+        gl = 1u; bl = 1u; hz = 255000000ULL;
+    }
+#else
     uint32_t gl = 9u, bl = 9u;
     uint64_t hz = 680000000ULL;
 
@@ -208,6 +218,7 @@ void A740IfpcFStateToOpp(uint32_t fstate, uint32_t *out_gpu_lvl, uint32_t *out_b
         /* F2: Deep Idle / GX Power Collapse (124.8 MHz OPP1, BW level 1) */
         gl = 1u; bl = 1u; hz = 124800000ULL;
     }
+#endif
     if (out_gpu_lvl) *out_gpu_lvl = gl;
     if (out_bw_lvl)  *out_bw_lvl  = bl;
     if (out_freq_hz) *out_freq_hz = hz;

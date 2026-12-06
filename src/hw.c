@@ -30,10 +30,17 @@
 #define SZ_APPS_RSC_DRV2  0x00002000UL
 #define PA_CMD_DB         0x81C60000ULL
 #define SZ_CMD_DB         0x00020000UL
+#ifdef ADRENO_TARGET_UKE
+#define PA_ZAP_REGION     UKE_PA_ZAP_REGION
+#define SZ_ZAP_REGION     0x00002000UL
+#define PA_TSENS2         UKE_PA_TSENS_GPU_TM
+#define SZ_TSENS2         0x00001000UL
+#else
 #define PA_ZAP_REGION     0x9B09A000ULL
 #define SZ_ZAP_REGION     0x00002000UL
 #define PA_TSENS2         0x0C273000ULL
 #define SZ_TSENS2         0x00001000UL
+#endif
 #define PA_GICD           0x17100000ULL /* SM8550 GIC-600 Distributor (read-only telemetry) */
 #define SZ_GICD           0x00008000UL  /* Covers GICD_CTLR..GICD_IROUTER[1019] (0x6000..0x7FD8) */
 #define A740_GIC_INTID_GPU  0x14Cu      /* GIC_SPI 300 -> INTID 332 */
@@ -47,6 +54,15 @@
 
 /* GCC / GPUCC / GMU / RSCC / PDC / KGSL register offsets */
 #define GCC_GPLL0_MODE             0x00000U
+#ifdef ADRENO_TARGET_UKE
+#define GCC_APCS_CLK_BR_ENA_VOTE   0x52000U
+#define GCC_APCS_GPLL_ENA_VOTE     0x52020U
+#define GCC_GPU_BCR                0x71000U
+#define GCC_GPU_CFG_AHB_CBCR       0x71004U
+#define GCC_GPU_MEMNOC_GFX_CBCR    0x71010U
+#define GCC_GPU_SNOC_DVM_GFX_CBCR  0x71018U
+#define GCC_DDRSS_GPU_AXI_CBCR     0x7115CU
+#else
 #define GCC_APCS_CLK_BR_ENA_VOTE   0x52000U
 #define GCC_APCS_GPLL_ENA_VOTE     0x52018U
 #define GCC_GPU_BCR                0x71000U
@@ -54,6 +70,7 @@
 #define GCC_GPU_MEMNOC_GFX_CBCR    0x71010U
 #define GCC_GPU_SNOC_DVM_GFX_CBCR  0x71018U
 #define GCC_DDRSS_GPU_AXI_CBCR     0x71154U
+#endif
 
 #define GPUCC_PLL0_BASE            0x0000U
 #define GPUCC_PLL1_BASE            0x1000U
@@ -70,6 +87,28 @@
 #define PLL_OFF_TEST_CTL_U1        0x34U
 #define PLL_OFF_TEST_CTL_U2        0x38U
 
+#ifdef ADRENO_TARGET_UKE
+#define GPUCC_HLOS1_VOTE_SMMU_CBCR 0x7000U
+#define GPUCC_CXO_AON_CBCR         0x9004U
+#define GPUCC_DEMET_CBCR           0x900CU
+#define GPUCC_GX_BCR               0x9030U
+#define GPUCC_GX_GDSCR             0x9034U
+#define GPUCC_GX_CFG_GDSCR         0x9038U
+#define GPUCC_CX_BCR               0x9088U
+#define GPUCC_CX_GDSCR             0x908CU
+#define GPUCC_AHB_CBCR             0x90C8U
+#define GPUCC_CRC_AHB_CBCR         0x90CCU
+#define GPUCC_CX_GMU_CBCR          0x90E4U
+#define GPUCC_CXO_CBCR             0x90F0U
+#define GPUCC_HUB_CX_INT_CBCR      0x90F4U
+#define GPUCC_CX_FF_CBCR           0x90F8U
+#define GPUCC_MEMNOC_GFX_CBCR      0x90FCU
+#define GPUCC_GMU_RCG_CMD          0x9168U
+#define GPUCC_HUB_AON_CBCR         0x9198U
+#define GPUCC_HUB_RCG_CMD          0x919CU
+#define GPUCC_FF_RCG_CMD           0x91B8U
+#define GPUCC_CX_GDSC_HW_CTRL      0x90A0U
+#else
 #define GPUCC_HLOS1_VOTE_SMMU_CBCR 0x7000U
 #define GPUCC_CXO_AON_CBCR         0x9004U
 #define GPUCC_DEMET_CBCR           0x900CU
@@ -90,6 +129,7 @@
 #define GPUCC_HUB_RCG_CMD          0x93ECU
 #define GPUCC_FF_RCG_CMD           0x9474U
 #define GPUCC_CX_GDSC_HW_CTRL      0x953CU
+#endif
 
 #define GMU_ITCM_OFF               0x03000U
 #define GMU_DTCM_OFF               0x07000U
@@ -166,6 +206,10 @@ static BOOLEAN g_Cb0SafeFree = TRUE;
 static BOOLEAN g_SplitPagetables = TRUE;
 static ULONG g_ActiveRings = 1u; /* 4 when split TTBR1 + preempt records active, else 1 */
 static BOOLEAN g_PreemptSelfTestFailed = FALSE;
+static BOOLEAN g_DisableHw3D = FALSE;
+
+VOID HwSetDisableHw3D(BOOLEAN Disable) { g_DisableHw3D = Disable; }
+BOOLEAN HwIsDisableHw3D(VOID) { return g_DisableHw3D; }
 static ULONGLONG g_KernVaBase = A740_TTBR1_BASE;
 static ULONGLONG g_ActiveTtbr0Pa = 0ULL;
 static USHORT g_ActiveAsid = 0u;
@@ -251,7 +295,11 @@ static volatile LONG     g_FenceIrqArmCount = 0;
 static ULONG             g_LastCheckedIrqCount = 0;
 static volatile ULONG    g_LastRbbmFault = 0;
 
+#ifdef ADRENO_TARGET_UKE
+#define GMU_POOL_PAGES     UKE_GMU_POOL_PAGES
+#else
 #define GMU_POOL_PAGES     89u
+#endif
 #define SYS_POOL_PAGES     36u /* 32 (4 rings) + 1 memptrs + 1 pwrup + 1 scratch + 1 postamble */
 #define SQE_POOL_PAGES     19u
 #define PREEMPT_SMMU_PAGES A740_NR_RINGS
@@ -1330,10 +1378,17 @@ static VOID KernTtbr1FreeLocked(VOID)
 /* GMU HFI + RSCC + PDC boot (Stage 5B) */
 typedef struct { ULONG Iova, Pages, Off; } GMU_EXT;
 static const GMU_EXT kGmuExtents[8] = {
+#ifdef ADRENO_TARGET_UKE
+    { 0x00004000u, 20u,  0u }, { 0x00100000u, 27u, 20u },
+    { 0x00200000u, 19u, 47u }, { 0x00300000u, 37u, 66u },
+    { 0x60000000u,  1u, 103u }, { 0x60001000u,  1u, 104u },
+    { 0x60002000u,  4u, 105u }, { 0x60006000u,  4u, 109u },
+#else
     { 0x00004000u, 17u,  0u }, { 0x00100000u,  9u, 17u },
     { 0x00200000u, 19u, 26u }, { 0x00300000u, 28u, 45u },
     { 0x60000000u,  1u, 73u }, { 0x60001000u,  1u, 74u },
     { 0x60002000u,  4u, 75u }, { 0x60006000u,  4u, 79u },
+#endif
 };
 
 static BOOLEAN HfiSendWait(volatile ULONG * hfiVa, ULONG seq, ULONG msgId,
@@ -1408,7 +1463,14 @@ static BOOLEAN BootPowerAndGmuLocked(PUCHAR fwBuf)
     if (g_Rsc != NULL) {
         if (CmdDbLookupArc("cx.lvl", &cx) && cx.Addr)   (void)RpmhWriteTcs0(cx.Addr, FindArcIdx(&cx, 0x100u));
         if (CmdDbLookupArc("mx.lvl", &mx) && mx.Addr)   (void)RpmhWriteTcs0(mx.Addr, FindArcIdx(&mx, 0x100u));
+#ifdef ADRENO_TARGET_UKE
+        if ((!CmdDbLookupArc("mxc.lvl", &mxc) || mxc.Addr == 0u) && !CmdDbLookupArc("gmxc.lvl", &mxc)) {
+            RtlZeroMemory(&mxc, sizeof(mxc));
+        }
+        if (mxc.Addr != 0u) (void)RpmhWriteTcs0(mxc.Addr, FindArcIdx(&mxc, 0x100u));
+#else
         if (CmdDbLookupArc("mxc.lvl", &mxc) && mxc.Addr)(void)RpmhWriteTcs0(mxc.Addr, FindArcIdx(&mxc, 0x100u));
+#endif
         if (CmdDbLookupArc("gfx.lvl", &gfx) && gfx.Addr)(void)RpmhWriteTcs0(gfx.Addr, FindArcIdx(&gfx, 0x0C0u));
         SleepMs(2u);
     }
@@ -1431,7 +1493,9 @@ static BOOLEAN BootPowerAndGmuLocked(PUCHAR fwBuf)
     }
     if (!PollReg(g_Gpucc, GPUCC_CX_GDSC_HW_CTRL, 0x80000000u, 0x80000000u, 1500u) &&
         !PollReg(g_Gpucc, GPUCC_CX_GDSCR, 0x80000000u, 0x80000000u, 1500u)) {
-        LogPrint("hw: GPUCC_CX_GDSC timeout\n");
+        LogPrint("hw: GPUCC_CX_GDSC timeout cxGds=0x%08x hwCtrl=0x%08x bcr=0x%08x\n",
+                 R32(g_Gpucc, GPUCC_CX_GDSCR), R32(g_Gpucc, GPUCC_CX_GDSC_HW_CTRL),
+                 R32(g_Gpucc, GPUCC_CX_BCR));
         return FALSE;
     }
 
@@ -1449,7 +1513,11 @@ static BOOLEAN BootPowerAndGmuLocked(PUCHAR fwBuf)
     (void)EnableBranch(g_Gpucc, GPUCC_CX_FF_CBCR, FALSE, FALSE);
     (void)EnableBranch(g_Gpucc, GPUCC_MEMNOC_GFX_CBCR, FALSE, FALSE);
 
+#ifdef ADRENO_TARGET_UKE
+    (void)ConfigLucidPll(GPUCC_PLL0_BASE, 0x1Au, 0x9000u, FALSE);
+#else
     (void)ConfigLucidPll(GPUCC_PLL0_BASE, 0x1Eu, 0xBAAAu, FALSE);
+#endif
     if (ConfigLucidPll(GPUCC_PLL1_BASE, 0x16u, 0xEAAAu, TRUE)) {
         (void)ProgramRcg(g_Gpucc, GPUCC_GMU_RCG_CMD, (3u << 8) | 3u | 0x00100000u);
     }
@@ -1464,7 +1532,10 @@ static BOOLEAN BootPowerAndGmuLocked(PUCHAR fwBuf)
     }
     SleepMs(2u);
     if (!CxAxiGateOpen()) {
-        LogPrint("hw: CX AXI gate failed to open\n");
+        LogPrint("hw: CX AXI gate failed (hub=%08x hubCx=%08x ff=%08x memnoc=%08x cxo=%08x gmu=%08x)\n",
+                 R32(g_Gpucc, GPUCC_HUB_AON_CBCR), R32(g_Gpucc, GPUCC_HUB_CX_INT_CBCR),
+                 R32(g_Gpucc, GPUCC_CX_FF_CBCR), R32(g_Gpucc, GPUCC_MEMNOC_GFX_CBCR),
+                 R32(g_Gpucc, GPUCC_CXO_CBCR), R32(g_Gpucc, GPUCC_CX_GMU_CBCR));
         return FALSE;
     }
 
@@ -1481,12 +1552,21 @@ static BOOLEAN BootPowerAndGmuLocked(PUCHAR fwBuf)
         return FALSE;
     }
 
+#ifdef ADRENO_TARGET_UKE
+    if (!ReadFwPair(L"\\??\\C:\\Windows\\System32\\drivers\\adreno732\\gen71100_gmu.bin",
+                    L"\\??\\C:\\Users\\Public\\gen71100_gmu.bin",
+                    fwBuf, 131072u, &fwLen)) {
+        LogPrint("hw: missing gen71100_gmu.bin\n");
+        return FALSE;
+    }
+#else
     if (!ReadFwPair(L"\\??\\C:\\Windows\\System32\\drivers\\adreno740\\gmu_gen70200.bin",
                     L"\\??\\C:\\Users\\Public\\gmu_gen70200.bin",
                     fwBuf, 131072u, &fwLen)) {
         LogPrint("hw: missing gmu_gen70200.bin\n");
         return FALSE;
     }
+#endif
 
     g_GmuPoolVa = AllocContig36(GMU_POOL_PAGES * PAGE_SIZE, &g_GmuPoolPa);
     if (g_GmuPoolVa == NULL) return FALSE;
@@ -1516,7 +1596,11 @@ static BOOLEAN BootPowerAndGmuLocked(PUCHAR fwBuf)
     DmbSy();
 
     dataVa = (volatile UCHAR *)g_GmuPoolVa + 0x6000u;
+#ifdef ADRENO_TARGET_UKE
+    hfiVa = (volatile ULONG *)(dataVa + UKE_GMU_HFI_DATA_OFF * PAGE_SIZE);
+#else
     hfiVa = (volatile ULONG *)(dataVa + 79u * PAGE_SIZE);
+#endif
 
     while (off + 16u <= fwLen) {
         ULONG addr = Le32(fwBuf + off), blen = Le32(fwBuf + off + 4u);
@@ -1528,7 +1612,11 @@ static BOOLEAN BootPowerAndGmuLocked(PUCHAR fwBuf)
             } else if (addr >= 0x10004000u && (addr - 0x10004000u) + blen <= 0x00004000u) {
                 ULONG db = addr - 0x10004000u;
                 for (ULONG w = 0; w < blen; w += 4u) W32(g_Gmu, GMU_DTCM_OFF + db + w, Le32(fwBuf + off + w));
+#ifdef ADRENO_TARGET_UKE
+            } else if (addr >= 0x00004000u && addr + blen <= UKE_GMU_ICACHE_END) {
+#else
             } else if (addr >= 0x00004000u && addr + blen <= 0x00015000u) {
+#endif
                 volatile ULONG * dst = (volatile ULONG *)(dataVa + (addr - 0x00004000u));
                 for (ULONG w = 0; w < blen; w += 4u) dst[w >> 2] = Le32(fwBuf + off + w);
             } else {
@@ -1589,11 +1677,22 @@ static BOOLEAN BootPowerAndGmuLocked(PUCHAR fwBuf)
     W32(g_Gmu, GMU_AO_AHB_FENCE_RANGE_0, 0x80C808A0u);
     W32(g_Gmu, GMU_CM3_CFG, 0x4052u);
     W32(g_Gmu, GMU_GENERAL_9, 0u);
-    W32(g_Gmu, GMU_GENERAL_10, 0x07020100u);
+    W32(g_Gmu, GMU_GENERAL_10, A740_GMU_CHIP_ID);
     W32(g_Gmu, GMU_GENERAL_8, 0x60002003u);
     W32(g_Gmu, GMU_SYS_BUS_CONFIG, 1u);
     W32(g_Gmu, GMU_ICACHE_CONFIG, 1u);
     W32(g_Gmu, GMU_DCACHE_CONFIG, 1u);
+
+#ifdef ADRENO_TARGET_UKE
+    {
+        ULONGLONG r0 = ~0ULL, r1 = 0ULL;
+        (void)ScmCall64(UKE_QCOM_SCM_GPU_INIT_REGS_FID, 1ULL,
+                        UKE_QCOM_SCM_GPU_ALWAYS_EN_REQ | UKE_QCOM_SCM_GPU_BCL_EN_REQ,
+                        0ULL, 0ULL, 0ULL, &r0, &r1);
+        LogPrint("hw: QCOM_SCM_SVC_GPU_INIT_REGS(3) r0=%llx r1=%llx\n", r0, r1);
+        if (r0 != 0ULL) return FALSE;
+    }
+#endif
 
     fwVer = R32(g_Gmu, GMU_DTCM_VERSION_OFF);
     W32(g_Gmu, GMU_CM3_FW_INIT_RESULT, 0u);
@@ -1616,7 +1715,7 @@ static BOOLEAN BootPowerAndGmuLocked(PUCHAR fwBuf)
         }
     }
 
-    /* PDC + RSCC SM8550 GEN7_2_1 ucode */
+    /* PDC + RSCC GEN7 ucode */
     W32(g_Pdc, PDC_GPU_SEQ_START_ADDR, 0u);
     W32(g_Pdc, PDC_GPU_ENABLE_PDC, 0x80000001u);
     W32(g_Rscc, RSCC_RSC_STATUS0_DRV0, 1u << 24);
@@ -1639,6 +1738,115 @@ static BOOLEAN BootPowerAndGmuLocked(PUCHAR fwBuf)
         return FALSE;
     }
 
+#ifdef ADRENO_TARGET_UKE
+    /* SM7675 / Adreno 732 dynamic CMD-DB HFI tables + ACD */
+    {
+        UKE_CMDDB_RAW_ENTRY gfxRaw, gmxcRaw, cxRaw, mxRaw, cn0Raw;
+        UKE_BCM_POLICY bcms[3];
+        ULONG gxLvls[10], mvLvls[3], gv[10], mv[3];
+        ULONG ddrWaitMask = 0u;
+        if (!UkeCmdDbLookupRaw(g_CmdDb, SZ_CMD_DB, "gfx.lvl", &gfxRaw) ||
+            !UkeCmdDbLookupRaw(g_CmdDb, SZ_CMD_DB, "cx.lvl", &cxRaw) ||
+            !UkeCmdDbLookupRaw(g_CmdDb, SZ_CMD_DB, "mx.lvl", &mxRaw) ||
+            !UkeCmdDbLookupRaw(g_CmdDb, SZ_CMD_DB, "CN0", &cn0Raw) || cn0Raw.Addr == 0u) {
+            LogPrint("hw: UKE CMD-DB ARC/CN0 lookup failed\n");
+            return FALSE;
+        }
+        if ((!UkeCmdDbLookupRaw(g_CmdDb, SZ_CMD_DB, "gmxc.lvl", &gmxcRaw) || gmxcRaw.AuxLen < 2u) &&
+            (!UkeCmdDbLookupRaw(g_CmdDb, SZ_CMD_DB, "mxc.lvl", &gmxcRaw) || gmxcRaw.AuxLen < 2u)) {
+            gmxcRaw = mxRaw;
+        }
+        for (ULONG i = 0; i < 10u; i++) gxLvls[i] = kUkeGpuOpps[i].Level;
+        for (ULONG i = 0; i < 3u; i++)  mvLvls[i] = kUkeGmuOppLvl[i];
+        if (!UkeComputeArcVotes(gxLvls, 10u, &gfxRaw, &gmxcRaw, gv) ||
+            !UkeComputeArcVotes(mvLvls, 3u, &cxRaw, &mxRaw, mv)) {
+            LogPrint("hw: UKE ARC vote compute failed\n");
+            return FALSE;
+        }
+        if (!UkeBuildBcmPolicy(g_CmdDb, SZ_CMD_DB, "SH0", 16u, 0u, 0u, 0u, &bcms[0]) ||
+            !UkeBuildBcmPolicy(g_CmdDb, SZ_CMD_DB, "MC0", 4u, 0u, 0u, 0u, &bcms[1]) ||
+            !UkeBuildBcmPolicy(g_CmdDb, SZ_CMD_DB, "ACV", 0u, 1u, 8u, 16500000u, &bcms[2])) {
+            LogPrint("hw: UKE CMD-DB BCM lookup failed\n");
+            return FALSE;
+        }
+        for (ULONG j = 0; j < 3u; j++) {
+            if (j + 1u == 3u || bcms[j].Vcd != bcms[j + 1u].Vcd) {
+                ddrWaitMask |= (1u << j);
+            }
+        }
+
+        RtlZeroMemory(hfiMsg, sizeof(hfiMsg));
+        hfiMsg[0] = 10u; hfiMsg[1] = 3u;
+        for (ULONG i = 0; i < 10u; i++) {
+            hfiMsg[2u + 3u * i] = gv[i];
+            hfiMsg[3u + 3u * i] = 0xFFFFFFFFu;
+            hfiMsg[4u + 3u * i] = (ULONG)(kUkeGpuOpps[i].Hz / 1000ULL);
+        }
+        for (ULONG i = 0; i < 3u; i++) {
+            hfiMsg[50u + 2u * i] = mv[i];
+            hfiMsg[51u + 2u * i] = (ULONG)(kUkeGmuOppHz[i] / 1000ULL);
+        }
+        if (!HfiSendWait(hfiVa, 1u, 4u, hfiMsg, 58u, "PERF_TBL")) return FALSE;
+
+        RtlZeroMemory(hfiMsg, sizeof(hfiMsg));
+        hfiMsg[0] = 7u; hfiMsg[1] = 1u; hfiMsg[2] = 3u;
+        hfiMsg[3] = 1u; hfiMsg[4] = ddrWaitMask;
+        hfiMsg[5] = cn0Raw.Addr;
+        hfiMsg[11] = 0x40000000u;
+        hfiMsg[17] = 0x60000001u;
+        for (ULONG j = 0; j < 3u; j++) hfiMsg[23u + j] = bcms[j].Address;
+        for (ULONG i = 0; i < 7u; i++) {
+            for (ULONG j = 0; j < 3u; j++) {
+                BOOLEAN commit = (j + 1u == 3u || bcms[j].Vcd != bcms[j + 1u].Vcd);
+                ULONG data = commit ? 0x40000000u : 0u;
+                if (kUkeBwKbps[i] != 0u) {
+                    data |= 0x20000000u;
+                    if (bcms[j].Fixed) {
+                        if (bcms[j].PerfModeKbps != 0u && kUkeBwKbps[i] >= bcms[j].PerfModeKbps) {
+                            data |= bcms[j].PerfMode;
+                        }
+                    } else {
+                        ULONGLONG peak = ((ULONGLONG)kUkeBwKbps[i] * bcms[j].Width) / bcms[j].BusWidth;
+                        peak = (peak * 1000ULL) / bcms[j].Unit;
+                        ULONG vote = (peak > 0x3FFFull) ? 0x3FFFu : (peak ? (ULONG)peak : 1u);
+                        data |= (vote << 14) | vote;
+                    }
+                }
+                hfiMsg[31u + 8u * i + j] = data;
+            }
+        }
+        if (!HfiSendWait(hfiVa, 2u, 3u, hfiMsg, 159u, "BW_TBL")) return FALSE;
+
+        RtlZeroMemory(hfiMsg, sizeof(hfiMsg));
+        hfiMsg[0] = 12u; hfiMsg[1] = 1u; hfiMsg[2] = 0u;
+        if (!HfiSendWait(hfiVa, 3u, 11u, hfiMsg, 3u, "ACD_ENABLE")) return FALSE;
+
+        RtlZeroMemory(hfiMsg, sizeof(hfiMsg));
+        hfiMsg[0] = 1u; hfiMsg[1] = 0x3FEu; hfiMsg[2] = 1u; hfiMsg[3] = 9u;
+        for (ULONG i = 1; i < 10u; i++) {
+            hfiMsg[4u + (i - 1u)] = kUkeGpuOpps[i].AcdVal;
+        }
+        if (!HfiSendWait(hfiVa, 4u, 7u, hfiMsg, 36u, "ACD_TABLE")) return FALSE;
+
+        hfiMsg[0] = 0u;
+        if (!HfiSendWait(hfiVa, 5u, 14u, hfiMsg, 1u, "CORE_START")) return FALSE;
+        if (!HfiSendWait(hfiVa, 6u, 10u, hfiMsg, 0u, "START")) return FALSE;
+        hfiMsg[0] = 1u; hfiMsg[1] = 1u; hfiMsg[2] = 1u;
+        if (!HfiSendWait(hfiVa, 7u, 30u, hfiMsg, 3u, "DCVS_VOTE")) return FALSE;
+        hfiMsg[0] = 1u; hfiMsg[1] = 9u; hfiMsg[2] = 6u;
+        if (!HfiSendWait(hfiVa, 8u, 30u, hfiMsg, 3u, "DCVS_VOTE_TURBO")) {
+            LogPrint("hw: DCVS_VOTE_TURBO(9,6) failed, keeping initial vote\n");
+        }
+        g_IfpcEnabled = FALSE;
+        g_HfiVa = hfiVa;
+        g_HfiSeq = 9u;
+        InterlockedExchange(&g_CurrentFState, 0);
+        InterlockedExchange64(&g_CurrentFreqHz, (LONGLONG)A740_MAX_FREQ_HZ);
+        LogPrint("hw: UKE GMU HFI/ACD ready gv1=%x gv9=%x sh0=%x mc0=%x acv=%x cn0=%x mask=%x PLL0 L=%x\n",
+                 gv[1], gv[9], bcms[0].Address, bcms[1].Address, bcms[2].Address, cn0Raw.Addr,
+                 ddrWaitMask, R32(g_Gpucc, GPUCC_PLL0_BASE + 0x04u));
+    }
+#else
     /* 5 HFI messages: PERF_TBL, BW_TBL, CORE_START, START, DCVS_VOTE */
     {
         static const ULONG kGv[10] = { 0u,3408385u,3408385u,3670530u,3932675u,4194820u,5243653u,8389382u,9438215u,12583944u };
@@ -1697,6 +1905,7 @@ static BOOLEAN BootPowerAndGmuLocked(PUCHAR fwBuf)
                  R32(g_Gpucc, GPUCC_PLL0_BASE + 0x08u),
                  g_IfpcEnabled ? 1u : 0u, A740_GMU_IFPC_HYST_1MS_TICKS);
     }
+#endif
 
     W32(g_Gmu, GMU_H2G_SET, 1u << 30);
     g_OobHeld = TRUE;
@@ -1779,7 +1988,7 @@ static BOOLEAN ProgramA740AndStartCpLocked(PUCHAR fwBuf)
     KgslW32(0x0E09u, 0xFFFFF000u); KgslW32(0x0E0Au, 0x0001FFFFu);
     KgslW32(0x0E07u, 0xFFFFF000u); KgslW32(0x0E08u, 0x0001FFFFu);
     KgslW32(0x0E0Bu, 0x01000000u); KgslW32(0x0E0Cu, 0u);
-    KgslW32(0x0E0Du, 0x012FFFFFu); KgslW32(0x0E0Eu, 0u);
+    KgslW32(0x0E0Du, (ULONG)(A740_GMEM_BASE + A740_GMEM_SIZE - 1ULL)); KgslW32(0x0E0Eu, 0u);
     KgslW32(0x0E17u, 0x00800000u); KgslW32(0x098Du, 1u);
     KgslW32(0x0500u, 1u);          KgslW32(0x001Fu, 0x40CFFFFFu); /* Mainline A740 REG_A6XX_RBBM_INTERFACE_HANG_INT_CNTL: (1<<30)|0xcfffff */
     KgslW32(0x0E19u, 0x00000081u); KgslW32(0x0E3Cu, 0x0006690Eu);
@@ -1907,6 +2116,15 @@ static BOOLEAN ProgramA740AndStartCpLocked(PUCHAR fwBuf)
     }
 
     if (KgslR32(0xF400u) != 0u) {
+#ifdef ADRENO_TARGET_UKE
+        if (!ReadFwPair(L"\\??\\C:\\Windows\\System32\\drivers\\adreno732\\gen71100_zap.mbn",
+                        L"\\??\\C:\\Users\\Public\\gen71100_zap.mbn",
+                        fwBuf, 131072u, &zapLen) || zapLen < 52u ||
+            fwBuf[0] != 0x7F || fwBuf[1] != 'E' || fwBuf[2] != 'L' || fwBuf[3] != 'F') {
+            LogPrint("hw: invalid/missing gen71100_zap.mbn\n");
+            return FALSE;
+        }
+#else
         if (!ReadFwPair(L"\\??\\C:\\Windows\\System32\\drivers\\adreno740\\a740_zap.mbn",
                         L"\\??\\C:\\Users\\Public\\a740_zap.mbn",
                         fwBuf, 131072u, &zapLen) || zapLen < 52u ||
@@ -1914,6 +2132,7 @@ static BOOLEAN ProgramA740AndStartCpLocked(PUCHAR fwBuf)
             LogPrint("hw: invalid/missing a740_zap.mbn\n");
             return FALSE;
         }
+#endif
         ULONG phoff = Le32(fwBuf + 28), phent = Le16(fwBuf + 42), phnum = Le16(fwBuf + 44);
         ULONG hashIdx = 0;
         if (phent != 32u || phnum < 2u || phnum > 16u || (ULONGLONG)phoff + phnum * 32ULL > zapLen) return FALSE;
@@ -2303,9 +2522,13 @@ static BOOLEAN DisableCb0Locked(VOID)
         return g_Cb0SafeFree;
     }
     W32(g_Smmu, 0x0C00u, 0x00020000u);
+#ifndef ADRENO_TARGET_UKE
     W32(g_Smmu, 0x0C04u, 0x00020000u);
+#endif
     W32(g_Smmu, 0x0800u, 0u);
+#ifndef ADRENO_TARGET_UKE
     W32(g_Smmu, 0x0804u, 0u);
+#endif
     W32(g_Smmu, CB0_OFF + 0x000u, 0u);
     W32(g_Smmu, CB0_OFF + 0x618u, 0u);
     W32(g_Smmu, CB0_OFF + 0x7F0u, 0xFFFFFFFFu);
@@ -2481,9 +2704,14 @@ static BOOLEAN ProgramCb0Locked(BOOLEAN SplitMode)
     ULONGLONG ttbr0 = g_DefaultAs->L1Pa | ((ULONGLONG)A740_ASID_KERNEL_CB0 << 48);
     ULONGLONG ttbr1 = SplitMode ? (g_Cb0KernL1Pa | ((ULONGLONG)A740_ASID_KERNEL_CB0 << 48))
                                 : ((ULONGLONG)A740_ASID_KERNEL_CB0 << 48);
+#ifdef ADRENO_TARGET_UKE
+    ULONG actlr = 0x0000032Bu;
+#else
     ULONG actlr = 0x00000301u;
+#endif
 
     g_PrrHwActive = FALSE;
+#ifndef ADRENO_TARGET_UKE
     if (g_PrrPagePa != 0ULL) {
         W32(g_Smmu, ARM_SMMU_GFX_PRR_CFG_LADDR, (ULONG)(g_PrrPagePa & 0xFFFFFFFFULL));
         W32(g_Smmu, ARM_SMMU_GFX_PRR_CFG_UADDR, (ULONG)(g_PrrPagePa >> 32));
@@ -2496,8 +2724,14 @@ static BOOLEAN ProgramCb0Locked(BOOLEAN SplitMode)
         LogPrint("hw: SMMU PRR page=0x%llx hwActive=%u cfg=%08x:%08x actlr=0x%08x\n",
                  g_PrrPagePa, g_PrrHwActive ? 1u : 0u, prrHi, prrLo, actlr);
     }
+#else
+    LogPrint("hw: SMMU PRR skipped on uke (RO zero-page mode)\n");
+#endif
 
-    W32(g_Smmu, 0x0C00u, 0x00020000u); W32(g_Smmu, 0x0C04u, 0x00020000u);
+    W32(g_Smmu, 0x0C00u, 0x00020000u);
+#ifndef ADRENO_TARGET_UKE
+    W32(g_Smmu, 0x0C04u, 0x00020000u);
+#endif
     W32(g_Smmu, CB0_OFF + 0x000u, 0u);
     W32(g_Smmu, CB0_OFF + 0x004u, actlr);
     W32(g_Smmu, 0x1800u, 1u); W32(g_Smmu, 0x1000u, 0x0001F300u);
@@ -2513,7 +2747,9 @@ static BOOLEAN ProgramCb0Locked(BOOLEAN SplitMode)
     if (!PollBit0Clear(g_Smmu, CB0_OFF + 0x7F4u, 1000u)) return FALSE;
     W32(g_Smmu, CB0_OFF + 0x000u, 0x00001167u);
     W32(g_Smmu, 0x0C00u, 0u); W32(g_Smmu, 0x0800u, 0x80000000u);
+#ifndef ADRENO_TARGET_UKE
     W32(g_Smmu, 0x0C04u, 0u); W32(g_Smmu, 0x0804u, 0x80000001u);
+#endif
     g_Cb0Active = TRUE;
     g_ActiveTtbr0Pa = g_DefaultAs->L1Pa;
     g_ActiveAsid = A740_ASID_KERNEL_CB0;
@@ -2538,12 +2774,21 @@ static BOOLEAN HwStartLocked(VOID)
 
     if (!BootPowerAndGmuLocked(fwBuf)) goto fail;
 
+#ifdef ADRENO_TARGET_UKE
+    if (!ReadFwPair(L"\\??\\C:\\Windows\\System32\\drivers\\adreno732\\gen71100_sqe.fw",
+                    L"\\??\\C:\\Users\\Public\\gen71100_sqe.fw",
+                    fwBuf, 131072u, &sqeLen) || sqeLen < 8u || (sqeLen - 4u) > 0x13000u) {
+        LogPrint("hw: missing/invalid gen71100_sqe.fw\n");
+        goto fail;
+    }
+#else
     if (!ReadFwPair(L"\\??\\C:\\Windows\\System32\\drivers\\adreno740\\a740_sqe.fw",
                     L"\\??\\C:\\Users\\Public\\a740_sqe.fw",
                     fwBuf, 131072u, &sqeLen) || sqeLen < 8u || (sqeLen - 4u) > 0x13000u) {
         LogPrint("hw: missing/invalid a740_sqe.fw\n");
         goto fail;
     }
+#endif
     sqePayload = sqeLen - 4u;
 
     g_SqePoolVa     = AllocContig36(SQE_POOL_PAGES * PAGE_SIZE, &g_SqePoolPa);
@@ -2575,6 +2820,9 @@ static BOOLEAN HwStartLocked(VOID)
     g_PostambleVa = g_SysPoolVa + (35u * PAGE_SIZE) / 4u;
 
     /* Allocate 4 x 4192 KiB (1048 pages each) real hardware preemption records (non-contiguous MDLs) */
+#ifdef ADRENO_TARGET_UKE
+    BOOLEAN preemptAllocOk = FALSE;
+#else
     BOOLEAN preemptAllocOk = TRUE;
     for (ULONG r = 0; r < A740_NR_RINGS; r++) {
         PHYSICAL_ADDRESS lo = { 0 }, hi, skip = { 0 };
@@ -2593,6 +2841,7 @@ static BOOLEAN HwStartLocked(VOID)
         }
         RtlZeroMemory(g_PreemptRecVa[r], A740_PREEMPT_RECORD_SIZE);
     }
+#endif
 
     /* Mainline arm-smmu-qcom.c: try Split TTBR1 (kernel global) + TTBR0 (per-process) first */
     g_SplitPagetables = TRUE;
@@ -2695,9 +2944,10 @@ static BOOLEAN HwStartLocked(VOID)
         ULONGLONG gRouter = 0ULL;
         HwReadGicSpiState(A740_GIC_INTID_GPU, &g300En, &g300P, &g300A);
         HwReadGicSpiDetail(A740_GIC_INTID_GPU, &gCtlr, &gGrp, &gPrio, &gCfg, &gRouter);
-        LogPrint("hw: Adreno 740 READY (CHIP_ID=%llx CB0(%s)+CB2+GMU+SQE+ZAP hw_rings=%u preempt=4x4192KB prr=%u ifpc=%u gic300=%u/%u/%u ctlr=0x%x grp=%u prio=0x%02x cfg=%u router=0x%llx)\n",
-                 A740_CHIP_ID, g_SplitPagetables ? "split-TTBR0/TTBR1" : "legacy-TTBR0",
-                 g_ActiveRings, g_PrrHwActive ? 1u : 0u, g_IfpcEnabled ? 1u : 0u,
+        LogPrint("hw: Adreno %llu READY (CHIP_ID=%llx CB0(%s)+CB2+GMU+SQE+ZAP hw_rings=%u preempt=%s prr=%u ifpc=%u gic300=%u/%u/%u ctlr=0x%x grp=%u prio=0x%02x cfg=%u router=0x%llx)\n",
+                 A740_GPU_ID, A740_CHIP_ID, g_SplitPagetables ? "split-TTBR0/TTBR1" : "legacy-TTBR0",
+                 g_ActiveRings, (g_ActiveRings > 1u) ? "on" : "off",
+                 g_PrrHwActive ? 1u : 0u, g_IfpcEnabled ? 1u : 0u,
                  g300En, g300P, g300A, gCtlr, gGrp, gPrio, gCfg, gRouter);
     }
 
@@ -3220,6 +3470,7 @@ ULONGLONG HwReadGpuBusyCycles(VOID)
 BOOLEAN HwStart(VOID)
 {
     BOOLEAN ok;
+    if (g_DisableHw3D) return FALSE;
     if (g_HwReady) return TRUE;
     KeWaitForSingleObject(&g_HwLock, Executive, KernelMode, FALSE, NULL);
     ok = HwStartLocked();
@@ -3790,6 +4041,16 @@ BOOLEAN HwWaitFence(ULONG Fence, ULONG TimeoutMs)
 #define A740_GPU_TRIP0_HYST_MC        1000
 #define A740_THERMAL_NO_TARGET        (-1)
 
+#ifdef ADRENO_TARGET_UKE
+static const ULONG     g_Sm8550GpuOppLvl[A740_ACTIVE_OPP_COUNT] = { 1u, 2u, 3u, 4u, 5u, 6u, 7u, 8u, 9u };
+static const ULONG     g_Sm8550GpuBwLvl[A740_ACTIVE_OPP_COUNT]  = { 1u, 2u, 3u, 4u, 4u, 4u, 5u, 6u, 6u };
+static const ULONGLONG g_Sm8550GpuOppHz[A740_ACTIVE_OPP_COUNT]  = {
+    255000000ULL, 353000000ULL, 500000000ULL, 633000000ULL, 684000000ULL,
+    736000000ULL, 835000000ULL, 900000000ULL, 950000000ULL
+};
+#define A740_TZ_COUNT         UKE_TSENS_GPU_COUNT
+#define A740_TSENS_REG_OFF(z) (0x00A0u + (UKE_TSENS_GPU_FIRST_CH + (z)) * 4u)
+#else
 static const ULONG     g_Sm8550GpuOppLvl[8] = { 2u, 3u, 4u, 5u, 6u, 7u, 8u, 9u };
 /* Keep active DDR bandwidth >= level 3 (6.07 GB/s, ACV=0) so 3048x2032@120Hz compositing never bandwidth-starves;
  * truly idle GPU still drops to 124.8 MHz / bw=1 after A740_INACTIVE_PERIOD_MS! */
@@ -3798,15 +4059,18 @@ static const ULONGLONG g_Sm8550GpuOppHz[8]  = {
     220000000ULL, 295000000ULL, 348000000ULL, 401000000ULL,
     475000000ULL, 550000000ULL, 615000000ULL, 680000000ULL
 };
+#define A740_TZ_COUNT         8u
+#define A740_TSENS_REG_OFF(z) (0x00A0u + ((z) + 1u) * 4u)
+#endif
 
 typedef struct _A740_GPU_TZ {
     LONG    PrevMc;
     BOOLEAN Init;
     BOOLEAN Trip0Active;
-    LONG    Target; /* -1 = THERMAL_NO_TARGET, 0..7 = cooling state */
+    LONG    Target; /* -1 = THERMAL_NO_TARGET, 0..max = cooling state */
 } A740_GPU_TZ;
 
-static ULONG       g_DcvsOppIdx = 7u; /* initial_freq = gpu->fast_rate (680 MHz) */
+static ULONG       g_DcvsOppIdx = (A740_ACTIVE_OPP_COUNT - 1u); /* initial_freq = gpu->fast_rate */
 static ULONG       g_IdleSavedOppIdx = 0u;
 static BOOLEAN     g_GpuInactive = FALSE;
 static ULONGLONG   g_DcvsLastBusy = 0;
@@ -3817,13 +4081,13 @@ static ULONGLONG   g_BoostMinHz = 0;
 static LONGLONG    g_BoostEndQpc = 0;
 static ULONG       g_DcvsVotes = 0;
 static ULONG       g_IdleDrops = 0;
-static ULONG       g_GpuCoolState = 0; /* aggregated max across gpuss-0..7-thermal (0..7) */
+static ULONG       g_GpuCoolState = 0; /* aggregated max across gpuss thermal zones */
 static A740_GPU_TZ g_GpuTz[8];
 
 static VOID HwDcvsResetStateLocked(VOID)
 {
     LARGE_INTEGER now = KeQueryPerformanceCounter(NULL);
-    g_DcvsOppIdx = 7u;
+    g_DcvsOppIdx = (A740_ACTIVE_OPP_COUNT - 1u);
     g_IdleSavedOppIdx = 0u;
     g_GpuInactive = FALSE;
     g_DcvsLastBusy = HwReadGpuBusyCycles();
@@ -3856,7 +4120,7 @@ static BOOLEAN HwDcvsSendVoteLocked(ULONG GpuLvl, ULONG BwLvl, ULONGLONG FreqHz,
 static ULONG HwFreqToOppIdx(ULONGLONG DesiredHz, ULONG MaxAllowedOpp)
 {
     ULONG idx = 0u;
-    for (ULONG i = 0u; i < 8u; i++) {
+    for (ULONG i = 0u; i < A740_ACTIVE_OPP_COUNT; i++) {
         idx = i;
         if (g_Sm8550GpuOppHz[i] >= DesiredHz) {
             break;
@@ -3868,7 +4132,7 @@ static ULONG HwFreqToOppIdx(ULONGLONG DesiredHz, ULONG MaxAllowedOpp)
     return idx;
 }
 
-/* Exact mainline sm8550.dtsi gpuss-0..7-thermal (TSENS2 sensors 1..8) + gov_step_wise.c */
+/* Mainline gpuss thermal zones + gov_step_wise.c */
 static BOOLEAN HwUpdateGpuThermalLocked(PLONG OutPeakMc)
 {
     LONG peak = 20000;
@@ -3880,8 +4144,8 @@ static BOOLEAN HwUpdateGpuThermalLocked(PLONG OutPeakMc)
         return FALSE;
     }
 
-    for (ULONG z = 0u; z < 8u; z++) {
-        ULONG r = R32(g_Tsens2, 0x00A0u + (z + 1u) * 4u);
+    for (ULONG z = 0u; z < A740_TZ_COUNT; z++) {
+        ULONG r = R32(g_Tsens2, A740_TSENS_REG_OFF(z));
         LONG cur = 0;
         BOOLEAN valid = FALSE;
         if ((r & (1u << 21)) != 0u) {
@@ -3912,17 +4176,18 @@ static BOOLEAN HwUpdateGpuThermalLocked(PLONG OutPeakMc)
 
         /* Exact gov_step_wise.c get_target_state() */
         LONG curState = (LONG)g_GpuCoolState;
+        LONG maxState = (LONG)(A740_ACTIVE_OPP_COUNT - 1u);
         LONG trend = (cur > prev) ? 1 : ((cur < prev) ? -1 : 0);
         if (!tz->Init) {
-            tz->Target = tz->Trip0Active ? ((curState + 1 > 7) ? 7 : (curState + 1)) : A740_THERMAL_NO_TARGET;
+            tz->Target = tz->Trip0Active ? ((curState + 1 > maxState) ? maxState : (curState + 1)) : A740_THERMAL_NO_TARGET;
             tz->Init = TRUE;
         } else if (tz->Trip0Active) {
             if (trend > 0) {
-                tz->Target = (curState + 1 > 7) ? 7 : (curState + 1);
+                tz->Target = (curState + 1 > maxState) ? maxState : (curState + 1);
             } else if (trend < 0) {
                 LONG nextSt = curState - 1;
                 if (nextSt < 1) nextSt = 1;
-                if (nextSt > 7) nextSt = 7;
+                if (nextSt > maxState) nextSt = maxState;
                 tz->Target = nextSt;
             }
         } else if (trend < 0) {
@@ -3942,7 +4207,7 @@ static BOOLEAN HwUpdateGpuThermalLocked(PLONG OutPeakMc)
     return passiveActive;
 }
 
-/* Mainline msm_devfreq_active() + msm_devfreq_boost(gpu, 2) on wake from 66 ms idle */
+/* Mainline msm_devfreq_active() + msm_devfreq_boost(gpu, 2) on wake from idle */
 static VOID HwDcvsOnSubmitLocked(VOID)
 {
     LARGE_INTEGER freq = { 0 }, now = KeQueryPerformanceCounter(&freq);
@@ -3952,9 +4217,10 @@ static VOID HwDcvsOnSubmitLocked(VOID)
     }
 
     g_GpuInactive = FALSE;
-    ULONG maxAllowedOpp = (g_GpuCoolState < 7u) ? (7u - g_GpuCoolState) : 0u;
+    ULONG maxOpp = A740_ACTIVE_OPP_COUNT - 1u;
+    ULONG maxAllowedOpp = (g_GpuCoolState < maxOpp) ? (maxOpp - g_GpuCoolState) : 0u;
     ULONG targetIdx = (g_IdleSavedOppIdx <= maxAllowedOpp) ? g_IdleSavedOppIdx : maxAllowedOpp;
-    /* Always apply 60 ms wake boost (>= 348 MHz opp 2) when waking from 124 MHz idle so
+    /* Always apply 60 ms wake boost (>= opp 2) when waking from idle so
      * 120 Hz UI touch/scroll animations never drop their first 1-3 frames waiting for devfreq. */
     g_BoostMinHz = g_Sm8550GpuOppHz[targetIdx] * 2ULL;
     if (g_BoostMinHz < g_Sm8550GpuOppHz[2]) {
@@ -3971,7 +4237,7 @@ static VOID HwDcvsOnSubmitLocked(VOID)
     g_DcvsLastBusy = HwReadGpuBusyCycles();
 }
 
-/* Periodic mainline devfreq simple_ondemand (50 ms) + gpuss thermal (10 ms passive) + 66 ms inactive */
+/* Periodic mainline devfreq simple_ondemand (50 ms) + gpuss thermal (10 ms passive) + inactive drop */
 static BOOLEAN HwDcvsTickLocked(VOID)
 {
     LARGE_INTEGER freq = { 0 }, now;
@@ -3992,9 +4258,10 @@ static BOOLEAN HwDcvsTickLocked(VOID)
         return passiveActive;
     }
 
-    ULONG maxAllowedOpp = (g_GpuCoolState < 7u) ? (7u - g_GpuCoolState) : 0u;
+    ULONG maxOpp = A740_ACTIVE_OPP_COUNT - 1u;
+    ULONG maxAllowedOpp = (g_GpuCoolState < maxOpp) ? (maxOpp - g_GpuCoolState) : 0u;
 
-    /* Mainline DRM_MSM_INACTIVE_PERIOD (66 ms): drop to 124.8 MHz / bw=1 (ACV=0) when GPU idle */
+    /* Idle drop to minimum frequency / bw=1 (ACV=0) when GPU idle */
     if (!g_GpuInactive) {
         ULONG lastF = HwLastSubmittedFence();
         if (HwIsFenceDone(lastF) && g_LastSubmitQpc > 0 && now.QuadPart > g_LastSubmitQpc) {
@@ -4002,11 +4269,15 @@ static BOOLEAN HwDcvsTickLocked(VOID)
             if (idleUs >= ((ULONGLONG)A740_INACTIVE_PERIOD_MS * 1000ULL)) {
                 g_IdleSavedOppIdx = g_DcvsOppIdx;
                 g_IdleStartQpc = now.QuadPart;
+#ifdef ADRENO_TARGET_UKE
+                if (HwDcvsSendVoteLocked(1u, 1u, 255000000ULL, "DCVS_IDLE")) {
+#else
                 if (HwDcvsSendVoteLocked(1u, 1u, 124800000ULL, "DCVS_IDLE")) {
+#endif
                     g_GpuInactive = TRUE;
                     g_IdleDrops++;
                     if (g_IdleDrops <= 8u || (g_IdleDrops % 64u) == 0u) {
-                        LogPrint("hw: GPU inactive (%llums) -> 124MHz bw=1 Tgpu=%dC cool=%u drops=%u\n",
+                        LogPrint("hw: GPU inactive (%llums) -> idle bw=1 Tgpu=%dC cool=%u drops=%u\n",
                                  idleUs / 1000ULL, (int)(peakMc / 1000), g_GpuCoolState, g_IdleDrops);
                     }
                 }
@@ -4051,7 +4322,7 @@ static BOOLEAN HwDcvsTickLocked(VOID)
 
     /* Exact mainline drivers/devfreq/governor_simpleondemand.c:57-83 (upthreshold=50, downdiff=10) */
     if (busyUs * 100ULL > elapsedUs * A740_DFSO_UPTHRESHOLD) {
-        desiredHz = g_Sm8550GpuOppHz[7];
+        desiredHz = g_Sm8550GpuOppHz[maxOpp];
     } else if (busyUs * 100ULL > elapsedUs * (A740_DFSO_UPTHRESHOLD - A740_DFSO_DOWNDIFFERENTIAL)) {
         desiredHz = curHz;
     } else {
@@ -4855,15 +5126,14 @@ VOID TgFreeContiguousPages(PMDL Mdl, PVOID KernelVa, SIZE_T Size, ULONGLONG Iova
 
 ULONG HwReadTsens(VOID)
 {
-    /* Poll TSENS2 sensor 1 (gpuss-0) or sensor 5 (gpuss-4) */
     if (g_Tsens2 == NULL) return 0;
 
-    /* We only mapped TM (0x0C273000), skip reading SROT (0x0C224000) CTRL to avoid faults.
-     * TSENS is definitely initialized and enabled by XBL/Linux. */
-
     for (ULONG i = 0; i < 25; i++) {
-        /* TSENS_TM_SN_STATUS for sensor 5 (gpuss-4) in TSENS2 (0x0C273000) */
+#ifdef ADRENO_TARGET_UKE
+        ULONG status = R32(g_Tsens2, 0x0A0u + UKE_TSENS_GPU_FIRST_CH * 4u);
+#else
         ULONG status = R32(g_Tsens2, 0x0A0u + 5u * 4u);
+#endif
         if (status != 0xFFFFFFFFU && (status & (1u << 21))) {
             LONG raw = (LONG)(status & 0xFFFu);
             if (raw & 0x800) raw |= ~0xFFF;

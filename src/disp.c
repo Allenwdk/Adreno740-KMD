@@ -11,9 +11,15 @@
 #include "dp.h"
 
 #include "../mdp_scanout.h"
+#ifdef ADRENO_TARGET_UKE
+#define SHENG_FB_PA_DEFAULT   0xE3940000ULL
+#define SHENG_FB_WIDTH        3200u
+#define SHENG_FB_HEIGHT       2136u
+#else
 #define SHENG_FB_PA_DEFAULT   0xB8000000ULL
 #define SHENG_FB_WIDTH        3048u
 #define SHENG_FB_HEIGHT       2032u
+#endif
 #define SHENG_FB_PITCH        (SHENG_FB_WIDTH * 4u)
 
 #define SHENG_PA_DISP_CC      0x0AF00000ULL
@@ -452,6 +458,12 @@ static BOOLEAN ShengI2cWriteReg(volatile UCHAR *Se, UCHAR Addr, UCHAR Reg, UCHAR
 
 static BOOLEAN DispHwSetDbv(USHORT Dbv)
 {
+#ifdef ADRENO_TARGET_UKE
+    /* On uke (Xiaomi Pad 7), uke-backlight (ACPI\UKEL0001) owns dual KTZ8866 I2C backlight.
+     * Never touch raw QUP I2C registers from the GPU KMD. */
+    UNREFERENCED_PARAMETER(Dbv);
+    return TRUE;
+#else
     /* Xiaomi Pad 6S Pro (sheng) dual KTZ8866A/B backlight ICs:
      *   - KTZ8866A @ 0x11 on i2c1     (QUP1 SE1, 0x00A84000)
      *   - KTZ8866B @ 0x11 on i2c_hub2 (QUP0 SE2, 0x00988000)
@@ -519,6 +531,7 @@ static BOOLEAN DispHwSetDbv(USHORT Dbv)
     LogPrint("disp: sheng KTZ8866 backlight level=%u blEn=0x%02x ok=%u stA=0x%x stB=0x%x\n",
              level, (ULONG)blEn, ok ? 1u : 0u, stChip[0], stChip[1]);
     return ok;
+#endif
 }
 
 static KSTART_ROUTINE DispBrightThread;
@@ -755,6 +768,7 @@ NTSTATUS DispStart(PDXGKRNL_INTERFACE Dxgk)
     }
     g_ShadowVa = (PUCHAR)ExAllocatePool2(POOL_FLAG_NON_PAGED, g_FbBytes, A740_POOL_TAG);
     g_ShadowDirty = TRUE;
+#ifndef ADRENO_TARGET_UKE
     {
         PHYSICAL_ADDRESS mdpPa, ccPa;
         mdpPa.QuadPart = (LONGLONG)MDP_BASE_PA;
@@ -858,13 +872,25 @@ NTSTATUS DispStart(PDXGKRNL_INTERFACE Dxgk)
         LogPrint("disp: sheng zero-copy MDP direct scanout mapped mdp=%p cc=%p verified=%u\n",
                  g_MdpVa, g_DispCcVa, g_ZeroCopyHwVerified ? 1u : 0u);
     }
+#else
+    g_MdpVa = NULL;
+    g_DispCcVa = NULL;
+    g_ZeroCopyHwVerified = FALSE;
+    g_IntfTimingValid = FALSE;
+    LogPrint("disp: uke GOP shadow-FB scanout mode (%ux%u @ pa=0x%llx)\n",
+             g_PostInfo.Width, g_PostInfo.Height, (ULONGLONG)g_PostInfo.PhysicAddress.QuadPart);
+#endif
 
     g_FlipAlloc = NULL;
     g_FlipAddr.QuadPart = 0;
     g_MpoActive = 0;
     g_MpoPlaneCount = 0;
     g_VsyncEnabled = 0;
+#ifdef ADRENO_TARGET_UKE
+    g_TargetHz = 60;
+#else
     g_TargetHz = 120;
+#endif
     g_HwPanelHz = 0;
     g_ScanCount = 0;
     g_ScanWinCount = 0;
@@ -912,6 +938,7 @@ NTSTATUS DispStart(PDXGKRNL_INTERFACE Dxgk)
         }
     }
 
+#ifndef ADRENO_TARGET_UKE
     {
         HANDLE th = NULL;
         KeInitializeEvent(&g_BrightKick, SynchronizationEvent, FALSE);
@@ -928,6 +955,9 @@ NTSTATUS DispStart(PDXGKRNL_INTERFACE Dxgk)
 
     g_HwPanelHz = 120u;
     DpInitAndProbe();
+#else
+    g_HwPanelHz = 60u;
+#endif
 
     InterlockedExchange(&g_DispLowPower, 0);
     if (g_DispPowerCbReg == NULL) {
@@ -956,7 +986,9 @@ VOID DispStop(VOID)
         (void)PoUnregisterPowerSettingCallback(g_DispPowerCbReg);
         g_DispPowerCbReg = NULL;
     }
+#ifndef ADRENO_TARGET_UKE
     DpStop();
+#endif
     KeAcquireSpinLock(&g_VsyncLock, &irql);
     g_DispStarted = FALSE;
     InterlockedExchange(&g_VsyncEnabled, 0);
@@ -1947,6 +1979,10 @@ static UINT QueryVidPnHz(PDXGKRNL_INTERFACE Dxgk, D3DKMDT_HVIDPN VidPn)
  */
 static VOID DispHwSetRefreshHz(UINT Hz)
 {
+#ifdef ADRENO_TARGET_UKE
+    UNREFERENCED_PARAMETER(Hz);
+    return;
+#else
     static const ULONG kIntfOff[2] = { DPU_INTF1_OFFSET, DPU_INTF2_OFFSET }; /* SM8550 DPU9.0 INTF_1 / INTF_2 (DSI0/DSI1) */
     ULONG activeCnt = 0;
     ULONG newVtotal = (Hz == 60u) ? 4396u : 2198u;
@@ -1976,6 +2012,7 @@ static VOID DispHwSetRefreshHz(UINT Hz)
         LogPrint("disp: HW seamless refresh switch -> %u Hz (vtotal=%u intf_updated=%u ctl=0x%x)\n",
                  Hz, newVtotal, activeCnt, g_ActiveCtlOff);
     }
+#endif
 }
 
 NTSTATUS DispCommitVidPn(PDXGKRNL_INTERFACE Dxgk, const DXGKARG_COMMITVIDPN *A)
@@ -1989,6 +2026,9 @@ NTSTATUS DispCommitVidPn(PDXGKRNL_INTERFACE Dxgk, const DXGKARG_COMMITVIDPN *A)
     LogPrint("disp: CommitVidPn src=%u prim=%p pwr=(%u,%u) hz=%u\n",
              A->AffectedVidPnSourceId, A->hPrimaryAllocation,
              A->Flags.PathPowerTransition, A->Flags.PathPoweredOff, hz);
+#ifdef ADRENO_TARGET_UKE
+    LogFlush();
+#endif
     if (hz == 60u || hz == 120u) {
         LONG prev = InterlockedExchange(&g_TargetHz, (LONG)hz);
         if (prev != (LONG)hz && InterlockedCompareExchange(&g_VsyncEnabled, 0, 0) != 0) {
@@ -2092,7 +2132,11 @@ static NTSTATUS AddTargetModes(const DXGK_VIDPN_INTERFACE *VidPnIf, D3DKMDT_HVID
     const DXGK_VIDPNTARGETMODESET_INTERFACE *setIf = NULL;
     const D3DKMDT_VIDPN_TARGET_MODE *pinned = NULL;
     NTSTATUS st;
+#ifdef ADRENO_TARGET_UKE
+    static const UINT kHz[2] = { 60u, 120u };
+#else
     static const UINT kHz[2] = { 120u, 60u };
+#endif
     ULONG i;
 
     st = VidPnIf->pfnAcquireTargetModeSet(VidPn, TgtId, &hSet, &setIf);
@@ -2223,7 +2267,11 @@ NTSTATUS DispEnumCofuncModality(PDXGKRNL_INTERFACE Dxgk, const DXGKARG_ENUMVIDPN
 NTSTATUS DispRecommendMonitorModes(const DXGKARG_RECOMMENDMONITORMODES *A)
 {
     const DXGK_MONITORSOURCEMODESET_INTERFACE *ifm;
+#ifdef ADRENO_TARGET_UKE
+    static const UINT kHz[2] = { 60u, 120u };
+#else
     static const UINT kHz[2] = { 120u, 60u };
+#endif
     ULONG i;
     NTSTATUS st;
 
@@ -2256,6 +2304,23 @@ NTSTATUS DispRecommendMonitorModes(const DXGKARG_RECOMMENDMONITORMODES *A)
 
 NTSTATUS DispQueryChildRelations(PDXGK_CHILD_DESCRIPTOR Rel, ULONG Size)
 {
+#ifdef ADRENO_TARGET_UKE
+    LogPrint("disp: QueryChildRelations rel=%p size=%u (need=%u)\n",
+             Rel, Size, (ULONG)(2 * sizeof(DXGK_CHILD_DESCRIPTOR)));
+    if (Rel == NULL || Size < 2 * sizeof(DXGK_CHILD_DESCRIPTOR)) {
+        return STATUS_BUFFER_TOO_SMALL;
+    }
+    RtlZeroMemory(Rel, Size);
+    /* Child 0: Internal 11.2" Panel (3200x2136 @ 60/120Hz) */
+    Rel[0].ChildDeviceType = TypeVideoOutput;
+    Rel[0].ChildCapabilities.Type.VideoOutput.InterfaceTechnology = D3DKMDT_VOT_INTERNAL;
+    Rel[0].ChildCapabilities.Type.VideoOutput.MonitorOrientationAwareness = D3DKMDT_MOA_NONE;
+    Rel[0].ChildCapabilities.Type.VideoOutput.SupportsSdtvModes = FALSE;
+    Rel[0].ChildCapabilities.HpdAwareness = HpdAwarenessAlwaysConnected;
+    Rel[0].AcpiUid = 0;
+    Rel[0].ChildUid = 0;
+    return STATUS_SUCCESS;
+#else
     LogPrint("disp: QueryChildRelations rel=%p size=%u (need=%u)\n",
              Rel, Size, (ULONG)(3 * sizeof(DXGK_CHILD_DESCRIPTOR)));
     if (Rel == NULL || Size < 3 * sizeof(DXGK_CHILD_DESCRIPTOR)) {
@@ -2280,6 +2345,7 @@ NTSTATUS DispQueryChildRelations(PDXGK_CHILD_DESCRIPTOR Rel, ULONG Size)
     Rel[1].AcpiUid = 1;
     Rel[1].ChildUid = 1;
     return STATUS_SUCCESS;
+#endif
 }
 
 NTSTATUS DispQueryChildStatus(PDXGK_CHILD_STATUS St)
@@ -2288,12 +2354,22 @@ NTSTATUS DispQueryChildStatus(PDXGK_CHILD_STATUS St)
         return STATUS_INVALID_PARAMETER;
     }
     LogPrint("disp: QueryChildStatus uid=%u type=%u\n", St->ChildUid, St->Type);
+#ifdef ADRENO_TARGET_UKE
+    if (St->ChildUid > 0u) {
+        return STATUS_INVALID_PARAMETER;
+    }
+#else
     if (St->ChildUid > 1u) {
         return STATUS_INVALID_PARAMETER;
     }
+#endif
     switch (St->Type) {
     case StatusConnection:
+#ifdef ADRENO_TARGET_UKE
+        St->HotPlug.Connected = TRUE;
+#else
         St->HotPlug.Connected = (St->ChildUid == 0u) ? TRUE : DpIsConnected();
+#endif
         return STATUS_SUCCESS;
     case StatusRotation:
         St->Rotation.Angle = 0;
@@ -2306,7 +2382,7 @@ NTSTATUS DispQueryChildStatus(PDXGK_CHILD_STATUS St)
     }
 }
 
-/* Synthesize valid 128-byte EDID 1.3 for Xiaomi Pad 6S Pro 12.4" (3048x2032 @ 120 Hz) or live DP EDID */
+/* Synthesize valid 128-byte EDID 1.3 for internal panel or live DP EDID */
 NTSTATUS DispQueryDeviceDescriptor(ULONG Uid, PDXGK_DEVICE_DESCRIPTOR Desc)
 {
     UCHAR edid[128];
@@ -2314,6 +2390,11 @@ NTSTATUS DispQueryDeviceDescriptor(ULONG Uid, PDXGK_DEVICE_DESCRIPTOR Desc)
 
     LogPrint("disp: QueryDeviceDescriptor uid=%u off=%u len=%u\n",
              Uid, Desc ? Desc->DescriptorOffset : 0, Desc ? Desc->DescriptorLength : 0);
+#ifdef ADRENO_TARGET_UKE
+    if (Uid > 0u || Desc == NULL) {
+        return STATUS_INVALID_PARAMETER;
+    }
+#else
     if (Uid > 1u || Desc == NULL) {
         return STATUS_INVALID_PARAMETER;
     }
@@ -2337,6 +2418,7 @@ NTSTATUS DispQueryDeviceDescriptor(ULONG Uid, PDXGK_DEVICE_DESCRIPTOR Desc)
         RtlCopyMemory(Desc->DescriptorBuffer, fullEdid + Desc->DescriptorOffset, copyLen);
         return STATUS_SUCCESS;
     }
+#endif
     if (Desc->DescriptorOffset != 0) {
         return STATUS_MONITOR_NO_MORE_DESCRIPTOR_DATA;
     }
@@ -2348,6 +2430,36 @@ NTSTATUS DispQueryDeviceDescriptor(ULONG Uid, PDXGK_DEVICE_DESCRIPTOR Desc)
     /* Header */
     edid[0] = 0x00; edid[1] = 0xFF; edid[2] = 0xFF; edid[3] = 0xFF;
     edid[4] = 0xFF; edid[5] = 0xFF; edid[6] = 0xFF; edid[7] = 0x00;
+#ifdef ADRENO_TARGET_UKE
+    /* Mfg "XMI" (0x61A9), Product 0x6700 (uke), Serial 1, Week 1, Year 2025 (35) */
+    edid[8]  = 0x61; edid[9]  = 0xA9;
+    edid[10] = 0x00; edid[11] = 0x67;
+    edid[12] = 0x01; edid[16] = 0x01; edid[17] = 35;
+    /* EDID 1.3, Digital 8-bit, 24x16 cm (11.2" 3:2), Gamma 2.20, RGB444 + Preferred DTD */
+    edid[18] = 0x01; edid[19] = 0x03;
+    edid[20] = 0x80; edid[21] = 24; edid[22] = 16; edid[23] = 0x78; edid[24] = 0x0A;
+    /* Standard sRGB chromaticity */
+    edid[25] = 0xEE; edid[26] = 0x91; edid[27] = 0xA3; edid[28] = 0x54;
+    edid[29] = 0x4C; edid[30] = 0x99; edid[31] = 0x26; edid[32] = 0x0F;
+    edid[33] = 0x50; edid[34] = 0x54;
+
+    /* Detailed Timing Descriptor 1 (bytes 54..71): 3200x2136 @ 60.00 Hz (pclk = 437.39 MHz -> 43739 = 0xAADB)
+     * HActive=3200=0xC80, HBlank=120=0x078, VActive=2136=0x858, VBlank=60=0x03C, 237x158 mm = 0x0ED x 0x09E */
+    edid[54] = 0xDB; edid[55] = 0xAA;
+    edid[56] = 0x80; edid[57] = 0x78; edid[58] = 0xC0;
+    edid[59] = 0x58; edid[60] = 0x3C; edid[61] = 0x80;
+    edid[62] = 40;   edid[63] = 40;   edid[64] = (10 << 4) | 10; edid[65] = 0x00;
+    edid[66] = 0xED; edid[67] = 0x9E; edid[68] = 0x00;
+    edid[69] = 0;    edid[70] = 0;    edid[71] = 0x1E;
+
+    /* Detailed Timing Descriptor 2 (bytes 72..89): 3200x2136 @ 120.00 Hz (clamped 16-bit pclk 655.35 MHz max) */
+    RtlCopyMemory(&edid[72], &edid[54], 18);
+    edid[72] = 0xFF; edid[73] = 0xFF;
+
+    /* Monitor Name Descriptor (bytes 90..107): "Xiaomi Pad 7" */
+    edid[93] = 0xFC;
+    RtlCopyMemory(&edid[95], "Xiaomi Pad 7\n", 13);
+#else
     /* Mfg "XMI" (0x61A9), Product 0x6500 (sheng), Serial 1, Week 1, Year 2024 (34) */
     edid[8]  = 0x61; edid[9]  = 0xA9;
     edid[10] = 0x00; edid[11] = 0x65;
@@ -2376,6 +2488,7 @@ NTSTATUS DispQueryDeviceDescriptor(ULONG Uid, PDXGK_DEVICE_DESCRIPTOR Desc)
     /* Monitor Name Descriptor (bytes 90..107): "Xiaomi Pad 6S" */
     edid[93] = 0xFC;
     RtlCopyMemory(&edid[95], "Xiaomi Pad 6S", 13);
+#endif
 
     /* Unused descriptor 4 (bytes 108..125): dummy text */
     edid[111] = 0x10;
@@ -2558,6 +2671,11 @@ NTSTATUS DispQueryInterface(PVOID Ctx, PQUERY_INTERFACE Qi)
     if (Qi == NULL || Qi->InterfaceType == NULL || Qi->Interface == NULL) {
         return STATUS_INVALID_PARAMETER;
     }
+#ifdef ADRENO_TARGET_UKE
+    /* uke-backlight (ACPI\UKEL0001) owns WMI brightness control on uke */
+    UNREFERENCED_PARAMETER(Ctx);
+    return STATUS_NOT_SUPPORTED;
+#else
     if (GuidEq(Qi->InterfaceType, &A740_GUID_BRIGHTNESS_2)) {
         DXGK_BRIGHTNESS_INTERFACE_2 *b2 = (DXGK_BRIGHTNESS_INTERFACE_2 *)Qi->Interface;
         if (Qi->Version != DXGK_BRIGHTNESS_INTERFACE_VERSION_2 || Qi->Size < sizeof(*b2)) {
@@ -2596,6 +2714,7 @@ NTSTATUS DispQueryInterface(PVOID Ctx, PQUERY_INTERFACE Qi)
     }
     LogPrint("disp: QueryInterface unsupported size=%u ver=%u uid=0x%x\n", Qi->Size, Qi->Version, Qi->DeviceUid);
     return STATUS_NOT_SUPPORTED;
+#endif
 }
 
 /*
