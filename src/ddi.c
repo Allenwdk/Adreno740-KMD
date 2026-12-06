@@ -374,7 +374,7 @@ static NTSTATUS QueryAdapterInfoInner(const A740_ADAPTER *A, const DXGKARG_QUERY
         c->PreemptionCaps.GraphicsPreemptionGranularity = D3DKMDT_GRAPHICS_PREEMPTION_PRIMITIVE_BOUNDARY;
         c->PreemptionCaps.ComputePreemptionGranularity = D3DKMDT_COMPUTE_PREEMPTION_DISPATCH_BOUNDARY;
         c->SupportNonVGA = TRUE;
-        c->SupportSmoothRotation = FALSE;
+        c->SupportSmoothRotation = TRUE;
         c->SupportPerEngineTDR = FALSE;
         c->SupportDirectFlip = TRUE;
         c->GpuEngineTopology.NbAsymetricProcessingNodes = A740_NUM_NODES;
@@ -1178,7 +1178,7 @@ static NTSTATUS APIENTRY TgDescribeAllocation(const HANDLE hAdapter, DXGKARG_DES
     A->RefreshRate.Numerator = DispGetCurrentRefreshHz();
     A->RefreshRate.Denominator = 1;
     A->PrivateDriverFormatAttribute = 0;
-    A->Rotation = D3DDDI_ROTATION_IDENTITY;
+    A->Rotation = DispGetCurrentRotation();
     return STATUS_SUCCESS;
 }
 
