@@ -3251,7 +3251,12 @@ static VOID HwHealGicSpiDirql(ULONG IntId)
     ULONG roff = 0x6000u + IntId * 8u;
     ULONGLONG curRt = ((ULONGLONG)R32(g_Gicd, roff + 4u) << 32) | (ULONGLONG)R32(g_Gicd, roff);
     ULONGLONG curMpidr = 0ULL;
+#if defined(_MSC_VER) && !defined(__clang__)
+    /* ARM64 MPIDR_EL1: op0=3, op1=0, crn=0, crm=0, op2=5 -> ARM64_SYSREG(3,0,0,0,5) */
+    curMpidr = (ULONGLONG)_ReadStatusReg(ARM64_SYSREG(3, 0, 0, 0, 5));
+#else
     __asm__ volatile("mrs %0, mpidr_el1" : "=r"(curMpidr));
+#endif
     ULONGLONG targetRt = A740GicPickHealRouter(curRt, curMpidr);
     W32(g_Gicd, roff,      (ULONG)(targetRt & 0xFFFFFFFFULL));
     W32(g_Gicd, roff + 4u, (ULONG)(targetRt >> 32));
