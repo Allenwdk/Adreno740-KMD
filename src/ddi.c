@@ -1211,9 +1211,10 @@ static NTSTATUS APIENTRY TgDescribeAllocation(const HANDLE hAdapter, DXGKARG_DES
     A->Format = al->Desc.format != 0 ? (D3DDDIFORMAT)al->Desc.format : D3DDDIFMT_X8R8G8B8;
     A->MultisampleMethod.NumSamples = 0;
     A->MultisampleMethod.NumQualityLevels = 0;
-    if (al->Desc.reserved[1] != 0u && al->Desc.reserved[2] != 0u) {
-        A->RefreshRate.Numerator = al->Desc.reserved[1];
-        A->RefreshRate.Denominator = al->Desc.reserved[2];
+    if ((al->Desc.flags & TOPAZGPU_ALLOC_F_PRIMARY) != 0u &&
+        al->Desc.reserved[2] != 0u && al->Desc.reserved[3] != 0u) {
+        A->RefreshRate.Numerator = al->Desc.reserved[2];
+        A->RefreshRate.Denominator = al->Desc.reserved[3];
     } else {
         UINT hz = DispGetSourceRefreshHz(al->Desc.vidpn);
         A->RefreshRate.Numerator = hz ? hz : 60u;
