@@ -3260,17 +3260,97 @@ static VOID HwPreemptReconcileDirql(VOID)
                 HwFencedWriteDirql(0x0807u, g_RingWptr[g_CurRing], 1u);
                 g_RingRestoreWptr[g_CurRing] = FALSE;
                 InterlockedExchange64(&g_PreemptTriggerQpc, now);
-            } else if (elapsedMs >= 8ULL) {
-                /* Cancel stuck STOP on empty idle ring so HwPreemptTriggerDirql can cleanly retry */
-                HwFencedWriteDirql(REG_A7XX_CP_CONTEXT_SWITCH_CNTL, 0u, 2u);
-                KgslW32(0x0037u, A740_RBBM_INT_CP_SW);
-                DsbSy();
-                (void)KgslR32(0x0201u);
-                InterlockedExchange(&g_PreemptState, A740_PREEMPT_NONE);
-                HwPreemptKeepaliveDirql(FALSE);
             }
         }
     }
+}
+
+typedef struct _A740_KICK_YIELD_CTX {
+    ULONG Ring;
+    ULONG NewWptr;
+} A740_KICK_YIELD_CTX;
+
+static BOOLEAN HwKickYieldSyncCb(PVOID Context)
+{
+    const A740_KICK_YIELD_CTX *kc = (const A740_KICK_YIELD_CTX *)Context;
+    if (!g_HwReady || g_HwWedged || g_CurRing != kc->Ring) {
+        return TRUE;
+    }
+    if (InterlockedCompareExchange(&g_PreemptState, 0, 0) != A740_PREEMPT_TRIGGERED) {
+        return TRUE;
+    }
+    g_RingWptr[kc->Ring] = kc->NewWptr;
+    if (g_PreemptRecVa[kc->Ring] != NULL) {
+        g_PreemptRecVa[kc->Ring]->wptr = kc->NewWptr;
+    }
+    DmbSy();
+    HwFencedWriteDirql(0x0807u, kc->NewWptr, 1u);
+    g_RingRestoreWptr[kc->Ring] = FALSE;
+    InterlockedExchange64(&g_PreemptTriggerQpc, KeQueryPerformanceCounter(NULL).QuadPart);
+    return TRUE;
+}
+
+/* PASSIVE_LEVEL helper called from HwWaitFenceEx: if CP_CONTEXT_SWITCH_CNTL.STOP=1 has stalled
+ * >= 8 ms on an already-idle empty ring (hwRptr == hwWptr, RBBM_STATUS == 0x1), acquire g_HwLock
+ * without blocking submitters, emit a standalone 5-dword CP_CONTEXT_SWITCH_YIELD onto g_CurRing,
+ * and bump RB_WPTR so SQE wakes up and completes the preemption switch in < 50 us. */
+static VOID HwKickStuckIdlePreempt(VOID)
+{
+    if (g_ActiveRings <= 1u || !g_HwReady || g_HwWedged || g_Kgsl == NULL ||
+        KeGetCurrentIrql() != PASSIVE_LEVEL) {
+        return;
+    }
+    if (InterlockedCompareExchange(&g_PreemptState, 0, 0) != A740_PREEMPT_TRIGGERED) {
+        return;
+    }
+    LARGE_INTEGER freq = { 0 };
+    LONGLONG now = KeQueryPerformanceCounter(&freq).QuadPart;
+    LONGLONG t0  = InterlockedCompareExchange64(&g_PreemptTriggerQpc, 0, 0);
+    if (freq.QuadPart <= 0 || t0 <= 0 || now <= t0) {
+        return;
+    }
+    ULONGLONG elapsedMs = ((ULONGLONG)(now - t0) * 1000ULL) / (ULONGLONG)freq.QuadPart;
+    if (elapsedMs < 8ULL) {
+        return;
+    }
+    LARGE_INTEGER zeroTo;
+    zeroTo.QuadPart = 0LL;
+    if (KeWaitForSingleObject(&g_HwLock, Executive, KernelMode, FALSE, &zeroTo) != STATUS_SUCCESS) {
+        return;
+    }
+    ULONG r = g_CurRing;
+    if (r < A740_NR_RINGS && g_RingVa[r] != NULL &&
+        InterlockedCompareExchange(&g_PreemptState, 0, 0) == A740_PREEMPT_TRIGGERED &&
+        !g_RingRestoreWptr[r]) {
+        ULONG cntl   = KgslR32(REG_A7XX_CP_CONTEXT_SWITCH_CNTL);
+        ULONG hwRptr = KgslR32(0x0806u) & KGSL_RING_MASK;
+        ULONG hwWptr = KgslR32(0x0807u) & KGSL_RING_MASK;
+        ULONG rbbmSt = KgslR32(0x0210u);
+        if ((cntl & A7XX_CP_CTX_SW_CNTL_STOP) != 0u &&
+            hwRptr == hwWptr && (rbbmSt & ~1u) == 0u &&
+            g_RingWptr[r] == hwWptr &&
+            ((hwRptr - hwWptr - 1u) & KGSL_RING_MASK) >= 16u) {
+            volatile ULONG *rva = g_RingVa[r];
+            ULONG w = hwWptr;
+            rva[(w + 0u) & KGSL_RING_MASK] = Pm4Type7(A740_CP_CONTEXT_SWITCH_YIELD, 4u);
+            rva[(w + 1u) & KGSL_RING_MASK] = 0u;
+            rva[(w + 2u) & KGSL_RING_MASK] = 0u;
+            rva[(w + 3u) & KGSL_RING_MASK] = 1u;
+            rva[(w + 4u) & KGSL_RING_MASK] = 0u;
+            DmbSy();
+            A740_KICK_YIELD_CTX kc;
+            kc.Ring    = r;
+            kc.NewWptr = (w + 5u) & KGSL_RING_MASK;
+            if (g_DxgkSyncValid && g_DxgkSync.DxgkCbSynchronizeExecution != NULL) {
+                BOOLEAN syncRet = FALSE;
+                (void)g_DxgkSync.DxgkCbSynchronizeExecution(
+                    g_DxgkSync.DeviceHandle, HwKickYieldSyncCb, &kc, 0u, &syncRet);
+            } else {
+                (void)HwKickYieldSyncCb(&kc);
+            }
+        }
+    }
+    KeReleaseMutex(&g_HwLock, FALSE);
 }
 
 /* Exact mainline a6xx_preempt.c: a6xx_preempt_trigger() (called at DIRQL or under SynchronizeExecution) */
@@ -4054,6 +4134,7 @@ BOOLEAN HwWaitFenceEx(ULONG Fence, ULONG TimeoutMs, BOOLEAN WedgeOnTimeout)
              * 3. Re-check HwIsFenceDone(Fence) BEFORE sleeping -> zero lost-wakeup window! */
             KeResetEvent(&waiter.Event);
             HwArmFenceIrq();
+            HwKickStuckIdlePreempt();
             if (HwIsFenceDone(Fence)) {
                 done = TRUE;
                 break;
@@ -4871,7 +4952,9 @@ NTSTATUS HwSubmitPrioEx(ULONG Prio, A740_AS *As, const ULONGLONG *IbIova, const 
     }
     /* Sync BR+BV before entering user IB1 so BV never races BR's CACHE_INVALIDATE/WFI/pseudoReg! */
     RW(Pm4Type7(0x17u, 1u)); RW(A740_CP_THREAD_SYNC | A740_CP_THREAD_BOTH);
-    RW(Pm4Type7(0x65u, 1u)); RW(0x00000101u); /* CP_SET_MARKER: IFPC_DISABLE */
+    if (g_IfpcEnabled) {
+        RW(Pm4Type7(0x65u, 1u)); RW(0x00000101u); /* CP_SET_MARKER: IFPC_DISABLE */
+    }
     if (g_ActiveRings > 1u) {
         RW(Pm4Type7(0x65u, 1u)); RW(0x0000000Du); /* IB1LIST start */
     }
@@ -4901,13 +4984,16 @@ NTSTATUS HwSubmitPrioEx(ULONG Prio, A740_AS *As, const ULONGLONG *IbIova, const 
     RW(Pm4Type7(0x46u, 4u)); RW(0x88000031u);
     RW((ULONG)vaFenceBr); RW((ULONG)(vaFenceBr >> 32)); RW(seq);
     RW(Pm4Type7(0x17u, 1u)); RW(A740_CP_THREAD_BOTH);
+    if (g_IfpcEnabled) {
+        RW(Pm4Type7(0x65u, 1u)); RW(0x00000100u); /* IFPC_ENABLE */
+    }
     if (g_ActiveRings > 1u) {
-        /* Mainline a7xx_submit() / a6xx_flush_yield(): emit CP_CONTEXT_SWITCH_YIELD BEFORE
-         * IFPC_ENABLE so GMU IFPC never collapses GX across the yield boundary! */
+        /* CP_CONTEXT_SWITCH_YIELD MUST be the absolute last packet in the ring:
+         * emitting CP_SET_MARKER(IFPC_ENABLE) after YIELD leaves SQE parked outside
+         * the yield point (causing preempts=0 STOP=1 hangs & RBBM 0x800000 faults). */
         RW(Pm4Type7(A740_CP_CONTEXT_SWITCH_YIELD, 4u));
         RW(0u); RW(0u); RW(1u); RW(0u);
     }
-    RW(Pm4Type7(0x65u, 1u)); RW(0x00000100u); /* IFPC_ENABLE */
 #undef RW
 
     A740_FLUSH_CTX fc;
