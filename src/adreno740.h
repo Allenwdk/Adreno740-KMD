@@ -110,6 +110,8 @@ typedef struct _A740_BO {
     A740_AS   *PrimaryAs;  /* Address space of primary VMA */
     BOOLEAN    Softpinned;
     BOOLEAN    Contiguous;
+    BOOLEAN    ScatteredWc; /* Scattered 4KB MmWriteCombined pages (zero <4GB contig pressure!) */
+    ULONG      MdssIova;    /* Cached 32-bit MDSS SMMU Stage-1 IOVA (0x40000000..0x7FFFFFFF), 0 if unmapped */
     USHORT     OwnerAsid;
     ULONG      LastFence;
     ULONG      LastRing;   /* Ring (0..3) that stamped LastFence, or 0xFFFFFFFFu if none */
@@ -291,8 +293,15 @@ BOOLEAN   VaReserve(ULONGLONG Va, SIZE_T Size);
 VOID      VaFree(ULONGLONG Va, SIZE_T Size);
 NTSTATUS  MmuMap(ULONGLONG Va, PMDL Mdl, SIZE_T Size, BOOLEAN ReadOnly);
 VOID      MmuUnmap(ULONGLONG Va, SIZE_T Size);
+static __inline BOOLEAN BoIsWc(const A740_BO *Bo)
+{
+    return (BOOLEAN)(Bo != NULL && (Bo->Contiguous || Bo->ScatteredWc));
+}
+
 PMDL      TgAllocPhysicalMdl(SIZE_T Size);
+PMDL      TgAllocScatteredWcMdl(SIZE_T Size);
 VOID      TgFreePhysicalMdl(PMDL Mdl, PVOID KernelVa);
+VOID      TgContigPoolCleanup(VOID);
 PMDL      TgAllocContiguousMdl(SIZE_T Size, PVOID *KernelVa);
 VOID      TgFreeContiguousMdl(PMDL Mdl, PVOID KernelVa, SIZE_T Size);
 PMDL      TgAllocPages(SIZE_T Size, ULONG Flags, PULONGLONG Iova, PVOID *KernelVa);
@@ -367,5 +376,8 @@ NTSTATUS DispGetMultiPlaneOverlayCaps(DXGKARG_GETMULTIPLANEOVERLAYCAPS *A);
 NTSTATUS DispGetPostCompositionCaps(DXGKARG_GETPOSTCOMPOSITIONCAPS *A);
 NTSTATUS DispCheckMultiPlaneOverlaySupport3(DXGKARG_CHECKMULTIPLANEOVERLAYSUPPORT3 *A);
 NTSTATUS DispSetVidPnSourceAddressWithMultiPlaneOverlay3(DXGKARG_SETVIDPNSOURCEADDRESSWITHMULTIPLANEOVERLAY3 *A);
+BOOLEAN  DispNeedsContiguousScanout(SIZE_T AlignedSize, BOOLEAN ScanoutHint, BOOLEAN SeenHint, BOOLEAN IsCritical);
+BOOLEAN  DispMdssSmmuStage1Active(VOID);
+VOID     DispMdssUnmapIova(ULONG Iova);
 BOOLEAN  DispI2cHub2ReadReg(UCHAR Addr, UCHAR Reg, UCHAR *OutVal);
 BOOLEAN  DispI2cHub2WriteReg(UCHAR Addr, UCHAR Reg, UCHAR Val);

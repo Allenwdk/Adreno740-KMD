@@ -278,6 +278,7 @@ static NTSTATUS TgStopDevice(const PVOID Ctx)
     EngStop();
     HwHaltForCleanup();
     MsmCleanup();
+    TgContigPoolCleanup();
     HwStop();
     if (g_GartLockInit) {
         KeWaitForSingleObject(&g_GartLock, Executive, KernelMode, FALSE, NULL);
@@ -351,6 +352,7 @@ static VOID TgUnload(VOID)
     EngStop();
     HwHaltForCleanup();
     MsmCleanup();
+    TgContigPoolCleanup();
     HwStop();
     KeFlushQueuedDpcs();
     LogClose();

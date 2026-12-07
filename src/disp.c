@@ -92,6 +92,33 @@ static ULONG                    g_MdssSmmuOrigS2cr[8];
 static BOOLEAN                  g_MdssSmmuAllocatedSmr[8];
 static BOOLEAN                  g_MdssSmmuAttempted = FALSE;
 static BOOLEAN                  g_MdssSmmuActive = FALSE;
+static volatile LONG            g_MdssSmmuStage1 = 0;
+static KMUTEX                   g_MdssIovaLock;
+static BOOLEAN                  g_MdssIovaLockInit = FALSE;
+static ULONGLONG               *g_MdssL1Va = NULL;
+static ULONGLONG                g_MdssL1Pa = 0ULL;
+static ULONGLONG               *g_MdssL2Va = NULL;
+static ULONGLONG                g_MdssL2Pa = 0ULL;
+
+#define MDSS_IOVA_BASE          0x40000000u
+#define MDSS_IOVA_SLOTS         16u
+#define MDSS_IOVA_SLOT_SHIFT    26u                     /* 64 MiB per slot -> 1 GiB aperture 0x40000000..0x7FFFFFFF */
+#define MDSS_IOVA_SLOT_BYTES    (1u << MDSS_IOVA_SLOT_SHIFT)
+#define MDSS_L2_PER_SLOT        32u                     /* 32 x 2 MiB L2 entries per 64 MiB slot */
+#define MDSS_PTE_L1_BLOCK_NC    0x0060000000000641ULL   /* 1 GiB Block: UXN|PXN AF=1 SH=OSH AP=RW MAIR0[0]=0x44(NC) */
+#define MDSS_PTE_L3_PAGE_NC     0x0060000000000643ULL   /* 4 KiB Page:  UXN|PXN AF=1 SH=OSH AP=RW MAIR0[0]=0x44(NC) */
+#define MDSS_PTE_L3_PAGE_WB     0x0060000000000747ULL   /* 4 KiB Page:  UXN|PXN AF=1 SH=ISH AP=RW MAIR0[1]=0xFF(WB) */
+#define MDSS_SMMU_TCR_39B_NC    0x80802019u             /* EPD1=1, TG0=4K, SH0=OSH, ORGN0=NC, IRGN0=NC, T0SZ=25 (39b VA) */
+#define MDSS_SMMU_TCR2_36B      0x00038011u             /* SEP=UPSTREAM, AS=16b, PASIZE=36b (64 GiB PA) */
+#define MDSS_SMMU_SCTLR_S1      0x00001167u             /* ASIDPNE|HUPCF|CFIE|CFRE|AFE|TRE|M=1 (CFCFG=0 no stall) */
+
+typedef struct _MDSS_IOVA_SLOT {
+    BOOLEAN    InUse;
+    ULONG      L3Count;
+    ULONGLONG *L3Va[MDSS_L2_PER_SLOT];
+} MDSS_IOVA_SLOT;
+
+static MDSS_IOVA_SLOT           g_MdssSlots[MDSS_IOVA_SLOTS];
 static ULONG                    g_DirectFlipCount = 0;
 static ULONGLONG                g_LastDirectPa = 0;
 static BOOLEAN                  g_ZeroCopyHwVerified = FALSE;
@@ -124,6 +151,7 @@ static volatile LONG            g_MpoActive = 0;
 static VOID DispHwSetRefreshHz(UINT Hz);
 static VOID DispDpScanoutWork(VOID);
 static VOID DispDpPipelineDisable(VOID);
+static BOOLEAN DispDpEnsureStaging(UINT W, UINT H);
 static VOID DispDpFreeStaging(VOID);
 static BOOLEAN DispDpPipelineEnable(const A740_DP_TIMING *Timing);
 static VOID DispDpMakeMdpIo(A740_DP_HW_IO *io);
@@ -146,7 +174,16 @@ static volatile LONG            g_SrcWidth[2] = { SHENG_FB_WIDTH, 0 };
 static volatile LONG            g_SrcHeight[2] = { SHENG_FB_HEIGHT, 0 };
 static volatile LONG            g_PostCommitDiag = 0;
 static ULONG                    g_ScaleRowBuf[4096];
+static ULONG                    g_ScaleSrcRowBuf[4096];
 static ULONG                    g_ScaleXMap[4096];
+static ULONG                    g_ScaleXMapDp[4096];
+static ULONG                    g_CloneShadowW = 0u;
+static ULONG                    g_CloneShadowH = 0u;
+static BOOLEAN                  g_CloneLastLut = FALSE;
+static ULONGLONG                g_CloneUsSum = 0ULL;
+static ULONG                    g_CloneUsCount = 0u;
+static ULONG                    g_DpCurUnpack = DPU9_UNPACK_BGRX;
+static ULONG                    g_DpZeroCopyCount = 0u;
 
 /* Independent Target 1 state (External DP on DPU 9.0 VIG2[+VIG3]->LM2[+LM3]->PP2[+PP3]->[MERGE3D_1]->INTF_0->CTL_2) */
 static A740_ALLOCATION * volatile g_DpFlipAlloc = NULL;
@@ -172,6 +209,7 @@ static PVOID                    g_DpStagingVa = NULL;
 static ULONGLONG                g_DpStagingPa = 0ULL;
 static SIZE_T                   g_DpStagingBytes = 0u;
 static ULONG                    g_DpStagingPitch = 0u;
+static BOOLEAN                  g_DpStagingScattered = FALSE;
 static ULONGLONG                g_DpLastDirectPa = 0ULL;
 static ULONG                    g_DpLastScaledSrcW = 0u;
 static ULONG                    g_DpLastScaledSrcH = 0u;
@@ -303,9 +341,201 @@ static VOID DispRevertToSplashFb(VOID)
     DispRevertToSplashFbEx(TRUE, NULL);
 }
 
+static VOID DispMdssFreePageTables(VOID)
+{
+    InterlockedExchange(&g_MdssSmmuStage1, 0);
+    for (ULONG s = 0u; s < MDSS_IOVA_SLOTS; s++) {
+        for (ULONG k = 0u; k < g_MdssSlots[s].L3Count && k < MDSS_L2_PER_SLOT; k++) {
+            if (g_MdssSlots[s].L3Va[k] != NULL) {
+                MmFreeContiguousMemorySpecifyCache(g_MdssSlots[s].L3Va[k], PAGE_SIZE, MmWriteCombined);
+                g_MdssSlots[s].L3Va[k] = NULL;
+            }
+        }
+        g_MdssSlots[s].InUse = FALSE;
+        g_MdssSlots[s].L3Count = 0u;
+    }
+    if (g_MdssL2Va != NULL) {
+        MmFreeContiguousMemorySpecifyCache(g_MdssL2Va, PAGE_SIZE, MmWriteCombined);
+        g_MdssL2Va = NULL;
+        g_MdssL2Pa = 0ULL;
+    }
+    if (g_MdssL1Va != NULL) {
+        MmFreeContiguousMemorySpecifyCache(g_MdssL1Va, PAGE_SIZE, MmWriteCombined);
+        g_MdssL1Va = NULL;
+        g_MdssL1Pa = 0ULL;
+    }
+}
+
+static VOID DispMdssCbTlbiAllLocked(VOID)
+{
+    if (g_AppsSmmuVa == NULL || g_MdssSmmuCbOff == 0u) return;
+    MmioW32(g_AppsSmmuVa, g_MdssSmmuCbOff + 0x618u, 0u);          /* CB_S1_TLBIALL */
+    MmioW32(g_AppsSmmuVa, g_MdssSmmuCbOff + 0x7F0u, 0xFFFFFFFFu); /* CB_TLBSYNC */
+    for (ULONG n = 0u; n < 100000u; n++) {
+        if ((MmioR32(g_AppsSmmuVa, g_MdssSmmuCbOff + 0x7F4u) & 1u) == 0u) break;
+    }
+}
+
+BOOLEAN DispMdssSmmuStage1Active(VOID)
+{
+    return (BOOLEAN)(InterlockedCompareExchange(&g_MdssSmmuStage1, 0, 0) != 0);
+}
+
+static ULONG DispMdssMapMdl(PMDL Mdl, SIZE_T Size, BOOLEAN Coherent)
+{
+    PPFN_NUMBER pfns;
+    SIZE_T pageCount;
+    ULONG l3Count, slot = MDSS_IOVA_SLOTS;
+    ULONGLONG *l3Vas[MDSS_L2_PER_SLOT];
+    ULONGLONG  l3Pas[MDSS_L2_PER_SLOT];
+    ULONGLONG  pteAttr = Coherent ? MDSS_PTE_L3_PAGE_WB : MDSS_PTE_L3_PAGE_NC;
+    PHYSICAL_ADDRESS lo, hi, bound;
+
+    if (!DispMdssSmmuStage1Active() || !g_MdssIovaLockInit || g_MdssL2Va == NULL ||
+        Mdl == NULL || Size == 0u || Size > MDSS_IOVA_SLOT_BYTES ||
+        KeGetCurrentIrql() != PASSIVE_LEVEL) {
+        return 0u;
+    }
+    pageCount = ROUND_TO_PAGES(Size) / PAGE_SIZE;
+    l3Count = (ULONG)((pageCount + 511u) / 512u);
+    if (pageCount == 0u || l3Count == 0u || l3Count > MDSS_L2_PER_SLOT) {
+        return 0u;
+    }
+    pfns = MmGetMdlPfnArray(Mdl);
+    if (pfns == NULL) {
+        return 0u;
+    }
+
+    lo.QuadPart = 0;
+    hi.QuadPart = A740_SMMU_PA_LIMIT;
+    bound.QuadPart = 0;
+    RtlZeroMemory(l3Vas, sizeof(l3Vas));
+    RtlZeroMemory(l3Pas, sizeof(l3Pas));
+
+    for (ULONG k = 0u; k < l3Count; k++) {
+        ULONGLONG *pt = (ULONGLONG *)MmAllocateContiguousMemorySpecifyCache(PAGE_SIZE, lo, hi, bound, MmWriteCombined);
+        if (pt == NULL) {
+            for (ULONG j = 0u; j < k; j++) {
+                MmFreeContiguousMemorySpecifyCache(l3Vas[j], PAGE_SIZE, MmWriteCombined);
+            }
+            return 0u;
+        }
+        PHYSICAL_ADDRESS ptPa = MmGetPhysicalAddress(pt);
+        if (ptPa.QuadPart == 0 || (ULONGLONG)ptPa.QuadPart >= 0x1000000000ULL) {
+            MmFreeContiguousMemorySpecifyCache(pt, PAGE_SIZE, MmWriteCombined);
+            for (ULONG j = 0u; j < k; j++) {
+                MmFreeContiguousMemorySpecifyCache(l3Vas[j], PAGE_SIZE, MmWriteCombined);
+            }
+            return 0u;
+        }
+        RtlZeroMemory(pt, PAGE_SIZE);
+        SIZE_T basePage = (SIZE_T)k * 512u;
+        SIZE_T endPage = basePage + 512u;
+        if (endPage > pageCount) endPage = pageCount;
+        for (SIZE_T p = basePage; p < endPage; p++) {
+            pt[p - basePage] = (((ULONGLONG)pfns[p]) << PAGE_SHIFT) | pteAttr;
+        }
+        l3Vas[k] = pt;
+        l3Pas[k] = (ULONGLONG)ptPa.QuadPart;
+    }
+    KeMemoryBarrier();
+
+    KeWaitForSingleObject(&g_MdssIovaLock, Executive, KernelMode, FALSE, NULL);
+    if (DispMdssSmmuStage1Active() && g_MdssL2Va != NULL) {
+        for (ULONG s = 0u; s < MDSS_IOVA_SLOTS; s++) {
+            if (!g_MdssSlots[s].InUse) {
+                slot = s;
+                break;
+            }
+        }
+        if (slot < MDSS_IOVA_SLOTS) {
+            ULONG l2Base = slot * MDSS_L2_PER_SLOT;
+            g_MdssSlots[slot].InUse = TRUE;
+            g_MdssSlots[slot].L3Count = l3Count;
+            for (ULONG k = 0u; k < l3Count; k++) {
+                g_MdssSlots[slot].L3Va[k] = l3Vas[k];
+                g_MdssL2Va[l2Base + k] = l3Pas[k] | 0x3ULL;
+            }
+            KeMemoryBarrier();
+            DispMdssCbTlbiAllLocked();
+        }
+    }
+    KeReleaseMutex(&g_MdssIovaLock, FALSE);
+
+    if (slot >= MDSS_IOVA_SLOTS) {
+        for (ULONG k = 0u; k < l3Count; k++) {
+            MmFreeContiguousMemorySpecifyCache(l3Vas[k], PAGE_SIZE, MmWriteCombined);
+        }
+        return 0u;
+    }
+    return MDSS_IOVA_BASE + (slot << MDSS_IOVA_SLOT_SHIFT);
+}
+
+VOID DispMdssUnmapIova(ULONG Iova)
+{
+    ULONGLONG *toFree[MDSS_L2_PER_SLOT];
+    ULONG freeCount = 0u;
+
+    if (Iova < MDSS_IOVA_BASE || !g_MdssIovaLockInit || KeGetCurrentIrql() != PASSIVE_LEVEL) {
+        return;
+    }
+    ULONG offset = Iova - MDSS_IOVA_BASE;
+    if ((offset & (MDSS_IOVA_SLOT_BYTES - 1u)) != 0u) {
+        return;
+    }
+    ULONG slot = offset >> MDSS_IOVA_SLOT_SHIFT;
+    if (slot >= MDSS_IOVA_SLOTS) {
+        return;
+    }
+
+    KeWaitForSingleObject(&g_MdssIovaLock, Executive, KernelMode, FALSE, NULL);
+    if (g_MdssSlots[slot].InUse) {
+        ULONG l2Base = slot * MDSS_L2_PER_SLOT;
+        freeCount = g_MdssSlots[slot].L3Count;
+        if (freeCount > MDSS_L2_PER_SLOT) freeCount = MDSS_L2_PER_SLOT;
+        for (ULONG k = 0u; k < freeCount; k++) {
+            if (g_MdssL2Va != NULL) {
+                g_MdssL2Va[l2Base + k] = 0ULL;
+            }
+            toFree[k] = g_MdssSlots[slot].L3Va[k];
+            g_MdssSlots[slot].L3Va[k] = NULL;
+        }
+        g_MdssSlots[slot].InUse = FALSE;
+        g_MdssSlots[slot].L3Count = 0u;
+        KeMemoryBarrier();
+        if (DispMdssSmmuStage1Active()) {
+            DispMdssCbTlbiAllLocked();
+        }
+    }
+    KeReleaseMutex(&g_MdssIovaLock, FALSE);
+
+    for (ULONG k = 0u; k < freeCount; k++) {
+        if (toFree[k] != NULL) {
+            MmFreeContiguousMemorySpecifyCache(toFree[k], PAGE_SIZE, MmWriteCombined);
+        }
+    }
+}
+
+static ULONG DispMdssEnsureBoIova(A740_BO *Bo)
+{
+    if (Bo == NULL || Bo->Mdl == NULL) return 0u;
+    ULONG existing = (ULONG)InterlockedCompareExchange((LONG volatile *)&Bo->MdssIova, 0, 0);
+    if (existing != 0u) return existing;
+    if (!DispMdssSmmuStage1Active()) return 0u;
+    ULONG mapped = DispMdssMapMdl(Bo->Mdl, Bo->Size, (BOOLEAN)(!BoIsWc(Bo)));
+    if (mapped == 0u) return 0u;
+    ULONG prev = (ULONG)InterlockedCompareExchange((LONG volatile *)&Bo->MdssIova, (LONG)mapped, 0);
+    if (prev != 0u) {
+        DispMdssUnmapIova(mapped);
+        return prev;
+    }
+    return mapped;
+}
+
 static VOID DispRestoreMdssSmmu(VOID)
 {
     DispRevertToSplashFb();
+    InterlockedExchange(&g_MdssSmmuStage1, 0);
     if (g_AppsSmmuVa != NULL && g_MdssSmmuSlotCnt > 0u) {
         for (ULONG i = 0u; i < g_MdssSmmuSlotCnt; i++) {
             ULONG slot = g_MdssSmmuSlots[i];
@@ -317,6 +547,7 @@ static VOID DispRestoreMdssSmmu(VOID)
         if (g_MdssSmmuCbOff != 0u) {
             MmioW32(g_AppsSmmuVa, g_MdssSmmuCbOff + 0x000u, 0u);
         }
+        MmioW32(g_AppsSmmuVa, 0x007Cu, 0u); /* TLBIALLNSNH */
         MmioW32(g_AppsSmmuVa, 0x0070u, 0u); /* TLBGSYNC */
         for (ULONG n = 0u; n < 100000u; n++) {
             if ((MmioR32(g_AppsSmmuVa, 0x0074u) & 1u) == 0u) break;
@@ -328,6 +559,7 @@ static VOID DispRestoreMdssSmmu(VOID)
         MmUnmapIoSpace((PVOID)g_AppsSmmuVa, SZ_APPS_SMMU);
         g_AppsSmmuVa = NULL;
     }
+    DispMdssFreePageTables();
     g_MdssSmmuActive = FALSE;
 }
 
@@ -434,26 +666,76 @@ static BOOLEAN DispSetupMdssSmmuBypass(VOID)
         }
     }
 
-    /* Configure dedicated M=0 coherent identity bypass CB (unique VMID=cbIdx, matching ShengPlatformSecLib) */
+    /* Try AArch64 4KB Stage-1 translation on CB[cbIdx] first:
+     * - L1[0,2,3]: 1 GiB NC identity blocks (keeps 0xB8000000 splash FB & <4 GiB 1:1 glitch-free)
+     * - L1[1]:     1 GiB dynamic scatter IOVA aperture (0x40000000..0x7FFFFFFF) for ANY >4 GiB
+     *              scattered MDL (eliminates <4 GiB contiguous fragmentation & hot-plug failures!).
+     * Automatically falls back to proven M=0 identity bypass if Stage-1 reports any CB_FSR fault. */
     g_MdssSmmuCbOff = cbBase + cbIdx * pgSize;
+    BOOLEAN wantStage1 = FALSE;
+    {
+        PHYSICAL_ADDRESS lo, hi, bound;
+        lo.QuadPart = 0x80000000LL;
+        hi.QuadPart = 0xFFFFFFFFLL;
+        bound.QuadPart = 0;
+        g_MdssL1Va = (ULONGLONG *)MmAllocateContiguousMemorySpecifyCache(PAGE_SIZE, lo, hi, bound, MmWriteCombined);
+        g_MdssL2Va = (ULONGLONG *)MmAllocateContiguousMemorySpecifyCache(PAGE_SIZE, lo, hi, bound, MmWriteCombined);
+        if (g_MdssL1Va != NULL && g_MdssL2Va != NULL) {
+            PHYSICAL_ADDRESS l1Pa = MmGetPhysicalAddress(g_MdssL1Va);
+            PHYSICAL_ADDRESS l2Pa = MmGetPhysicalAddress(g_MdssL2Va);
+            if (l1Pa.QuadPart != 0 && l2Pa.QuadPart != 0 &&
+                (ULONGLONG)l1Pa.QuadPart < 0x1000000000ULL &&
+                (ULONGLONG)l2Pa.QuadPart < 0x1000000000ULL) {
+                g_MdssL1Pa = (ULONGLONG)l1Pa.QuadPart;
+                g_MdssL2Pa = (ULONGLONG)l2Pa.QuadPart;
+                RtlZeroMemory(g_MdssL1Va, PAGE_SIZE);
+                RtlZeroMemory(g_MdssL2Va, PAGE_SIZE);
+                g_MdssL1Va[0] = 0x00000000ULL | MDSS_PTE_L1_BLOCK_NC;
+                g_MdssL1Va[1] = g_MdssL2Pa    | 0x3ULL;
+                g_MdssL1Va[2] = 0x80000000ULL | MDSS_PTE_L1_BLOCK_NC;
+                g_MdssL1Va[3] = 0xC0000000ULL | MDSS_PTE_L1_BLOCK_NC;
+                KeMemoryBarrier();
+                wantStage1 = TRUE;
+            }
+        }
+        if (!wantStage1) {
+            DispMdssFreePageTables();
+        }
+    }
+
     MmioW32(g_AppsSmmuVa, g_MdssSmmuCbOff + 0x00u, 0u);               /* SCTLR = 0 */
     MmioW32(g_AppsSmmuVa, pgSize + 0x800u + 4u * cbIdx, 1u);          /* CBA2R = AArch64 */
-    MmioW32(g_AppsSmmuVa, pgSize + 4u * cbIdx, 0x0001F300u | (cbIdx & 0xFFu)); /* CBAR = S1+S2-bypass WB-RWA + unique VMID */
-    MmioW32(g_AppsSmmuVa, g_MdssSmmuCbOff + 0x10u, 0x00000060u);      /* TCR2 = TBI1|TBI0 */
-    MmioW32(g_AppsSmmuVa, g_MdssSmmuCbOff + 0x20u, 0u);
-    MmioW32(g_AppsSmmuVa, g_MdssSmmuCbOff + 0x24u, 0u);
-    MmioW32(g_AppsSmmuVa, g_MdssSmmuCbOff + 0x28u, 0u);
-    MmioW32(g_AppsSmmuVa, g_MdssSmmuCbOff + 0x2Cu, 0u);
-    MmioW32(g_AppsSmmuVa, g_MdssSmmuCbOff + 0x30u, 0x80A000A0u);      /* TCR = 4K walks disabled */
-    MmioW32(g_AppsSmmuVa, g_MdssSmmuCbOff + 0x34u, 0u);
-    MmioW32(g_AppsSmmuVa, g_MdssSmmuCbOff + 0x38u, 0u);
-    MmioW32(g_AppsSmmuVa, g_MdssSmmuCbOff + 0x3Cu, 0u);
-    MmioW32(g_AppsSmmuVa, g_MdssSmmuCbOff + 0x00u, 0x0A5F00E0u);      /* SCTLR = coherent M=0 identity */
-    MmioW32(g_AppsSmmuVa, g_MdssSmmuCbOff + 0x58u, 0xFFFFFFFFu);      /* clear stale CB_FSR before switching S2CR */
+    MmioW32(g_AppsSmmuVa, pgSize + 4u * cbIdx, 0x0001F300u | (cbIdx & 0xFFu)); /* CBAR = S1+S2-bypass WB-RWA + VMID */
+    if (wantStage1) {
+        MmioW32(g_AppsSmmuVa, g_MdssSmmuCbOff + 0x10u, MDSS_SMMU_TCR2_36B);
+        MmioW32(g_AppsSmmuVa, g_MdssSmmuCbOff + 0x20u, (ULONG)(g_MdssL1Pa & 0xFFFFFFFFULL));
+        MmioW32(g_AppsSmmuVa, g_MdssSmmuCbOff + 0x24u, (ULONG)(g_MdssL1Pa >> 32));
+        MmioW32(g_AppsSmmuVa, g_MdssSmmuCbOff + 0x28u, 0u);
+        MmioW32(g_AppsSmmuVa, g_MdssSmmuCbOff + 0x2Cu, 0u);
+        MmioW32(g_AppsSmmuVa, g_MdssSmmuCbOff + 0x30u, MDSS_SMMU_TCR_39B_NC);
+        MmioW32(g_AppsSmmuVa, g_MdssSmmuCbOff + 0x34u, 0u);
+        MmioW32(g_AppsSmmuVa, g_MdssSmmuCbOff + 0x38u, 0x0000FF44u);  /* MAIR0: [0]=0x44 NC, [1]=0xFF WB-RWA */
+        MmioW32(g_AppsSmmuVa, g_MdssSmmuCbOff + 0x3Cu, 0u);
+        MmioW32(g_AppsSmmuVa, g_MdssSmmuCbOff + 0x58u, 0xFFFFFFFFu);  /* clear stale CB_FSR */
+        DispMdssCbTlbiAllLocked();
+        MmioW32(g_AppsSmmuVa, g_MdssSmmuCbOff + 0x00u, MDSS_SMMU_SCTLR_S1); /* M=1 Stage-1 active */
+    } else {
+        MmioW32(g_AppsSmmuVa, g_MdssSmmuCbOff + 0x10u, 0x00000060u);  /* TCR2 = TBI1|TBI0 */
+        MmioW32(g_AppsSmmuVa, g_MdssSmmuCbOff + 0x20u, 0u);
+        MmioW32(g_AppsSmmuVa, g_MdssSmmuCbOff + 0x24u, 0u);
+        MmioW32(g_AppsSmmuVa, g_MdssSmmuCbOff + 0x28u, 0u);
+        MmioW32(g_AppsSmmuVa, g_MdssSmmuCbOff + 0x2Cu, 0u);
+        MmioW32(g_AppsSmmuVa, g_MdssSmmuCbOff + 0x30u, 0x80A000A0u);  /* TCR = 4K walks disabled */
+        MmioW32(g_AppsSmmuVa, g_MdssSmmuCbOff + 0x34u, 0u);
+        MmioW32(g_AppsSmmuVa, g_MdssSmmuCbOff + 0x38u, 0u);
+        MmioW32(g_AppsSmmuVa, g_MdssSmmuCbOff + 0x3Cu, 0u);
+        MmioW32(g_AppsSmmuVa, g_MdssSmmuCbOff + 0x00u, 0x0A5F00E0u);  /* SCTLR = coherent M=0 identity */
+        MmioW32(g_AppsSmmuVa, g_MdssSmmuCbOff + 0x58u, 0xFFFFFFFFu);
+    }
     KeMemoryBarrier();
 
     if (g_MdssSmmuSlotCnt > 0u) {
-        /* Atomically switch existing ABL MDSS S2CRs to our M=0 identity CB (SMR stays VALID!) */
+        /* Atomically switch existing ABL MDSS S2CRs to our CB (SMR stays VALID!) */
         for (ULONG i = 0u; i < g_MdssSmmuSlotCnt; i++) {
             MmioW32(g_AppsSmmuVa, 0x0C00u + 4u * g_MdssSmmuSlots[i], cbIdx);
         }
@@ -475,14 +757,36 @@ static BOOLEAN DispSetupMdssSmmuBypass(VOID)
         if ((MmioR32(g_AppsSmmuVa, 0x0074u) & 1u) == 0u) break;
     }
 
+    if (wantStage1) {
+        KeStallExecutionProcessor(500u); /* let live DPU9 fetch splash FB through L1[2] Stage-1! */
+    }
     {
         ULONG gfsr  = MmioR32(g_AppsSmmuVa, 0x048u);
         ULONG cbFsr = MmioR32(g_AppsSmmuVa, g_MdssSmmuCbOff + 0x58u);
-        LogPrint("disp: MDSS SMMU identity bypass ACTIVE cb=%u slots=%u gfsr=0x%x cbFsr=0x%x\n",
-                 cbIdx, g_MdssSmmuSlotCnt, gfsr, cbFsr);
+        if (wantStage1 && (cbFsr & ~0x400u) != 0u) {
+            ULONG farLo = MmioR32(g_AppsSmmuVa, g_MdssSmmuCbOff + 0x60u);
+            ULONG farHi = MmioR32(g_AppsSmmuVa, g_MdssSmmuCbOff + 0x64u);
+            LogPrint("disp: MDSS SMMU Stage-1 fault cb=%u cbFsr=0x%x far=0x%x:%08x -> fallback M=0 bypass\n",
+                     cbIdx, cbFsr, farHi, farLo);
+            /* Immediately switch CB[cbIdx] to proven M=0 identity bypass */
+            MmioW32(g_AppsSmmuVa, g_MdssSmmuCbOff + 0x00u, 0x0A5F00E0u);
+            MmioW32(g_AppsSmmuVa, g_MdssSmmuCbOff + 0x58u, 0xFFFFFFFFu);
+            DispMdssCbTlbiAllLocked();
+            DispMdssFreePageTables();
+            wantStage1 = FALSE;
+            cbFsr = MmioR32(g_AppsSmmuVa, g_MdssSmmuCbOff + 0x58u);
+        }
         if ((cbFsr & ~0x400u) != 0u) {
             DispRestoreMdssSmmu();
             return FALSE;
+        }
+        if (wantStage1) {
+            InterlockedExchange(&g_MdssSmmuStage1, 1);
+            LogPrint("disp: MDSS SMMU Stage-1 ACTIVE cb=%u l1Pa=0x%llx slots=%u gfsr=0x%x cbFsr=0x%x (1 GiB scatter 0x40000000..0x7FFFFFFF)\n",
+                     cbIdx, g_MdssL1Pa, g_MdssSmmuSlotCnt, gfsr, cbFsr);
+        } else {
+            LogPrint("disp: MDSS SMMU identity bypass ACTIVE cb=%u slots=%u gfsr=0x%x cbFsr=0x%x\n",
+                     cbIdx, g_MdssSmmuSlotCnt, gfsr, cbFsr);
         }
     }
     g_MdssSmmuActive = TRUE;
@@ -1430,6 +1734,15 @@ NTSTATUS DispStart(PDXGKRNL_INTERFACE Dxgk)
     }
 
     g_HwPanelHz = 120u;
+    KeInitializeMutex(&g_MdssIovaLock, 0);
+    g_MdssIovaLockInit = TRUE;
+    RtlZeroMemory(g_MdssSlots, sizeof(g_MdssSlots));
+    if (g_ZeroCopyHwVerified && g_DispCcVa != NULL && IsG116GateOpen(g_DispCcVa, FALSE) && !g_MdssSmmuAttempted) {
+        g_MdssSmmuAttempted = TRUE;
+        if (!DispSetupMdssSmmuBypass()) {
+            g_ZeroCopyHwVerified = FALSE;
+        }
+    }
     DpInitAndProbe();
 
     InterlockedExchange(&g_DispLowPower, 0);
@@ -1785,6 +2098,217 @@ static VOID CopyRowRgbaWithLut(ULONG *Dst, const ULONG *Src, ULONG Pixels)
 
 /* Aspect-ratio-preserving centered nearest-neighbor blit into a WC/staging framebuffer.
  * Must be called under g_ScanLock (uses g_ScaleRowBuf / g_ScaleXMap). */
+/* Exact scanout-primary classifier for msm.c GemNew():
+ * - Unplugged (!DpIsConnected()): 100% identical to v1.2.3 (only internal 3048x2032 24..26 MiB).
+ * - Clone mode (t0Src == t1Src >= 0): scaled Clone sources (e.g. 2560x1440) get fast MmCached RAM
+ *   instead of uncacheable WC so CPU scaling runs >10x faster!
+ * - Extend / Second-screen-only: ONLY true DWM swapchain primaries (ScanoutHint from D3D11 UMD)
+ *   claim <4 GiB contiguous slots — DWM offscreen/shared 4K RTs stay in fast >4 GiB scattered RAM! */
+BOOLEAN DispNeedsContiguousScanout(SIZE_T AlignedSize, BOOLEAN ScanoutHint, BOOLEAN SeenHint, BOOLEAN IsCritical)
+{
+    SIZE_T t0Min = ROUND_TO_PAGES((SIZE_T)SHENG_FB_WIDTH * (SIZE_T)SHENG_FB_HEIGHT * 4u);
+    SIZE_T t0Max = 26ULL * 1024ULL * 1024ULL;
+    BOOLEAN isNativeT0 = (BOOLEAN)(AlignedSize >= t0Min && AlignedSize <= t0Max);
+    BOOLEAN allowed = SeenHint ? ScanoutHint : IsCritical;
+
+    if (!DpIsConnected()) {
+        /* Unplugged: strictly internal 3048x2032 scanout primaries (100% identical to v1.2.3) */
+        return (BOOLEAN)(allowed && isNativeT0);
+    }
+
+    LONG t0Src = InterlockedCompareExchange(&g_Tgt0SrcId, 0, 0);
+    LONG t1Src = InterlockedCompareExchange(&g_Tgt1SrcId, 0, 0);
+    BOOLEAN isClone = (BOOLEAN)(t0Src >= 0 && t1Src == t0Src);
+
+    BOOLEAN isNativeT1 = FALSE;
+    ULONG dpW = g_DpCommitTiming.h_active;
+    ULONG dpH = g_DpCommitTiming.v_active;
+    if (dpW == 0u || dpH == 0u) {
+        A740_DP_TIMING pref;
+        RtlZeroMemory(&pref, sizeof(pref));
+        if (DpGetPreferredTiming(&pref)) {
+            dpW = pref.h_active;
+            dpH = pref.v_active;
+        }
+    }
+    if (dpW > 0u && dpH > 0u) {
+        SIZE_T dpBase = ROUND_TO_PAGES((SIZE_T)dpW * (SIZE_T)dpH * 4u);
+        /* Allow up to +1 MiB linear stride alignment padding (e.g. 256B-aligned rowPitch) */
+        if (AlignedSize >= dpBase && AlignedSize <= dpBase + (1024ULL * 1024ULL)) {
+            isNativeT1 = TRUE;
+        }
+    }
+
+    /* Non-native surfaces (e.g. 2560x1440 Clone source on 3048x2032 + 3840x2160) can NEVER use
+     * hardware zero-copy and MUST stay in fast MmCached RAM for >10x faster CPU scaling! */
+    if (!isNativeT0 && !isNativeT1) {
+        return FALSE;
+    }
+
+    /* In Clone mode, if a source fits in g_ShadowVa (<=24.7 MiB, e.g. 1080p Clone on a 1080p monitor),
+     * Target 0 still has to CPU-read it to scale to 3048x2032; keep it MmCached so fused-clone blit flies! */
+    if (isClone && !isNativeT0 && g_FbBytes > 0u && AlignedSize <= g_FbBytes) {
+        return FALSE;
+    }
+
+    return (BOOLEAN)(allowed && (isNativeT0 || isNativeT1));
+}
+
+static VOID DispScaleRow4x(ULONG *RowOut, const ULONG *SrcRow, const ULONG *XMap,
+                           ULONG OutW, BOOLEAN IsRgba, BOOLEAN UseLut)
+{
+    ULONG x = 0u;
+    if (!IsRgba && !UseLut) {
+        for (; x + 4u <= OutW; x += 4u) {
+            RowOut[x]      = SrcRow[XMap[x]];
+            RowOut[x + 1u] = SrcRow[XMap[x + 1u]];
+            RowOut[x + 2u] = SrcRow[XMap[x + 2u]];
+            RowOut[x + 3u] = SrcRow[XMap[x + 3u]];
+        }
+        for (; x < OutW; x++) RowOut[x] = SrcRow[XMap[x]];
+    } else if (IsRgba && !UseLut) {
+        for (; x + 4u <= OutW; x += 4u) {
+            ULONG p0 = SrcRow[XMap[x]], p1 = SrcRow[XMap[x + 1u]];
+            ULONG p2 = SrcRow[XMap[x + 2u]], p3 = SrcRow[XMap[x + 3u]];
+            RowOut[x]      = (p0 & 0xFF00FF00u) | ((p0 & 0x00FF0000u) >> 16) | ((p0 & 0x000000FFu) << 16);
+            RowOut[x + 1u] = (p1 & 0xFF00FF00u) | ((p1 & 0x00FF0000u) >> 16) | ((p1 & 0x000000FFu) << 16);
+            RowOut[x + 2u] = (p2 & 0xFF00FF00u) | ((p2 & 0x00FF0000u) >> 16) | ((p2 & 0x000000FFu) << 16);
+            RowOut[x + 3u] = (p3 & 0xFF00FF00u) | ((p3 & 0x00FF0000u) >> 16) | ((p3 & 0x000000FFu) << 16);
+        }
+        for (; x < OutW; x++) {
+            ULONG p = SrcRow[XMap[x]];
+            RowOut[x] = (p & 0xFF00FF00u) | ((p & 0x00FF0000u) >> 16) | ((p & 0x000000FFu) << 16);
+        }
+    } else if (!IsRgba && UseLut) {
+        for (; x + 4u <= OutW; x += 4u) {
+            ULONG p0 = SrcRow[XMap[x]], p1 = SrcRow[XMap[x + 1u]];
+            ULONG p2 = SrcRow[XMap[x + 2u]], p3 = SrcRow[XMap[x + 3u]];
+            RowOut[x]      = 0xFF000000u | g_LutR[(p0 >> 16) & 0xFFu] | g_LutG[(p0 >> 8) & 0xFFu] | g_LutB[p0 & 0xFFu];
+            RowOut[x + 1u] = 0xFF000000u | g_LutR[(p1 >> 16) & 0xFFu] | g_LutG[(p1 >> 8) & 0xFFu] | g_LutB[p1 & 0xFFu];
+            RowOut[x + 2u] = 0xFF000000u | g_LutR[(p2 >> 16) & 0xFFu] | g_LutG[(p2 >> 8) & 0xFFu] | g_LutB[p2 & 0xFFu];
+            RowOut[x + 3u] = 0xFF000000u | g_LutR[(p3 >> 16) & 0xFFu] | g_LutG[(p3 >> 8) & 0xFFu] | g_LutB[p3 & 0xFFu];
+        }
+        for (; x < OutW; x++) {
+            ULONG p = SrcRow[XMap[x]];
+            RowOut[x] = 0xFF000000u | g_LutR[(p >> 16) & 0xFFu] | g_LutG[(p >> 8) & 0xFFu] | g_LutB[p & 0xFFu];
+        }
+    } else {
+        for (; x + 4u <= OutW; x += 4u) {
+            ULONG p0 = SrcRow[XMap[x]], p1 = SrcRow[XMap[x + 1u]];
+            ULONG p2 = SrcRow[XMap[x + 2u]], p3 = SrcRow[XMap[x + 3u]];
+            RowOut[x]      = 0xFF000000u | g_LutR[p0 & 0xFFu] | g_LutG[(p0 >> 8) & 0xFFu] | g_LutB[(p0 >> 16) & 0xFFu];
+            RowOut[x + 1u] = 0xFF000000u | g_LutR[p1 & 0xFFu] | g_LutG[(p1 >> 8) & 0xFFu] | g_LutB[(p1 >> 16) & 0xFFu];
+            RowOut[x + 2u] = 0xFF000000u | g_LutR[p2 & 0xFFu] | g_LutG[(p2 >> 8) & 0xFFu] | g_LutB[(p2 >> 16) & 0xFFu];
+            RowOut[x + 3u] = 0xFF000000u | g_LutR[p3 & 0xFFu] | g_LutG[(p3 >> 8) & 0xFFu] | g_LutB[(p3 >> 16) & 0xFFu];
+        }
+        for (; x < OutW; x++) {
+            ULONG p = SrcRow[XMap[x]];
+            RowOut[x] = 0xFF000000u | g_LutR[p & 0xFFu] | g_LutG[(p >> 8) & 0xFFu] | g_LutB[(p >> 16) & 0xFFu];
+        }
+    }
+}
+
+static VOID DispComputeAspectRect(ULONG SrcW, ULONG SrcH, ULONG DstW, ULONG DstH,
+                                  ULONG *OutX, ULONG *OutY, ULONG *OutW, ULONG *OutH)
+{
+    ULONGLONG lhs = (ULONGLONG)SrcW * (ULONGLONG)DstH;
+    ULONGLONG rhs = (ULONGLONG)DstW * (ULONGLONG)SrcH;
+    ULONG ow, oh;
+    if (lhs >= rhs) {
+        ow = DstW;
+        oh = (ULONG)(((ULONGLONG)DstW * (ULONGLONG)SrcH) / (ULONGLONG)SrcW);
+        if (oh == 0u) oh = 1u;
+        if (oh > DstH) oh = DstH;
+    } else {
+        oh = DstH;
+        ow = (ULONG)(((ULONGLONG)DstH * (ULONGLONG)SrcW) / (ULONGLONG)SrcH);
+        if (ow == 0u) ow = 1u;
+        if (ow > DstW) ow = DstW;
+    }
+    *OutW = ow;
+    *OutH = oh;
+    *OutX = (DstW - ow) / 2u;
+    *OutY = (DstH - oh) / 2u;
+}
+
+/* Single-pass fused dirty-row Clone blit: reads each cached source row ONCE, skips unchanged rows
+ * via g_ShadowVa (0 extra RAM!), and scales dirty rows to BOTH Target 0 and Target 1 in one pass! */
+static ULONG DispBlitCloneDualDirty(
+    PUCHAR Dst0, ULONG Dst0W, ULONG Dst0H, ULONG Dst0Pitch, BOOLEAN UseLut0,
+    PUCHAR Dst1, ULONG Dst1W, ULONG Dst1H, ULONG Dst1Pitch,
+    const UCHAR *Src, ULONG SrcW, ULONG SrcH, ULONG SrcPitch,
+    BOOLEAN IsRgba, BOOLEAN ForceAll)
+{
+    ULONG ox0, oy0, ow0, oh0;
+    ULONG ox1, oy1, ow1, oh1;
+    SIZE_T srcRowBytes = (SIZE_T)SrcW * 4u;
+    ULONG dirtyRows = 0u;
+    ULONG y0 = 0u, y1 = 0u;
+
+    DispComputeAspectRect(SrcW, SrcH, Dst0W, Dst0H, &ox0, &oy0, &ow0, &oh0);
+    DispComputeAspectRect(SrcW, SrcH, Dst1W, Dst1H, &ox1, &oy1, &ow1, &oh1);
+
+    for (ULONG x = 0u; x < ow0; x++) {
+        ULONG sx = (ULONG)(((ULONGLONG)x * (ULONGLONG)SrcW) / (ULONGLONG)ow0);
+        if (sx >= SrcW) sx = SrcW - 1u;
+        g_ScaleXMap[x] = sx;
+    }
+    for (ULONG x = 0u; x < ow1; x++) {
+        ULONG sx = (ULONG)(((ULONGLONG)x * (ULONGLONG)SrcW) / (ULONGLONG)ow1);
+        if (sx >= SrcW) sx = SrcW - 1u;
+        g_ScaleXMapDp[x] = sx;
+    }
+
+    if (ForceAll) {
+        for (ULONG y = 0u; y < oy0; y++) RtlZeroMemory(Dst0 + (SIZE_T)y * Dst0Pitch, (SIZE_T)Dst0W * 4u);
+        for (ULONG y = oy0 + oh0; y < Dst0H; y++) RtlZeroMemory(Dst0 + (SIZE_T)y * Dst0Pitch, (SIZE_T)Dst0W * 4u);
+        for (ULONG y = 0u; y < oy1; y++) RtlZeroMemory(Dst1 + (SIZE_T)y * Dst1Pitch, (SIZE_T)Dst1W * 4u);
+        for (ULONG y = oy1 + oh1; y < Dst1H; y++) RtlZeroMemory(Dst1 + (SIZE_T)y * Dst1Pitch, (SIZE_T)Dst1W * 4u);
+    }
+
+    for (ULONG sy = 0u; sy < SrcH; sy++) {
+        ULONG y0End = y0;
+        ULONG y1End = y1;
+        while (y0End < oh0 && (ULONG)(((ULONGLONG)y0End * (ULONGLONG)SrcH) / (ULONGLONG)oh0) == sy) y0End++;
+        while (y1End < oh1 && (ULONG)(((ULONGLONG)y1End * (ULONGLONG)SrcH) / (ULONGLONG)oh1) == sy) y1End++;
+
+        const UCHAR *srcRow = Src + (SIZE_T)sy * SrcPitch;
+        PUCHAR shRow = g_ShadowVa + (SIZE_T)sy * srcRowBytes;
+        if (!ForceAll && RtlCompareMemory(shRow, srcRow, srcRowBytes) == srcRowBytes) {
+            y0 = y0End;
+            y1 = y1End;
+            continue;
+        }
+        RtlCopyMemory(shRow, srcRow, srcRowBytes);
+        const ULONG *sRow = (const ULONG *)shRow;
+        dirtyRows++;
+
+        if (y0 < y0End) {
+            if (ox0 > 0u) RtlZeroMemory(g_ScaleRowBuf, (SIZE_T)ox0 * 4u);
+            if (ox0 + ow0 < Dst0W) RtlZeroMemory(&g_ScaleRowBuf[ox0 + ow0], (SIZE_T)(Dst0W - (ox0 + ow0)) * 4u);
+            DispScaleRow4x(&g_ScaleRowBuf[ox0], sRow, g_ScaleXMap, ow0, IsRgba, UseLut0);
+            for (ULONG y = y0; y < y0End; y++) {
+                RtlCopyMemory(Dst0 + (SIZE_T)(oy0 + y) * Dst0Pitch, g_ScaleRowBuf, (SIZE_T)Dst0W * 4u);
+            }
+        }
+        if (y1 < y1End) {
+            if (ox1 == 0u && oy1 == 0u && ow1 == SrcW && oh1 == SrcH && !IsRgba && (y1End - y1) == 1u) {
+                RtlCopyMemory(Dst1 + (SIZE_T)y1 * Dst1Pitch, sRow, srcRowBytes);
+            } else {
+                if (ox1 > 0u) RtlZeroMemory(g_ScaleRowBuf, (SIZE_T)ox1 * 4u);
+                if (ox1 + ow1 < Dst1W) RtlZeroMemory(&g_ScaleRowBuf[ox1 + ow1], (SIZE_T)(Dst1W - (ox1 + ow1)) * 4u);
+                DispScaleRow4x(&g_ScaleRowBuf[ox1], sRow, g_ScaleXMapDp, ow1, IsRgba, FALSE);
+                for (ULONG y = y1; y < y1End; y++) {
+                    RtlCopyMemory(Dst1 + (SIZE_T)(oy1 + y) * Dst1Pitch, g_ScaleRowBuf, (SIZE_T)Dst1W * 4u);
+                }
+            }
+        }
+        y0 = y0End;
+        y1 = y1End;
+    }
+    return dirtyRows;
+}
+
 static VOID DispBlitScaledAspect(PUCHAR Dst, ULONG DstW, ULONG DstH, ULONG DstPitch,
                                  const UCHAR *Src, ULONG SrcW, ULONG SrcH, ULONG SrcPitch,
                                  BOOLEAN IsRgba, BOOLEAN UseLut, BOOLEAN ClearBorders)
@@ -1840,6 +2364,12 @@ static VOID DispBlitScaledAspect(PUCHAR Dst, ULONG DstW, ULONG DstH, ULONG DstPi
         if (sy >= SrcH) sy = SrcH - 1u;
         if (sy != prevSy) {
             const ULONG *srcRow = (const ULONG *)(Src + (SIZE_T)sy * SrcPitch);
+            if (SrcW <= 4096u) {
+                /* Burst-copy once from potentially Write-Combined (WC) primary BO into L1-cached
+                 * line buffer so per-pixel horizontal resampling never issues uncached WC loads! */
+                RtlCopyMemory(g_ScaleSrcRowBuf, srcRow, (SIZE_T)SrcW * 4u);
+                srcRow = g_ScaleSrcRowBuf;
+            }
             ULONG *rowOut = &g_ScaleRowBuf[outX];
             if (!IsRgba && !UseLut) {
                 for (ULONG x = 0u; x < outW; x++) {
@@ -2035,11 +2565,35 @@ static BOOLEAN DispTryZeroCopyDirectScanout(A740_ALLOCATION *Al, ULONG SrcPitch,
     if (mdl == NULL || CopyW < 2u || CopyH == 0u) {
         return FALSE;
     }
-    pfns = MmGetMdlPfnArray(mdl);
-    if (pfns == NULL) {
+    if (!IsG116GateOpen(g_DispCcVa, FALSE)) {
         return FALSE;
     }
-    if (!DispComputeDirectScanoutPa(((ULONGLONG)pfns[0]) << PAGE_SHIFT,
+    if (!g_MdssSmmuActive) {
+        if (g_MdssSmmuAttempted) {
+            return FALSE;
+        }
+        g_MdssSmmuAttempted = TRUE;
+        if (!DispSetupMdssSmmuBypass()) {
+            g_ZeroCopyHwVerified = FALSE;
+            return FALSE;
+        }
+    }
+    ULONGLONG mdlBase = 0ULL;
+    if (Al->Bo != NULL && !knownContig && DispMdssSmmuStage1Active() && BoIsWc(Al->Bo)) {
+        ULONG iova = DispMdssEnsureBoIova(Al->Bo);
+        if (iova == 0u) {
+            return FALSE;
+        }
+        mdlBase = (ULONGLONG)iova;
+        knownContig = TRUE;
+    } else {
+        pfns = MmGetMdlPfnArray(mdl);
+        if (pfns == NULL) {
+            return FALSE;
+        }
+        mdlBase = ((ULONGLONG)pfns[0]) << PAGE_SHIFT;
+    }
+    if (!DispComputeDirectScanoutPa(mdlBase,
                                     Al->Bo != NULL ? (ULONGLONG)Al->Bo->Size : 0ULL,
                                     (BOOLEAN)(Al->Bo != NULL),
                                     Al->Desc.bo_offset, SrcPitch, CopyH,
@@ -2054,23 +2608,11 @@ static BOOLEAN DispTryZeroCopyDirectScanout(A740_ALLOCATION *Al, ULONG SrcPitch,
         return FALSE;
     }
     if (!knownContig) {
+        pfns = MmGetMdlPfnArray(mdl);
         for (i = 1u; i < pageCount; i++) {
             if (pfns[i] != pfns[i - 1u] + 1u) {
                 return FALSE; /* non-contiguous pages: fall back safely to dirty-row copy */
             }
-        }
-    }
-    if (!IsG116GateOpen(g_DispCcVa, FALSE)) {
-        return FALSE;
-    }
-    if (!g_MdssSmmuActive) {
-        if (g_MdssSmmuAttempted) {
-            return FALSE;
-        }
-        g_MdssSmmuAttempted = TRUE;
-        if (!DispSetupMdssSmmuBypass()) {
-            g_ZeroCopyHwVerified = FALSE;
-            return FALSE;
         }
     }
     rightPa = g_RightUsesSrcXy ? basePa : (basePa + (ULONGLONG)mdp_compute_dual_dsi_right_offset(CopyW, 4u));
@@ -2141,8 +2683,12 @@ static BOOLEAN DispTryImmediateDirectFlip(A740_ALLOCATION *Al, PHYSICAL_ADDRESS 
         g_MdpVa == NULL || g_DispCcVa == NULL ||
         InterlockedCompareExchange(&g_DisplayBlank, 0, 0) != 0 ||
         InterlockedCompareExchange(&g_Tgt0SrcId, 0, 0) < 0 ||
-        Al == NULL || Al->Bo == NULL || !Al->Bo->Contiguous || Al->Bo->Mdl == NULL) {
+        Al == NULL || Al->Bo == NULL || Al->Bo->Mdl == NULL) {
         return FALSE;
+    }
+    ULONG boIova = (ULONG)InterlockedCompareExchange((LONG volatile *)&Al->Bo->MdssIova, 0, 0);
+    if (!Al->Bo->Contiguous && boIova == 0u) {
+        return FALSE; /* First flip of a scattered BO maps MDSS Stage-1 IOVA at PASSIVE_LEVEL */
     }
     if (a740_rot_needs_sw_transform(
             (uint32_t)InterlockedCompareExchange(&g_ActiveRotation, 0, 0),
@@ -2176,11 +2722,17 @@ static BOOLEAN DispTryImmediateDirectFlip(A740_ALLOCATION *Al, PHYSICAL_ADDRESS 
     if (copyW != g_PostInfo.Width || copyH != g_PostInfo.Height) {
         return FALSE;
     }
-    pfns = MmGetMdlPfnArray(Al->Bo->Mdl);
-    if (pfns == NULL) {
-        return FALSE;
+    ULONGLONG mdlBase = 0ULL;
+    if (boIova != 0u) {
+        mdlBase = (ULONGLONG)boIova;
+    } else {
+        pfns = MmGetMdlPfnArray(Al->Bo->Mdl);
+        if (pfns == NULL) {
+            return FALSE;
+        }
+        mdlBase = ((ULONGLONG)pfns[0]) << PAGE_SHIFT;
     }
-    if (!DispComputeDirectScanoutPa(((ULONGLONG)pfns[0]) << PAGE_SHIFT,
+    if (!DispComputeDirectScanoutPa(mdlBase,
                                     (ULONGLONG)Al->Bo->Size,
                                     TRUE,
                                     Al->Desc.bo_offset, srcPitch, copyH,
@@ -2316,37 +2868,142 @@ VOID DispScanoutWork(VOID)
                 if (sizeH < rawH) rawH = sizeH;
 
                 if (swRot == 0u && rawW > 0u && rawH > 0u && (rawW != fbW || rawH != fbH)) {
-                    /* Scaled / Clone mode: aspect-ratio-preserving centered blit into panel FB */
+                    /* Scaled / Clone mode: aspect-ratio-preserving centered blit into panel FB.
+                     * When Clone mode is active on both Target 0 and Target 1, fuse both targets into a
+                     * single-pass dirty-row cached blit (reusing g_ShadowVa, 0 extra RAM) -> 10x faster! */
                     BOOLEAN needRevert = (BOOLEAN)(g_LastDirectPa != 0ULL);
-                    BOOLEAN clearBorders = (BOOLEAN)(needRevert ||
-                                                     g_Tgt0LastScaledSrcW != rawW || g_Tgt0LastScaledSrcH != rawH);
                     BOOLEAN isRgba = (al->Desc.format == 32u);
-                    DispBlitScaledAspect((PUCHAR)g_FbVa, fbW, fbH, g_PostInfo.Pitch,
-                                         src, rawW, rawH, srcPitch, isRgba, g_LutActive, clearBorders);
-                    g_Tgt0LastScaledSrcW = rawW;
-                    g_Tgt0LastScaledSrcH = rawH;
-                    g_ShadowDirty = TRUE;
-                    ULONG revertFrame = (g_IntfTimingValid && g_MdpVa != NULL)
-                                      ? MmioR32(g_MdpVa, DPU_INTF1_OFFSET + DPU_INTF_FRAME_COUNT_REG)
-                                      : 0u;
-                    ULONG revertCtlFlush = (g_IntfTimingValid && g_MdpVa != NULL)
-                                         ? MmioR32(g_MdpVa, g_ActiveCtlOff + DPU_CTL_FLUSH)
-                                         : 0u;
-                    if (g_LastDirectPa != 0ULL) {
-                        KeMemoryBarrier();
-                        DispRevertToSplashFbEx(FALSE, al);
+                    LONG t0Src = InterlockedCompareExchange(&g_Tgt0SrcId, 0, 0);
+                    LONG t1Src = InterlockedCompareExchange(&g_Tgt1SrcId, 0, 0);
+                    ULONG dst1W = g_DpCommitTiming.h_active;
+                    ULONG dst1H = g_DpCommitTiming.v_active;
+                    BOOLEAN canFusedClone = (BOOLEAN)(
+                        t0Src >= 0 && t1Src == t0Src &&
+                        InterlockedCompareExchange(&g_DpActive, 0, 0) != 0 &&
+                        InterlockedCompareExchange(&g_DpVisible, 0, 0) != 0 &&
+                        dst1W > 0u && dst1W <= 4096u && dst1H > 0u &&
+                        g_ShadowVa != NULL && rawW <= 4096u &&
+                        ((SIZE_T)rawW * 4u * (SIZE_T)rawH) <= g_FbBytes &&
+                        (InterlockedCompareExchangePointer((PVOID volatile *)&g_DpFlipAlloc, NULL, NULL) == al));
+                    BOOLEAN fusedClone = FALSE;
+                    if (canFusedClone && DispDpEnsureStaging(dst1W, dst1H) &&
+                        g_DpStagingVa != NULL && g_DpStagingPa != 0ULL &&
+                        g_DpStagingPitch >= dst1W * 4u &&
+                        g_DpStagingBytes >= (SIZE_T)dst1W * (SIZE_T)dst1H * 4u) {
+                        fusedClone = TRUE;
                     }
-                    DispRecordCommittedFlip(addr, pendingId, needRevert, revertFrame, revertCtlFlush, g_IntfTimingValid);
-                    g_ScanCount++;
-                    if (g_ScanCount <= 10u || (g_ScanCount % 120u) == 0u ||
-                        InterlockedCompareExchange(&g_PostCommitDiag, 0, 0) > 0) {
-                        if (InterlockedCompareExchange(&g_PostCommitDiag, 0, 0) > 0) {
-                            InterlockedDecrement(&g_PostCommitDiag);
+
+                    if (fusedClone) {
+                        LARGE_INTEGER freq = { 0 }, t0, t1;
+                        BOOLEAN forceAll = (BOOLEAN)(
+                            g_ShadowDirty || needRevert ||
+                            g_DpLastDirectPa != g_DpStagingPa ||
+                            g_CloneShadowW != rawW || g_CloneShadowH != rawH ||
+                            g_Tgt0LastScaledSrcW != rawW || g_Tgt0LastScaledSrcH != rawH ||
+                            g_DpLastScaledSrcW != rawW || g_DpLastScaledSrcH != rawH ||
+                            isRgba != g_LastScanRgba || g_LutActive != g_CloneLastLut);
+                        t0 = KeQueryPerformanceCounter(&freq);
+                        ULONG dirtyRows = DispBlitCloneDualDirty(
+                            (PUCHAR)g_FbVa, fbW, fbH, g_PostInfo.Pitch, g_LutActive,
+                            (PUCHAR)g_DpStagingVa, dst1W, dst1H, g_DpStagingPitch,
+                            src, rawW, rawH, srcPitch, isRgba, forceAll);
+                        t1 = KeQueryPerformanceCounter(NULL);
+                        ULONG us = (freq.QuadPart > 0)
+                                 ? (ULONG)(((t1.QuadPart - t0.QuadPart) * 1000000LL) / freq.QuadPart) : 0u;
+                        g_CloneUsSum += us;
+                        g_CloneUsCount++;
+                        g_LastScanRgba = isRgba;
+                        g_CloneLastLut = g_LutActive;
+                        g_CloneShadowW = rawW;
+                        g_CloneShadowH = rawH;
+                        g_Tgt0LastScaledSrcW = rawW;
+                        g_Tgt0LastScaledSrcH = rawH;
+                        g_DpLastScaledSrcW = rawW;
+                        g_DpLastScaledSrcH = rawH;
+                        g_ShadowDirty = FALSE;
+
+                        KeMemoryBarrier();
+                        /* Ensure Target 1 (DP) points to staging buffer with BGRX unpack */
+                        {
+                            int dualLm = (int)InterlockedCompareExchange(&g_DpActiveDualLm, 0, 0);
+                            BOOLEAN fmtChanged = (BOOLEAN)(g_DpCurUnpack != DPU9_UNPACK_BGRX);
+                            if (g_DpLastDirectPa != g_DpStagingPa || fmtChanged) {
+                                A740_DP_HW_IO dpIo;
+                                DispDpMakeMdpIo(&dpIo);
+                                if (fmtChanged && g_MdpVa != NULL) {
+                                    MmioW32(g_MdpVa, DPU9_SSPP_VIG2_OFFSET + DPU9_SSPP_SRC_UNPACK_PATTERN, DPU9_UNPACK_BGRX);
+                                    if (dualLm) {
+                                        MmioW32(g_MdpVa, DPU9_SSPP_VIG3_OFFSET + DPU9_SSPP_SRC_UNPACK_PATTERN, DPU9_UNPACK_BGRX);
+                                    }
+                                    g_DpCurUnpack = DPU9_UNPACK_BGRX;
+                                }
+                                a740_dpu9_dp_flip_dual(&dpIo, (uint32_t)g_DpStagingPa, g_DpStagingPitch, dst1W, dualLm);
+                                g_DpLastDirectPa = g_DpStagingPa;
+                            }
+                            LONG64 dpPend = InterlockedCompareExchange64(&g_DpMpoPendingPresentId, 0, 0);
+                            g_DpCommittedAddr = g_DpFlipAddr;
+                            if (dpPend != 0) {
+                                InterlockedExchange64(&g_DpMpoCommittedPresentId, dpPend);
+                            }
+                            g_DpScanCount++;
+                            InterlockedExchange(&g_DpScanPending, 0);
                         }
-                        LogPrint("disp: scaled/clone scanout #%u (%ux%u->%ux%u pitch=%u pid=%llu)\n",
-                                 g_ScanCount, rawW, rawH, fbW, fbH, srcPitch, pendingId);
+
+                        ULONG revertFrame = (g_IntfTimingValid && g_MdpVa != NULL)
+                                          ? MmioR32(g_MdpVa, DPU_INTF1_OFFSET + DPU_INTF_FRAME_COUNT_REG)
+                                          : 0u;
+                        ULONG revertCtlFlush = (g_IntfTimingValid && g_MdpVa != NULL)
+                                             ? MmioR32(g_MdpVa, g_ActiveCtlOff + DPU_CTL_FLUSH)
+                                             : 0u;
+                        if (g_LastDirectPa != 0ULL) {
+                            DispRevertToSplashFbEx(FALSE, al);
+                        }
+                        DispRecordCommittedFlip(addr, pendingId, needRevert, revertFrame, revertCtlFlush, g_IntfTimingValid);
+                        g_ScanCount++;
+                        if (g_ScanCount <= 10u || (g_ScanCount % 120u) == 0u ||
+                            InterlockedCompareExchange(&g_PostCommitDiag, 0, 0) > 0) {
+                            if (InterlockedCompareExchange(&g_PostCommitDiag, 0, 0) > 0) {
+                                InterlockedDecrement(&g_PostCommitDiag);
+                            }
+                            ULONG avgUs = g_CloneUsCount ? (ULONG)(g_CloneUsSum / g_CloneUsCount) : us;
+                            LogPrint("disp: fused-clone scanout #%u (%ux%u->%ux%u+%ux%u dirty=%u/%u last=%u us avg=%u us contig=%u pid=%llu)\n",
+                                     g_ScanCount, rawW, rawH, fbW, fbH, dst1W, dst1H, dirtyRows, rawH,
+                                     us, avgUs, (al->Bo && al->Bo->Contiguous) ? 1u : 0u, pendingId);
+                        }
+                    } else {
+                        BOOLEAN clearBorders = (BOOLEAN)(needRevert ||
+                                                         g_Tgt0LastScaledSrcW != rawW || g_Tgt0LastScaledSrcH != rawH);
+                        DispBlitScaledAspect((PUCHAR)g_FbVa, fbW, fbH, g_PostInfo.Pitch,
+                                             src, rawW, rawH, srcPitch, isRgba, g_LutActive, clearBorders);
+                        g_Tgt0LastScaledSrcW = rawW;
+                        g_Tgt0LastScaledSrcH = rawH;
+                        g_CloneShadowW = 0u;
+                        g_CloneShadowH = 0u;
+                        g_ShadowDirty = TRUE;
+                        ULONG revertFrame = (g_IntfTimingValid && g_MdpVa != NULL)
+                                          ? MmioR32(g_MdpVa, DPU_INTF1_OFFSET + DPU_INTF_FRAME_COUNT_REG)
+                                          : 0u;
+                        ULONG revertCtlFlush = (g_IntfTimingValid && g_MdpVa != NULL)
+                                             ? MmioR32(g_MdpVa, g_ActiveCtlOff + DPU_CTL_FLUSH)
+                                             : 0u;
+                        if (g_LastDirectPa != 0ULL) {
+                            KeMemoryBarrier();
+                            DispRevertToSplashFbEx(FALSE, al);
+                        }
+                        DispRecordCommittedFlip(addr, pendingId, needRevert, revertFrame, revertCtlFlush, g_IntfTimingValid);
+                        g_ScanCount++;
+                        if (g_ScanCount <= 10u || (g_ScanCount % 120u) == 0u ||
+                            InterlockedCompareExchange(&g_PostCommitDiag, 0, 0) > 0) {
+                            if (InterlockedCompareExchange(&g_PostCommitDiag, 0, 0) > 0) {
+                                InterlockedDecrement(&g_PostCommitDiag);
+                            }
+                            LogPrint("disp: scaled/clone scanout #%u (%ux%u->%ux%u pitch=%u pid=%llu)\n",
+                                     g_ScanCount, rawW, rawH, fbW, fbH, srcPitch, pendingId);
+                        }
                     }
                 } else {
+                    g_CloneShadowW = 0u;
+                    g_CloneShadowH = 0u;
                     if (swRot != 0u) {
                         copyW = rawW;
                         copyH = rawH;
@@ -2558,29 +3215,36 @@ static VOID DispDpMakeMdpIo(A740_DP_HW_IO *io)
 static VOID DispDpFreeStaging(VOID)
 {
     if (g_DpStagingMdl != NULL) {
-        TgFreeContiguousMdl(g_DpStagingMdl, g_DpStagingVa, g_DpStagingBytes);
+        if (g_DpStagingScattered) {
+            if (g_DpStagingPa != 0ULL) {
+                DispMdssUnmapIova((ULONG)g_DpStagingPa);
+            }
+            TgFreePhysicalMdl(g_DpStagingMdl, g_DpStagingVa);
+        } else {
+            TgFreeContiguousMdl(g_DpStagingMdl, g_DpStagingVa, g_DpStagingBytes);
+        }
         g_DpStagingMdl = NULL;
         g_DpStagingVa = NULL;
         g_DpStagingPa = 0ULL;
         g_DpStagingBytes = 0u;
         g_DpStagingPitch = 0u;
+        g_DpStagingScattered = FALSE;
     }
 }
 
 static BOOLEAN DispDpEnsureStaging(UINT W, UINT H)
 {
     ULONG pitch = W * 4u;
-    SIZE_T bytes = (SIZE_T)pitch * (SIZE_T)H;
-    PMDL mdl;
+    SIZE_T bytes = ROUND_TO_PAGES((SIZE_T)pitch * (SIZE_T)H);
+    PMDL mdl = NULL;
     PVOID va = NULL;
     PPFN_NUMBER pfns;
-    ULONGLONG pa;
+    ULONGLONG pa = 0ULL;
+    BOOLEAN scattered = FALSE;
 
     if (W == 0u || H == 0u || bytes == 0u) {
         return FALSE;
     }
-    /* Grow-only contiguous staging buffer: reusing an already-allocated >=bytes buffer
-     * across 4K <-> 1080p mode switches avoids <4GB fragmentation and stale-DMA risks. */
     if (g_DpStagingMdl != NULL && g_DpStagingBytes >= bytes) {
         if (g_DpStagingPitch != pitch) {
             RtlZeroMemory(g_DpStagingVa, bytes);
@@ -2590,25 +3254,65 @@ static BOOLEAN DispDpEnsureStaging(UINT W, UINT H)
         return TRUE;
     }
     DispDpFreeStaging();
-    mdl = TgAllocContiguousMdl(bytes, &va);
-    if (mdl == NULL || va == NULL) {
-        if (mdl != NULL) TgFreeContiguousMdl(mdl, va, bytes);
-        LogPrint("disp: DP staging contiguous alloc %ux%u (%llu B) failed\n", W, H, (ULONGLONG)bytes);
-        return FALSE;
+
+    if (DispMdssSmmuStage1Active()) {
+        /* MDSS SMMU Stage-1 active: allocate scattered 4KB MmWriteCombined pages anywhere in
+         * 8..16 GB RAM -> NEVER fails on hot-plug or fragmented <4 GiB memory! */
+        mdl = TgAllocScatteredWcMdl(bytes);
+        if (mdl != NULL) {
+            va = MmMapLockedPagesSpecifyCache(mdl, KernelMode, MmWriteCombined, NULL, FALSE,
+                                              NormalPagePriority | MdlMappingNoExecute);
+            ULONG iova = (va != NULL) ? DispMdssMapMdl(mdl, bytes, FALSE) : 0u;
+            if (va != NULL && iova != 0u) {
+                pa = (ULONGLONG)iova;
+                scattered = TRUE;
+                LogPrint("disp: DP staging scattered WC %ux%u (%llu KB) -> MDSS IOVA=0x%llx\n",
+                         W, H, (ULONGLONG)bytes / 1024ULL, pa);
+            } else {
+                if (iova != 0u) DispMdssUnmapIova(iova);
+                TgFreePhysicalMdl(mdl, va);
+                mdl = NULL;
+                va = NULL;
+            }
+        }
     }
-    pfns = MmGetMdlPfnArray(mdl);
-    pa = (pfns != NULL) ? (((ULONGLONG)pfns[0]) << PAGE_SHIFT) : 0ULL;
-    if (pa == 0ULL || pa > 0xFFFFFFFFULL || (pa + bytes) > 0x100000000ULL) {
-        TgFreeContiguousMdl(mdl, va, bytes);
-        LogPrint("disp: DP staging PA 0x%llx outside 32-bit MDP range\n", pa);
-        return FALSE;
+
+    if (mdl == NULL) {
+        mdl = TgAllocContiguousMdl(bytes, &va);
+        if (mdl == NULL || va == NULL) {
+            if (mdl != NULL) {
+                TgFreeContiguousMdl(mdl, va, bytes);
+                mdl = NULL;
+                va = NULL;
+            }
+            SIZE_T target = (bytes * 4 > (128ULL * 1024ULL * 1024ULL))
+                            ? (bytes * 4) : (128ULL * 1024ULL * 1024ULL);
+            if (MsmShrinkPurge(target) > 0) {
+                mdl = TgAllocContiguousMdl(bytes, &va);
+            }
+        }
+        if (mdl == NULL || va == NULL) {
+            if (mdl != NULL) TgFreeContiguousMdl(mdl, va, bytes);
+            LogPrint("disp: DP staging contiguous alloc %ux%u (%llu B) failed\n", W, H, (ULONGLONG)bytes);
+            return FALSE;
+        }
+        pfns = MmGetMdlPfnArray(mdl);
+        pa = (pfns != NULL) ? (((ULONGLONG)pfns[0]) << PAGE_SHIFT) : 0ULL;
+        if (pa == 0ULL || pa > 0xFFFFFFFFULL || (pa + bytes) > 0x100000000ULL) {
+            TgFreeContiguousMdl(mdl, va, bytes);
+            LogPrint("disp: DP staging PA 0x%llx outside 32-bit MDP range\n", pa);
+            return FALSE;
+        }
     }
+
     RtlZeroMemory(va, bytes);
+    KeMemoryBarrier();
     g_DpStagingMdl = mdl;
     g_DpStagingVa = va;
     g_DpStagingPa = pa;
     g_DpStagingBytes = bytes;
     g_DpStagingPitch = pitch;
+    g_DpStagingScattered = scattered;
     return TRUE;
 }
 
@@ -2707,6 +3411,8 @@ static BOOLEAN DispDpPipelineEnable(const A740_DP_TIMING *Timing)
         int dualLm     = a740_dpu9_dp_needs_dual_lm(Timing);
         g_DpCommitTiming = *Timing;
         g_DpLastDirectPa = g_DpStagingPa;
+        g_DpCurUnpack = DPU9_UNPACK_BGRX;
+        g_DpZeroCopyCount = 0u;
         g_DpLastScaledSrcW = 0u;
         g_DpLastScaledSrcH = 0u;
         g_DpScanCount = 0u;
@@ -2748,8 +3454,12 @@ static BOOLEAN DispTryImmediateDpDirectFlip(A740_ALLOCATION *Al, PHYSICAL_ADDRES
     if (!g_DispStarted || !g_MdssSmmuActive || g_MdpVa == NULL || g_DispCcVa == NULL ||
         InterlockedCompareExchange(&g_DpActive, 0, 0) == 0 ||
         InterlockedCompareExchange(&g_DpVisible, 0, 0) == 0 ||
-        Al == NULL || Al->Desc.format == 32u || Al->Bo == NULL || !Al->Bo->Contiguous || Al->Bo->Mdl == NULL) {
+        Al == NULL || Al->Bo == NULL || Al->Bo->Mdl == NULL) {
         return FALSE;
+    }
+    ULONG dpBoIova = (ULONG)InterlockedCompareExchange((LONG volatile *)&Al->Bo->MdssIova, 0, 0);
+    if (!Al->Bo->Contiguous && dpBoIova == 0u) {
+        return FALSE; /* First flip maps MDSS Stage-1 IOVA at PASSIVE_LEVEL in DispDpScanoutWork */
     }
     {
         ULONG fastFence = MsmBoLastFenceFast(Al->Bo);
@@ -2775,11 +3485,17 @@ static BOOLEAN DispTryImmediateDpDirectFlip(A740_ALLOCATION *Al, PHYSICAL_ADDRES
     if (srcW != dstW || srcH != dstH) {
         return FALSE; /* Scaled/Clone mode -> must use DispDpScanoutWork scaler */
     }
-    pfns = MmGetMdlPfnArray(Al->Bo->Mdl);
-    if (pfns == NULL) {
-        return FALSE;
+    ULONGLONG dpMdlBase = 0ULL;
+    if (dpBoIova != 0u) {
+        dpMdlBase = (ULONGLONG)dpBoIova;
+    } else {
+        pfns = MmGetMdlPfnArray(Al->Bo->Mdl);
+        if (pfns == NULL) {
+            return FALSE;
+        }
+        dpMdlBase = ((ULONGLONG)pfns[0]) << PAGE_SHIFT;
     }
-    if (!DispComputeDirectScanoutPa(((ULONGLONG)pfns[0]) << PAGE_SHIFT,
+    if (!DispComputeDirectScanoutPa(dpMdlBase,
                                     (ULONGLONG)Al->Bo->Size, TRUE,
                                     Al->Desc.bo_offset, srcPitch, srcH, &basePa, NULL)) {
         return FALSE;
@@ -2787,15 +3503,25 @@ static BOOLEAN DispTryImmediateDpDirectFlip(A740_ALLOCATION *Al, PHYSICAL_ADDRES
     if (!IsG116GateOpenQuiet(g_DispCcVa)) {
         return FALSE;
     }
+    ULONG wantUnpack = mdp_sspp_unpack_for_format(Al->Desc.format, DPU9_UNPACK_BGRX);
     /* Non-blocking atomic try-lock: safe at DIRQL */
     if (InterlockedCompareExchange(&g_DpDirectFlipBusy, 1, 0) != 0) {
         return FALSE;
     }
+    ULONG zcNum = 0u;
     if (InterlockedCompareExchange(&g_DpActive, 0, 0) != 0) {
-        if (basePa != g_DpLastDirectPa) {
+        int dualLm = (int)InterlockedCompareExchange(&g_DpActiveDualLm, 0, 0);
+        BOOLEAN fmtChanged = (BOOLEAN)(wantUnpack != g_DpCurUnpack);
+        if (basePa != g_DpLastDirectPa || fmtChanged) {
+            if (fmtChanged) {
+                MmioW32(g_MdpVa, DPU9_SSPP_VIG2_OFFSET + DPU9_SSPP_SRC_UNPACK_PATTERN, wantUnpack);
+                if (dualLm) {
+                    MmioW32(g_MdpVa, DPU9_SSPP_VIG3_OFFSET + DPU9_SSPP_SRC_UNPACK_PATTERN, wantUnpack);
+                }
+                g_DpCurUnpack = wantUnpack;
+            }
             DispDpMakeMdpIo(&io);
-            a740_dpu9_dp_flip_dual(&io, (uint32_t)basePa, srcPitch, dstW,
-                                   (int)InterlockedCompareExchange(&g_DpActiveDualLm, 0, 0));
+            a740_dpu9_dp_flip_dual(&io, (uint32_t)basePa, srcPitch, dstW, dualLm);
             g_DpLastDirectPa = basePa;
         }
         g_DpCommittedAddr = PrimaryAddr;
@@ -2803,8 +3529,14 @@ static BOOLEAN DispTryImmediateDpDirectFlip(A740_ALLOCATION *Al, PHYSICAL_ADDRES
             InterlockedExchange64(&g_DpMpoCommittedPresentId, (LONG64)PresentId);
         }
         g_DpScanCount++;
+        g_DpZeroCopyCount++;
+        zcNum = g_DpZeroCopyCount;
     }
     InterlockedExchange(&g_DpDirectFlipBusy, 0);
+    if (KeGetCurrentIrql() == PASSIVE_LEVEL && (zcNum == 1u || (zcNum % 300u) == 0u)) {
+        LogPrint("disp: DP ZERO-COPY immediate flip #%u pa=0x%llx (%ux%u pitch=%u fmt=%u)\n",
+                 zcNum, basePa, srcW, srcH, srcPitch, Al->Desc.format);
+    }
     return TRUE;
 }
 
@@ -2852,21 +3584,47 @@ static VOID DispDpScanoutWork(VOID)
         }
         DispDpMakeMdpIo(&io);
 
-        /* Fast path: 1:1 zero-copy direct scanout on VIG2 (+VIG3 for >2560px) if contiguous <4GB BGRA/BGRX */
-        if (g_MdssSmmuActive && al->Bo != NULL && al->Bo->Contiguous && al->Bo->Mdl != NULL &&
-            al->Desc.format != 32u && srcW == dstW && srcH == dstH) {
-            PPFN_NUMBER pfns = MmGetMdlPfnArray(al->Bo->Mdl);
+        /* Ensure MDSS SMMU bypass is active even in Second-screen-only mode before Target 0 ever scans out */
+        if (!g_MdssSmmuActive && !g_MdssSmmuAttempted && g_DispCcVa != NULL && IsG116GateOpen(g_DispCcVa, FALSE)) {
+            g_MdssSmmuAttempted = TRUE;
+            if (!DispSetupMdssSmmuBypass()) {
+                g_ZeroCopyHwVerified = FALSE;
+            }
+        }
+
+        /* Fast path: 1:1 zero-copy direct scanout on VIG2 (+VIG3 for >2560px) via either
+         * MDSS SMMU Stage-1 scattered WC IOVA (0x40000000+) or contiguous <4GB PA! */
+        if (g_MdssSmmuActive && al->Bo != NULL && al->Bo->Mdl != NULL &&
+            (al->Bo->Contiguous || (DispMdssSmmuStage1Active() && BoIsWc(al->Bo))) &&
+            srcW == dstW && srcH == dstH) {
+            ULONGLONG dpMdlBase = 0ULL;
+            if (!al->Bo->Contiguous) {
+                ULONG iova = DispMdssEnsureBoIova(al->Bo);
+                if (iova != 0u) dpMdlBase = (ULONGLONG)iova;
+            } else {
+                PPFN_NUMBER pfns = MmGetMdlPfnArray(al->Bo->Mdl);
+                if (pfns != NULL) dpMdlBase = ((ULONGLONG)pfns[0]) << PAGE_SHIFT;
+            }
             ULONGLONG basePa = 0ULL;
-            if (pfns != NULL &&
-                DispComputeDirectScanoutPa(((ULONGLONG)pfns[0]) << PAGE_SHIFT,
+            if (dpMdlBase != 0ULL &&
+                DispComputeDirectScanoutPa(dpMdlBase,
                                            (ULONGLONG)al->Bo->Size, TRUE,
                                            al->Desc.bo_offset, srcPitch, srcH, &basePa, NULL)) {
+                ULONG wantUnpack = mdp_sspp_unpack_for_format(al->Desc.format, DPU9_UNPACK_BGRX);
+                int dualLm = (int)InterlockedCompareExchange(&g_DpActiveDualLm, 0, 0);
                 while (InterlockedCompareExchange(&g_DpDirectFlipBusy, 1, 0) != 0) {
                     KeStallExecutionProcessor(1u);
                 }
-                if (basePa != g_DpLastDirectPa) {
-                    a740_dpu9_dp_flip_dual(&io, (uint32_t)basePa, srcPitch, dstW,
-                                           (int)InterlockedCompareExchange(&g_DpActiveDualLm, 0, 0));
+                BOOLEAN fmtChanged = (BOOLEAN)(wantUnpack != g_DpCurUnpack);
+                if (basePa != g_DpLastDirectPa || fmtChanged) {
+                    if (fmtChanged && g_MdpVa != NULL) {
+                        MmioW32(g_MdpVa, DPU9_SSPP_VIG2_OFFSET + DPU9_SSPP_SRC_UNPACK_PATTERN, wantUnpack);
+                        if (dualLm) {
+                            MmioW32(g_MdpVa, DPU9_SSPP_VIG3_OFFSET + DPU9_SSPP_SRC_UNPACK_PATTERN, wantUnpack);
+                        }
+                        g_DpCurUnpack = wantUnpack;
+                    }
+                    a740_dpu9_dp_flip_dual(&io, (uint32_t)basePa, srcPitch, dstW, dualLm);
                     g_DpLastDirectPa = basePa;
                 }
                 g_DpCommittedAddr = addr;
@@ -2874,8 +3632,9 @@ static VOID DispDpScanoutWork(VOID)
                     InterlockedExchange64(&g_DpMpoCommittedPresentId, dpPendingId);
                 }
                 g_DpScanCount++;
+                g_DpZeroCopyCount++;
                 InterlockedExchange(&g_DpDirectFlipBusy, 0);
-                if (g_DpScanCount <= 10u || (g_DpScanCount % 300u) == 0u) {
+                if (g_DpZeroCopyCount <= 10u || (g_DpZeroCopyCount % 300u) == 0u) {
                     ULONG fcnt = (g_MdpVa != NULL) ? MmioR32(g_MdpVa, DPU9_INTF0_OFFSET + DPU9_INTF_FRAME_COUNT) : 0u;
                     ULONG intr = (g_MdpVa != NULL) ? MmioR32(g_MdpVa, DPU9_INTF0_OFFSET + 0x2C4u) : 0u;
                     ULONG p0 = 0u, pMid = 0u;
@@ -2884,8 +3643,9 @@ static VOID DispDpScanoutWork(VOID)
                         p0 = pix[0];
                         pMid = pix[(SIZE_T)(srcH / 2u) * (srcPitch / 4u) + (srcW / 2u)];
                     }
-                    LogPrint("disp: DP ZERO-COPY scanout #%u pa=0x%llx (%ux%u pitch=%u) pid=%llu px=%08x/%08x intf0Frame=%u intr=0x%x\n",
-                             g_DpScanCount, basePa, srcW, srcH, srcPitch, (ULONGLONG)dpPendingId, p0, pMid, fcnt, intr);
+                    LogPrint("disp: DP ZERO-COPY scanout #%u pa=0x%llx (%ux%u pitch=%u fmt=%u) pid=%llu px=%08x/%08x intf0Frame=%u intr=0x%x\n",
+                             g_DpZeroCopyCount, basePa, srcW, srcH, srcPitch, al->Desc.format,
+                             (ULONGLONG)dpPendingId, p0, pMid, fcnt, intr);
                 }
                 KeReleaseMutex(&g_ScanLock, FALSE);
                 return;
@@ -2922,10 +3682,20 @@ static VOID DispDpScanoutWork(VOID)
                     }
                 }
                 KeMemoryBarrier();
-                if (g_DpLastDirectPa != g_DpStagingPa) {
-                    a740_dpu9_dp_flip_dual(&io, (uint32_t)g_DpStagingPa, g_DpStagingPitch, dstW,
-                                           (int)InterlockedCompareExchange(&g_DpActiveDualLm, 0, 0));
-                    g_DpLastDirectPa = g_DpStagingPa;
+                {
+                    int dualLm = (int)InterlockedCompareExchange(&g_DpActiveDualLm, 0, 0);
+                    BOOLEAN fmtChanged = (BOOLEAN)(g_DpCurUnpack != DPU9_UNPACK_BGRX);
+                    if (g_DpLastDirectPa != g_DpStagingPa || fmtChanged) {
+                        if (fmtChanged && g_MdpVa != NULL) {
+                            MmioW32(g_MdpVa, DPU9_SSPP_VIG2_OFFSET + DPU9_SSPP_SRC_UNPACK_PATTERN, DPU9_UNPACK_BGRX);
+                            if (dualLm) {
+                                MmioW32(g_MdpVa, DPU9_SSPP_VIG3_OFFSET + DPU9_SSPP_SRC_UNPACK_PATTERN, DPU9_UNPACK_BGRX);
+                            }
+                            g_DpCurUnpack = DPU9_UNPACK_BGRX;
+                        }
+                        a740_dpu9_dp_flip_dual(&io, (uint32_t)g_DpStagingPa, g_DpStagingPitch, dstW, dualLm);
+                        g_DpLastDirectPa = g_DpStagingPa;
+                    }
                 }
                 g_DpCommittedAddr = addr;
                 if (dpPendingId != 0) {
@@ -2959,8 +3729,12 @@ VOID DispNotifyDpHotplug(BOOLEAN Connected)
     if (!Connected && KeGetCurrentIrql() == PASSIVE_LEVEL && g_ScanLockInit) {
         KeWaitForSingleObject(&g_ScanLock, Executive, KernelMode, FALSE, NULL);
         DispDpPipelineDisable();
+        DispDpFreeStaging();
         g_DpFlipAlloc = NULL;
+        g_CloneShadowW = 0u;
+        g_CloneShadowH = 0u;
         KeReleaseMutex(&g_ScanLock, FALSE);
+        DispPublishPanelState(FALSE);
     }
     if (g_DispDxgk.DxgkCbIndicateChildStatus != NULL && g_DispDxgk.DeviceHandle != NULL) {
         RtlZeroMemory(&cs, sizeof(cs));
@@ -2970,6 +3744,26 @@ VOID DispNotifyDpHotplug(BOOLEAN Connected)
         NTSTATUS st = g_DispDxgk.DxgkCbIndicateChildStatus(g_DispDxgk.DeviceHandle, &cs);
         LogPrint("disp: DxgkCbIndicateChildStatus(target=1, connected=%u) -> 0x%08x\n",
                  Connected ? 1u : 0u, st);
+    }
+    /* If HPD bounced 0->1 while Target 1 was already committed in the active VidPN,
+     * Windows may not re-issue CommitVidPn — re-enable DPU9 INTF_0 + DP video immediately! */
+    if (Connected && KeGetCurrentIrql() == PASSIVE_LEVEL &&
+        InterlockedCompareExchange(&g_Tgt1SrcId, 0, 0) >= 0 &&
+        InterlockedCompareExchange(&g_DpActive, 0, 0) == 0 &&
+        DpIsConnected()) {
+        A740_DP_TIMING t;
+        RtlZeroMemory(&t, sizeof(t));
+        if (g_DpCommitTiming.h_active > 0u && g_DpCommitTiming.v_active > 0u && g_DpCommitTiming.pixel_clk_khz > 0u) {
+            t = g_DpCommitTiming;
+        } else {
+            (void)DpGetPreferredTiming(&t);
+        }
+        if (t.h_active > 0u && t.v_active > 0u && DispDpPipelineEnable(&t)) {
+            InterlockedExchange(&g_DpVisible, 1);
+            InterlockedExchange(&g_DpScanPending, 1);
+            DispKickScanout();
+            DispPublishPanelState(FALSE);
+        }
     }
 }
 
@@ -3265,11 +4059,12 @@ NTSTATUS DispSetVisibility(const DXGKARG_SETVIDPNSOURCEVISIBILITY *A)
             LogPrint("disp: SetVidPnSourceVisibility(tgt0) src=%u vis=%u\n", A->VidPnSourceId, A->Visible);
         }
         if (!A->Visible) {
+            /* Do NOT power off KTZ8866 physical backlight here: DWM/dxgkrnl toggles
+             * SetVidPnSourceVisibility(0/1) transiently during mode/swapchain switches,
+             * which would strobe the LED backlight! True panel power-off is handled by
+             * DispCommitVidPn (!hasTgt0 / PathPoweredOff), DispSetPowerState, and ConsoleDisplayCb. */
             InterlockedExchange(&g_DisplayBlank, 1);
-            InterlockedExchange(&g_TargetDbv, 0);
             if (KeGetCurrentIrql() == PASSIVE_LEVEL) {
-                (VOID)DispHwSetDbv(0u);
-                InterlockedExchange(&g_AppliedDbv, 0);
                 if (g_ScanLockInit && g_FbVa != NULL && g_FbBytes > 0u) {
                     KeWaitForSingleObject(&g_ScanLock, Executive, KernelMode, FALSE, NULL);
                     DispRevertToSplashFb();
@@ -3277,25 +4072,26 @@ NTSTATUS DispSetVisibility(const DXGKARG_SETVIDPNSOURCEVISIBILITY *A)
                     g_ShadowDirty = TRUE;
                     KeReleaseMutex(&g_ScanLock, FALSE);
                 }
-            } else if (g_BrightThread != NULL) {
-                KeSetEvent(&g_BrightKick, IO_NO_INCREMENT, FALSE);
             }
             /* Do NOT call DispEnterLowPower() here: SetVidPnSourceVisibility(0) fires during normal boot mode switches! */
         } else {
             DispExitLowPower();
-            LONG pct = InterlockedCompareExchange(&g_BrightnessPct, 0, 0);
-            if (pct < 0) pct = 0;
-            if (pct > 100) pct = 100;
-            USHORT dbv = g_PctToDbv[pct];
             InterlockedExchange(&g_DisplayBlank, 0);
-            InterlockedExchange(&g_TargetDbv, (LONG)dbv);
             g_ShadowDirty = TRUE;
             DispKickScanout();
-            if (KeGetCurrentIrql() == PASSIVE_LEVEL) {
-                (VOID)DispHwSetDbv(dbv);
-                InterlockedExchange(&g_AppliedDbv, (LONG)dbv);
-            } else if (g_BrightThread != NULL) {
-                KeSetEvent(&g_BrightKick, IO_NO_INCREMENT, FALSE);
+            if (InterlockedCompareExchange(&g_AppliedDbv, 0, 0) == 0 &&
+                InterlockedCompareExchange(&g_Tgt0SrcId, 0, 0) >= 0) {
+                LONG pct = InterlockedCompareExchange(&g_BrightnessPct, 0, 0);
+                if (pct < 0) pct = 0;
+                if (pct > 100) pct = 100;
+                USHORT dbv = g_PctToDbv[pct];
+                InterlockedExchange(&g_TargetDbv, (LONG)dbv);
+                if (KeGetCurrentIrql() == PASSIVE_LEVEL) {
+                    (VOID)DispHwSetDbv(dbv);
+                    InterlockedExchange(&g_AppliedDbv, (LONG)dbv);
+                } else if (g_BrightThread != NULL) {
+                    KeSetEvent(&g_BrightKick, IO_NO_INCREMENT, FALSE);
+                }
             }
             /* Re-publish panelOn=1 so NovatekTouch leaves Suppressed mode after transient vis=0->CommitVidPn->vis=1 switches. */
             DispPublishPanelState(FALSE);
@@ -3708,36 +4504,42 @@ NTSTATUS DispCommitVidPn(PDXGKRNL_INTERFACE Dxgk, const DXGKARG_COMMITVIDPN *A)
                 KeSetEvent(&g_BrightKick, IO_NO_INCREMENT, FALSE);
             }
         }
-    } else if (prevTgt0Src < 0 || InterlockedCompareExchange(&g_AppliedDbv, 0, 0) == 0) {
-        LONG pct = InterlockedCompareExchange(&g_BrightnessPct, 0, 0);
-        if (pct < 0) pct = 0;
-        if (pct > 100) pct = 100;
-        USHORT dbv = g_PctToDbv[pct];
+    } else {
         InterlockedExchange(&g_DisplayBlank, 0);
-        InterlockedExchange(&g_TargetDbv, (LONG)dbv);
-        g_ShadowDirty = TRUE;
-        if (KeGetCurrentIrql() == PASSIVE_LEVEL) {
-            if (DispHwSetDbv(dbv)) {
-                InterlockedExchange(&g_AppliedDbv, (LONG)dbv);
+        if (prevTgt0Src < 0 || InterlockedCompareExchange(&g_AppliedDbv, 0, 0) == 0) {
+            LONG pct = InterlockedCompareExchange(&g_BrightnessPct, 0, 0);
+            if (pct < 0) pct = 0;
+            if (pct > 100) pct = 100;
+            USHORT dbv = g_PctToDbv[pct];
+            InterlockedExchange(&g_TargetDbv, (LONG)dbv);
+            g_ShadowDirty = TRUE;
+            if (KeGetCurrentIrql() == PASSIVE_LEVEL) {
+                if (DispHwSetDbv(dbv)) {
+                    InterlockedExchange(&g_AppliedDbv, (LONG)dbv);
+                }
+                LogPrint("disp: CommitVidPn Target 0 ON -> restored backlight pct=%ld dbv=0x%03x\n", pct, dbv);
+            } else if (g_BrightThread != NULL) {
+                KeSetEvent(&g_BrightKick, IO_NO_INCREMENT, FALSE);
             }
-            LogPrint("disp: CommitVidPn Target 0 ON -> restored backlight pct=%ld dbv=0x%03x\n", pct, dbv);
-        } else if (g_BrightThread != NULL) {
-            KeSetEvent(&g_BrightKick, IO_NO_INCREMENT, FALSE);
+            DispKickScanout();
         }
-        DispKickScanout();
     }
 
     /* Target 1 (External DisplayPort): start/reconfigure or tear down DPU9 INTF_0 + DP video */
-    if (hasTgt1 && !A->Flags.PathPoweredOff && DpIsConnected()) {
-        BOOLEAN needEnable = (InterlockedCompareExchange(&g_DpActive, 0, 0) == 0) ||
-                             (g_DpCommitTiming.h_active != dpTiming.h_active) ||
-                             (g_DpCommitTiming.v_active != dpTiming.v_active) ||
-                             (g_DpCommitTiming.pixel_clk_khz != dpTiming.pixel_clk_khz);
-        if (needEnable) {
-            if (DispDpPipelineEnable(&dpTiming)) {
-                InterlockedExchange(&g_DpScanPending, 1);
-                DispKickScanout();
+    if (hasTgt1 && !A->Flags.PathPoweredOff) {
+        if (DpIsConnected()) {
+            BOOLEAN needEnable = (InterlockedCompareExchange(&g_DpActive, 0, 0) == 0) ||
+                                 (g_DpCommitTiming.h_active != dpTiming.h_active) ||
+                                 (g_DpCommitTiming.v_active != dpTiming.v_active) ||
+                                 (g_DpCommitTiming.pixel_clk_khz != dpTiming.pixel_clk_khz);
+            if (needEnable) {
+                if (DispDpPipelineEnable(&dpTiming)) {
+                    InterlockedExchange(&g_DpScanPending, 1);
+                    DispKickScanout();
+                }
             }
+        } else if (dpTiming.h_active > 0u && dpTiming.v_active > 0u && dpTiming.pixel_clk_khz > 0u) {
+            g_DpCommitTiming = dpTiming;
         }
     } else if (!hasTgt1 || A->Flags.PathPoweredOff) {
         if (InterlockedCompareExchange(&g_DpActive, 0, 0) != 0) {
