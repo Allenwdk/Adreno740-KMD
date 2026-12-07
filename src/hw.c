@@ -184,6 +184,7 @@ static UCHAR g_FenceToRing[1024]; /* Recent global fence -> ring index (0..3) */
 static volatile ULONG g_CurRing = 0u;
 static volatile ULONG g_NextRing = 0u;
 static volatile LONG g_PreemptState = A740_PREEMPT_NONE;
+static volatile LONGLONG g_PreemptTriggerQpc = 0;
 static volatile LONG g_PreemptCount = 0;
 static volatile LONG g_PreemptFaults = 0;
 static volatile LONG g_ErrIrqCount = 0;
@@ -3193,6 +3194,14 @@ static VOID HwPreemptKeepaliveDirql(BOOLEAN On)
     if (g_Gmu != NULL && g_IfpcEnabled) {
         GmuDwW32(REG_A6XX_GMU_PWR_COL_PREEMPT_KEEPALIVE, On ? 1u : 0u);
         DmbSy();
+        if (On) {
+            for (ULONG t = 0; t < 200u; t++) {
+                if (GmuDwR32(0x23B10u) == 0u) {
+                    break;
+                }
+                KeStallExecutionProcessor(1u);
+            }
+        }
     }
 }
 
@@ -3218,18 +3227,48 @@ static ULONG HwPickNextRingDirql(VOID)
 
 static VOID HwPreemptIrqDirql(VOID);
 
-/* Reconcile completed HW preemption switch if CP_SW IRQ was raced or delayed */
+/* Reconcile completed HW preemption switch if CP_SW IRQ was raced/delayed,
+ * and recover if CP_CONTEXT_SWITCH_CNTL.STOP=1 deadlocked on an already-idle (rptr==wptr) ring. */
 static VOID HwPreemptReconcileDirql(VOID)
 {
     if (g_ActiveRings > 1u &&
         InterlockedCompareExchange(&g_PreemptState, 0, 0) == A740_PREEMPT_TRIGGERED) {
-        if ((KgslR32(REG_A7XX_CP_CONTEXT_SWITCH_CNTL) & A7XX_CP_CTX_SW_CNTL_STOP) == 0u) {
+        ULONG cntl = KgslR32(REG_A7XX_CP_CONTEXT_SWITCH_CNTL);
+        if ((cntl & A7XX_CP_CTX_SW_CNTL_STOP) == 0u) {
             /* Clear the latched CP_SW IRQ bit BEFORE completing/retriggering so a stale
              * CP_SW from this finished switch can never fire into the NEXT in-flight switch! */
             KgslW32(0x0037u, A740_RBBM_INT_CP_SW);
             DsbSy();
             (void)KgslR32(0x0201u);
             HwPreemptIrqDirql();
+            return;
+        }
+        /* Detect idle-ring preemption stall: CP already passed CP_CONTEXT_SWITCH_YIELD and parked
+         * at rptr==wptr with RBBM_STATUS==0x1 (idle) before STOP=1 was latched. */
+        ULONG hwRptr = KgslR32(0x0806u) & KGSL_RING_MASK;
+        ULONG hwWptr = KgslR32(0x0807u) & KGSL_RING_MASK;
+        ULONG rbbmSt = KgslR32(0x0210u);
+        if (hwRptr == hwWptr && (rbbmSt & ~1u) == 0u) {
+            LARGE_INTEGER freq = { 0 };
+            LONGLONG now = KeQueryPerformanceCounter(&freq).QuadPart;
+            LONGLONG t0  = InterlockedCompareExchange64(&g_PreemptTriggerQpc, 0, 0);
+            ULONGLONG elapsedMs = (freq.QuadPart > 0 && now > t0 && t0 > 0)
+                                  ? (((ULONGLONG)(now - t0) * 1000ULL) / (ULONGLONG)freq.QuadPart)
+                                  : 0ULL;
+            if (elapsedMs >= 4ULL && g_CurRing < A740_NR_RINGS && g_RingRestoreWptr[g_CurRing]) {
+                /* Flush queued submit on g_CurRing (ends in CP_CONTEXT_SWITCH_YIELD) to wake SQE */
+                HwFencedWriteDirql(0x0807u, g_RingWptr[g_CurRing], 1u);
+                g_RingRestoreWptr[g_CurRing] = FALSE;
+                InterlockedExchange64(&g_PreemptTriggerQpc, now);
+            } else if (elapsedMs >= 8ULL) {
+                /* Cancel stuck STOP on empty idle ring so HwPreemptTriggerDirql can cleanly retry */
+                HwFencedWriteDirql(REG_A7XX_CP_CONTEXT_SWITCH_CNTL, 0u, 2u);
+                KgslW32(0x0037u, A740_RBBM_INT_CP_SW);
+                DsbSy();
+                (void)KgslR32(0x0201u);
+                InterlockedExchange(&g_PreemptState, A740_PREEMPT_NONE);
+                HwPreemptKeepaliveDirql(FALSE);
+            }
         }
     }
 }
@@ -3294,6 +3333,7 @@ static VOID HwPreemptTriggerDirql(VOID)
     HwFencedWriteDirql(REG_A7XX_CP_CONTEXT_SWITCH_PRIV_NON_SECURE_RESTORE_HI, (ULONG)(recIova >> 32), 2u);
 
     g_NextRing = next;
+    InterlockedExchange64(&g_PreemptTriggerQpc, KeQueryPerformanceCounter(NULL).QuadPart);
     InterlockedExchange(&g_PreemptState, A740_PREEMPT_TRIGGERED);
 
     /* Clear any stale CP_SW IRQ status before arming CP_CONTEXT_SWITCH_CNTL so an older
@@ -4642,7 +4682,15 @@ static BOOLEAN HwSubmitFlushSyncCb(PVOID Context)
         return TRUE;
     }
     HwPreemptReconcileDirql();
-    if (InterlockedCompareExchange(&g_PreemptState, 0, 0) == A740_PREEMPT_NONE && g_CurRing == r) {
+    LONG pState = InterlockedCompareExchange(&g_PreemptState, 0, 0);
+    if (pState == A740_PREEMPT_NONE && g_CurRing == r) {
+        HwFencedWriteDirql(0x0807u, fc->NewWptr, 1u);
+        g_RingRestoreWptr[r] = FALSE;
+    } else if (pState == A740_PREEMPT_TRIGGERED && g_CurRing == r &&
+               (KgslR32(0x0806u) & KGSL_RING_MASK) == (KgslR32(0x0807u) & KGSL_RING_MASK) &&
+               (KgslR32(0x0210u) & ~1u) == 0u) {
+        /* Current ring is already parked idle at rptr==wptr while STOP=1 waits for a YIELD:
+         * pushing this submit (which ends in CP_CONTEXT_SWITCH_YIELD) immediately breaks the stall! */
         HwFencedWriteDirql(0x0807u, fc->NewWptr, 1u);
         g_RingRestoreWptr[r] = FALSE;
     } else {
@@ -4853,12 +4901,13 @@ NTSTATUS HwSubmitPrioEx(ULONG Prio, A740_AS *As, const ULONGLONG *IbIova, const 
     RW(Pm4Type7(0x46u, 4u)); RW(0x88000031u);
     RW((ULONG)vaFenceBr); RW((ULONG)(vaFenceBr >> 32)); RW(seq);
     RW(Pm4Type7(0x17u, 1u)); RW(A740_CP_THREAD_BOTH);
-    RW(Pm4Type7(0x65u, 1u)); RW(0x00000100u); /* IFPC_ENABLE */
     if (g_ActiveRings > 1u) {
-        /* Mainline a6xx_flush_yield(): CP_CONTEXT_SWITCH_YIELD so higher-prio rings preempt cleanly */
+        /* Mainline a7xx_submit() / a6xx_flush_yield(): emit CP_CONTEXT_SWITCH_YIELD BEFORE
+         * IFPC_ENABLE so GMU IFPC never collapses GX across the yield boundary! */
         RW(Pm4Type7(A740_CP_CONTEXT_SWITCH_YIELD, 4u));
         RW(0u); RW(0u); RW(1u); RW(0u);
     }
+    RW(Pm4Type7(0x65u, 1u)); RW(0x00000100u); /* IFPC_ENABLE */
 #undef RW
 
     A740_FLUSH_CTX fc;
