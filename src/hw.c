@@ -2397,7 +2397,17 @@ static BOOLEAN ProgramA740AndStartCpLocked(PUCHAR fwBuf)
         g_PreemptRecVa[1]->rptr = r1Wptr;
         g_PreemptRecVa[1]->wptr = r1Wptr;
 
-        /* Switch back RING[1] -> RING[2] cleanly so default medium ring 2 is active */
+        /* Switch back RING[1] -> RING[2] and re-arm RING[2] pseudo-reg + YIELD before testing 2 -> 0!
+         * Restoring an already-empty ring (rptr==wptr) without re-executing CP_SET_PSEUDO_REG left
+         * SQE's NON_SECURE_SAVE_ADDR uninitialized on the very next switch out of RING[2]. */
+        pseudo2Dw = A740EmitSetPseudoReg(pseudoPkt, 24u, rec2Iova, postIova, g_PostambleLen);
+        r2va[r2Wptr++] = Pm4Type7(0x17u, 1u); r2va[r2Wptr++] = A740_CP_THREAD_BR;
+        for (uint32_t k = 0u; k < pseudo2Dw; k++) {
+            r2va[r2Wptr++] = pseudoPkt[k];
+        }
+        r2va[r2Wptr++] = Pm4Type7(0x17u, 1u); r2va[r2Wptr++] = A740_CP_THREAD_BOTH;
+        r2va[r2Wptr++] = Pm4Type7(A740_CP_CONTEXT_SWITCH_YIELD, 4u);
+        r2va[r2Wptr++] = 0u; r2va[r2Wptr++] = 0u; r2va[r2Wptr++] = 1u; r2va[r2Wptr++] = 0u;
         g_PreemptRecVa[2]->wptr = r2Wptr;
         DmbSy();
         KgslW32(0x0037u, 0xFFFFFFFFu);
@@ -2426,10 +2436,61 @@ static BOOLEAN ProgramA740AndStartCpLocked(PUCHAR fwBuf)
             g_PreemptSelfTestFailed = TRUE;
             return FALSE;
         }
-        LogPrint("hw: 4-ring HW preemption SELF-TEST PASSED (0->2->1+IB1->2 in %uus, cntl=0x%x, int0=0x%x, r0=%u r1=%u r2=%u)\n",
+        g_RingWptr[2] = r2Wptr;
+        g_MemptrsVa[MEMPTRS_RING(2u) + MEMPTRS_OFF_RPTR] = r2Wptr;
+        g_PreemptRecVa[2]->rptr = r2Wptr;
+        g_PreemptRecVa[2]->wptr = r2Wptr;
+
+        /* Step 3: Live test RING[2] -> RING[0] and re-arm RING[0] pseudo-reg + YIELD so
+         * DWM's first REALTIME ring 0 submission executes immediately with zero boot fault! */
+        ULONGLONG smmu0Iova = g_KernVaBase + A740_OFF_PREEMPT_SMMU;
+        uint32_t pseudo0Dw = A740EmitSetPseudoReg(pseudoPkt, 24u, rec0Iova, postIova, g_PostambleLen);
+        r0va[r0Wptr++] = Pm4Type7(0x17u, 1u); r0va[r0Wptr++] = A740_CP_THREAD_BR;
+        for (uint32_t k = 0u; k < pseudo0Dw; k++) {
+            r0va[r0Wptr++] = pseudoPkt[k];
+        }
+        r0va[r0Wptr++] = Pm4Type7(0x17u, 1u); r0va[r0Wptr++] = A740_CP_THREAD_BOTH;
+        r0va[r0Wptr++] = Pm4Type7(A740_CP_CONTEXT_SWITCH_YIELD, 4u);
+        r0va[r0Wptr++] = 0u; r0va[r0Wptr++] = 0u; r0va[r0Wptr++] = 1u; r0va[r0Wptr++] = 0u;
+        A740_CP_SMMU_INFO *sinfo0 = (A740_CP_SMMU_INFO *)g_PreemptSmmuVa;
+        sinfo0->ttbr0 = initDefTtbr0;
+        sinfo0->context_idr = 0u;
+        g_PreemptRecVa[0]->wptr = r0Wptr;
+        DmbSy();
+        KgslW32(0x0037u, 0xFFFFFFFFu);
+        DsbSy();
+        KgslW32(REG_A7XX_CP_CONTEXT_SWITCH_SMMU_INFO_LO, (ULONG)smmu0Iova);
+        KgslW32(REG_A7XX_CP_CONTEXT_SWITCH_SMMU_INFO_HI, (ULONG)(smmu0Iova >> 32));
+        KgslW32(REG_A7XX_CP_CONTEXT_SWITCH_PRIV_NON_SECURE_RESTORE_LO, (ULONG)rec0Iova);
+        KgslW32(REG_A7XX_CP_CONTEXT_SWITCH_PRIV_NON_SECURE_RESTORE_HI, (ULONG)(rec0Iova >> 32));
+        DmbSy();
+        KgslW32(REG_A7XX_CP_CONTEXT_SWITCH_CNTL, testCntl);
+        DmbSy();
+        BOOLEAN sw0Ok = FALSE;
+        for (ULONG i = 0; i < 200u; i++) {
+            DmbSy();
+            if ((KgslR32(REG_A7XX_CP_CONTEXT_SWITCH_CNTL) & A7XX_CP_CTX_SW_CNTL_STOP) == 0u &&
+                (KgslR32(0x0806u) & KGSL_RING_MASK) == r0Wptr) {
+                sw0Ok = TRUE;
+                break;
+            }
+            StallUs(100u);
+        }
+        if (!sw0Ok || KgslR32(0x0823u) != 0u) {
+            LogPrint("hw: 4-ring HW preemption SELF-TEST(2->0) FAILED (cntl=0x%x cpInt=0x%x rptr=0x%x) -> single-ring fallback!\n",
+                     KgslR32(REG_A7XX_CP_CONTEXT_SWITCH_CNTL), KgslR32(0x0823u), KgslR32(0x0806u));
+            KgslW32(REG_A7XX_CP_CONTEXT_SWITCH_CNTL, 0u);
+            g_PreemptSelfTestFailed = TRUE;
+            return FALSE;
+        }
+        g_RingWptr[0] = r0Wptr;
+        g_MemptrsVa[MEMPTRS_RING(0u) + MEMPTRS_OFF_RPTR] = r0Wptr;
+        g_PreemptRecVa[0]->rptr = r0Wptr;
+        g_PreemptRecVa[0]->wptr = r0Wptr;
+        LogPrint("hw: 4-ring HW preemption SELF-TEST PASSED (0->2->1+IB1->2->0 in %uus, cntl=0x%x, int0=0x%x, r0=%u r1=%u r2=%u)\n",
                  waitUs, KgslR32(REG_A7XX_CP_CONTEXT_SWITCH_CNTL), KgslR32(0x0201u),
                  r0Wptr, r1Wptr, r2Wptr);
-        g_CurRing = 2u;
+        g_CurRing = 0u;
         baseFence = 4u;
     } else {
         /* Single-ring mode: disable ringbuffer protected mode ONCE at boot (mainline a7xx_preempt_start
