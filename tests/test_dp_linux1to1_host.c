@@ -29,8 +29,9 @@
 
 #define MOCK_DISPCC_SIZE   0x10000U
 #define MOCK_QMP_SIZE      0x4000U
-#define MOCK_DP_SIZE       0x2000U
+#define MOCK_DP_SIZE       SM8550_SZ_DP_ALL
 #define MOCK_MDP_SIZE      0x80000U
+#define MOCK_VBIF_SIZE     DPU10_SZ_VBIF_RT
 
 typedef struct MOCK_I2C_OP {
     uint8_t  addr;
@@ -71,6 +72,7 @@ typedef struct MOCK_HW {
     uint32_t qmp[MOCK_QMP_SIZE / 4U];
     uint32_t dp[MOCK_DP_SIZE / 4U];
     uint32_t mdp[MOCK_MDP_SIZE / 4U];
+    uint32_t vbif[MOCK_VBIF_SIZE / 4U];
 
     /* Track Target 0 MDP region touches to guarantee ZERO regression */
     uint32_t mdp_target0_writes;
@@ -319,6 +321,10 @@ static uint32_t mock_rd32(void *ctx, A740_DP_MMIO_REGION reg, uint32_t off)
     case A740_DP_MMIO_MDP:
         assert(off < MOCK_MDP_SIZE && (off & 3U) == 0U);
         return hw->mdp[off / 4U];
+
+    case A740_DP_MMIO_VBIF:
+        assert(off < MOCK_VBIF_SIZE && (off & 3U) == 0U);
+        return hw->vbif[off / 4U];
     }
     return 0U;
 }
@@ -392,6 +398,14 @@ static void mock_wr32(void *ctx, A740_DP_MMIO_REGION reg, uint32_t off, uint32_t
         }
         hw->mdp[off / 4U] = val;
         break;
+
+    case A740_DP_MMIO_VBIF:
+        assert(off < MOCK_VBIF_SIZE && (off & 3U) == 0U);
+        hw->vbif[off / 4U] = val;
+        if (off == DPU10_VBIF_HALT) {
+            hw->vbif[(DPU10_VBIF_HALT + 4U) / 4U] = (val & 2U) ? (1U << 17) : 0U;
+        }
+        break;
     }
 }
 
@@ -438,6 +452,8 @@ static void mock_hw_init(MOCK_HW *hw, A740_DP_HW_IO *io)
     hw->dispcc[DISP_CC_MDSS_DPTX0_PIXEL0_CBCR / 4U] = 0x80000000U;
     /* Pre-populate Target 0 DSI INTF_1 & INTF_2 bits in DISP_INTF_SEL */
     hw->mdp[DPU9_MDP_DISP_INTF_SEL / 4U] = (0x01U << 8) | (0x01U << 16);
+    /* Valid VBIF_RT version */
+    hw->vbif[0] = 0x40000000U;
 
     io->ctx = hw;
     io->rd32 = mock_rd32;
@@ -587,6 +603,9 @@ static void test_qmp_combo_dp_phy_v6(void)
         assert(hw.qmp[(QMP_V3_DP_SERDES_BASE + QSERDES_V6_COM_HSCLK_SEL_1) / 4U] == rates[i].exp_hsclk_sel);
 
         /* Normal orientation -> 0x5C, 4 lanes -> TXA & TXB both active (0x3F / 0x10) */
+#ifdef ADRENO_TARGET_UKE
+        assert(hw.qmp[(QMP_V3_DP_PHY_BASE + QSERDES_DP_PHY_SPARE0) / 4U] == ((1U << 4) | 4U));
+#endif
         assert(hw.qmp[(QMP_V3_DP_PHY_BASE + QSERDES_DP_PHY_MODE) / 4U] == 0x5CU);
         assert(hw.qmp[(QMP_V3_DP_TXA_BASE + QSERDES_V6_TX_TRANSCEIVER_BIAS_EN) / 4U] == 0x3FU);
         assert(hw.qmp[(QMP_V3_DP_TXB_BASE + QSERDES_V6_TX_TRANSCEIVER_BIAS_EN) / 4U] == 0x3FU);
@@ -668,12 +687,18 @@ static void test_dispcc_dp0_clocks(void)
     assert(DISP_CC_MDSS_DPTX0_AUX_CBCR == 0x8058U);
     mock_hw_init(&hw, &io);
     assert(a740_dispcc_enable_aux_clk(&io) == 0);
+#ifdef ADRENO_TARGET_UKE
+    assert(hw.dispcc[(DISP_CC_MDSS_DPTX0_AUX_RCGR + 4U) / 4U] == 1U);
+#endif
     assert((hw.dispcc[0x8058U / 4U] & 0x80000000U) == 0U);
     assert((hw.dispcc[0x8058U / 4U] & 1U) == 1U);
     assert(hw.dispcc[0x805CU / 4U] == 0U);
 
     /* Link clocks: LINK_RCGR=0x8170 src_sel=1, LINK_CBCR=0x8040, LINK_INTF_CBCR=0x8048 */
     assert(a740_dispcc_enable_link_clks(&io) == 0);
+#ifdef ADRENO_TARGET_UKE
+    assert(hw.dispcc[(DISP_CC_MDSS_DPTX0_LINK_RCGR + 4U) / 4U] == 0x101U);
+#endif
     assert(((hw.dispcc[(DISP_CC_MDSS_DPTX0_LINK_RCGR + 4U) / 4U] >> 8) & 7U) == 1U);
     assert((hw.dispcc[DISP_CC_MDSS_DPTX0_LINK_CBCR / 4U] & 0x80000000U) == 0U);
     assert((hw.dispcc[DISP_CC_MDSS_DPTX0_LINK_INTF_CBCR / 4U] & 0x80000000U) == 0U);
@@ -777,10 +802,14 @@ static void test_dp_sink_training_and_video(void)
     assert(a740_dp_parse_edid_audio(st.edid, edid_len, &st.audio_caps) == 0);
     assert(st.audio_caps.basic_audio == 1U && st.audio_caps.sad_count == 1U);
 
-    /* Train Link (expects HBR3, 4 lanes, TPS4, swing stepped up to 2, pre=1!) */
+    /* Train Link (expects HBR3 on SM8550 / HBR2 cap on UKE SM7675, 4 lanes, TPS4, swing=2, pre=1) */
     assert(a740_dp_ctrl_train_link(&io, &st, 4U) == 0);
     assert(st.link_trained == 1U);
+#ifdef ADRENO_TARGET_UKE
+    assert(st.active_link_rate == DP_LINK_RATE_HBR2);
+#else
     assert(st.active_link_rate == DP_LINK_RATE_HBR3);
+#endif
     assert(st.active_lanes == 4U);
     assert(st.v_level == 2U);
     assert(st.p_level == 1U);
@@ -795,12 +824,21 @@ static void test_dp_sink_training_and_video(void)
     assert(hw.dp[(SM8550_DP_LINK_OFFSET + DP_LINK_TOTAL_HOR_VER) / 4U] == ((1481U << 16) | 2720U));
     assert(hw.dp[(SM8550_DP_LINK_OFFSET + DP_LINK_START_HOR_VER_SYNC) / 4U] == ((38U << 16) | 112U));
     assert((hw.dp[(SM8550_DP_LINK_OFFSET + DP_LINK_MAINLINK_CTRL) / 4U] & DP_MAINLINK_CTRL_ENABLE) != 0U);
+#ifdef ADRENO_TARGET_UKE
+    assert((hw.dp[(SM8550_DP_P0_OFFSET + DP_P0_INTF_CONFIG) / 4U] & DP_P0_INTF_CONFIG_WIDE_BUS) != 0U);
+    assert((hw.dp[(SM8550_DP_P0_OFFSET + DP_P0_TIMING_ENGINE_EN) / 4U] & DP_P0_TIMING_DPU_INPUT) != 0U);
+    assert(hw.dispcc[(DISP_CC_MDSS_DPTX0_PIXEL0_RCGR + 4U) / 4U] == 0x2201U);
+#endif
     {
         uint32_t mvid = hw.dp[(SM8550_DP_LINK_OFFSET + DP_LINK_SOFTWARE_MVID) / 4U];
         uint32_t nvid = hw.dp[(SM8550_DP_LINK_OFFSET + DP_LINK_SOFTWARE_NVID) / 4U];
         assert(mvid > 0U && nvid > 0U);
         /* Exact DP 1.4 MSA ratio: MVID / NVID == pixel_clk / link_sym_clk */
+#ifdef ADRENO_TARGET_UKE
+        assert((uint64_t)mvid * 540000ULL == (uint64_t)nvid * 241500ULL);
+#else
         assert((uint64_t)mvid * 810000ULL == (uint64_t)nvid * 241500ULL);
+#endif
     }
     {
         uint32_t tu_m1 = hw.dp[(SM8550_DP_LINK_OFFSET + DP_LINK_TU) / 4U] & 0x7FU;
@@ -853,18 +891,20 @@ static void test_dp_sink_training_and_video(void)
 
     /* Scenario C: Clean Disconnect Teardown */
     a740_dp_ctrl_teardown(&io, &st);
-    assert(a740_ps5169_configure(&io, A740_DP_ORIENT_NORMAL, A740_DP_PIN_NONE, 0U) == 0);
     assert(st.link_trained == 0U && st.stream_active == 0U);
     assert((hw.dp[(SM8550_DP_LINK_OFFSET + DP_LINK_MAINLINK_CTRL) / 4U] & DP_MAINLINK_CTRL_ENABLE) == 0U);
     assert((hw.dispcc[DISP_CC_MDSS_DPTX0_PIXEL0_CBCR / 4U] & 0x80000000U) != 0U);
+#ifndef ADRENO_TARGET_UKE
+    assert(a740_ps5169_configure(&io, A740_DP_ORIENT_NORMAL, A740_DP_PIN_NONE, 0U) == 0);
     assert(hw.ps5169_regs[PS5169_REG_USB_MODE] == PS5169_MODE_USB_ONLY_NORM);
     assert(hw.ps5169_regs[PS5169_REG_HPD_PLUG] == PS5169_HPD_PLUG_LOW);
+#endif
 
     printf("[PASS] Test 5: DP 1.4 AUX + EDID + CR/EQ Training + HBR3->HBR2 Fallback + MSA/TU + Teardown\n");
 }
 
 /* ============================================================================
- * Test 6: DPU 9.0 INTF_0 Pipeline & Target 0 Strict Isolation
+ * Test 6: DPU INTF_0 Pipeline & Target 0 Strict Isolation
  * ========================================================================== */
 static void test_dpu9_intf0_pipeline(void)
 {
@@ -882,6 +922,40 @@ static void test_dpu9_intf0_pipeline(void)
     /* ZERO writes to Target 0's exclusive DPU blocks (VIG0/1, LM0/1, INTF1/2, CTL0) */
     assert(hw.mdp_target0_writes == 0U);
 
+#ifdef ADRENO_TARGET_UKE
+    /* Verify SM7675 DPU 10.1: VBIF_RT XIN1, PP2_FIFO, DMA0 (0x24000), LM2, MERGE_3D1, wide-bus INTF_0, CTL_2 */
+    assert(((hw.vbif[DPU10_VBIF_READ_LIMIT / 4U] >> 8) & 0xFFU) == 0x28U);
+    assert((hw.vbif[(DPU10_VBIF_QOS_REQUEST + 8U * 7U) / 4U] & (0x7U << 4)) == (6U << 4));
+    assert((hw.mdp[DPU9_MDP_PPB_FIFO_SIZE / 4U] >> 16) == 1920U);
+    assert(hw.mdp[(DPU9_SSPP_DMA0_OFFSET + 0x014U) / 4U] == 0xA0000000U);
+    assert(hw.mdp[(DPU9_SSPP_DMA0_OFFSET + 0x024U) / 4U] == 7680U);
+    assert(hw.mdp[(DPU9_SSPP_DMA0_OFFSET + 0x00CU) / 4U] == ((1080U << 16) | 1920U));
+    assert(hw.mdp[(DPU9_SSPP_DMA0_OFFSET + 0x030U) / 4U] == 0x000237FFU);
+    assert(hw.mdp[(DPU9_LM2_OFFSET + DPU9_LM_OUT_SIZE) / 4U] == ((1080U << 16) | 1920U));
+    assert(hw.mdp[(DPU9_MERGE_3D1_OFFSET + 0x004U) / 4U] == 0U);
+    assert(hw.mdp[(DPU9_INTF0_OFFSET + DPU9_INTF_HSYNC_CTL) / 4U] == ((1100U << 16) | 22U));
+    assert(hw.mdp[(DPU9_INTF0_OFFSET + DPU9_INTF_VSYNC_PERIOD_F0) / 4U] == (1125U * 1100U));
+    assert(hw.mdp[(DPU9_INTF0_OFFSET + DPU9_INTF_DISPLAY_HCTL) / 4U] == (((140U + 960U - 1U) << 16) | 140U));
+    assert(hw.mdp[(DPU9_INTF0_OFFSET + DPU9_INTF_CONFIG2) / 4U] == 0x11U);
+    assert(hw.mdp[(DPU9_INTF0_OFFSET + DPU9_INTF_TIMING_ENGINE_EN) / 4U] == 1U);
+    assert(hw.mdp[(DPU9_CTL2_OFFSET + DPU9_CTL_INTF_ACTIVE) / 4U] == 1U);
+    assert(hw.mdp[(DPU9_CTL2_OFFSET + DPU9_CTL_FETCH_PIPE_ACTIVE) / 4U] == 1U);
+    assert(hw.mdp[(DPU9_CTL2_OFFSET + DPU9_CTL_LAYER_LM2) / 4U] == (1U << 18));
+
+    /* Flip DMA0 */
+    a740_dpu9_dp_flip(&io, 0xA1000000U, 7680U);
+    assert(hw.mdp[(DPU9_SSPP_DMA0_OFFSET + 0x014U) / 4U] == 0xA1000000U);
+    assert(hw.mdp[(DPU9_CTL2_OFFSET + DPU9_CTL_FLUSH) / 4U] == ((1U << 11) | (1U << 30)));
+    assert(hw.mdp_target0_writes == 0U);
+
+    /* Clean disable */
+    a740_dpu9_dp_disable(&io);
+    assert(hw.mdp[(DPU9_INTF0_OFFSET + DPU9_INTF_TIMING_ENGINE_EN) / 4U] == 0U);
+    assert(hw.mdp[(DPU9_CTL2_OFFSET + DPU9_CTL_INTF_ACTIVE) / 4U] == 0U);
+    assert(hw.mdp_target0_writes == 0U);
+
+    printf("[PASS] Test 6: DPU 10.1 INTF_0 (DMA0->LM2->PP2->MERGE_3D1->CTL2 + VBIF_RT) + Target 0 isolation\n");
+#else
     /* Target 0's INTF_1 & INTF_2 bits in DISP_INTF_SEL preserved, INTF_0 set to INTF_DP (0x0A) */
     assert(hw.mdp[DPU9_MDP_DISP_INTF_SEL / 4U] == ((0x01U << 16) | (0x01U << 8) | 0x0AU));
     assert(hw.mdp[DPU9_MDP_DP_PHY_INTF_SEL / 4U] == 0x41U);
@@ -911,6 +985,7 @@ static void test_dpu9_intf0_pipeline(void)
     assert(hw.mdp_target0_writes == 0U);
 
     printf("[PASS] Test 6: DPU 9.0 INTF_0 (VIG2->LM2->PP2->CTL2) + Target 0 zero-touch isolation\n");
+#endif
 }
 
 int main(void)

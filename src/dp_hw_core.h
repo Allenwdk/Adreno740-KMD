@@ -60,6 +60,7 @@
 #define QSERDES_V6_DP_PHY_VCO_DIV           0x070U
 #define QSERDES_V4_DP_PHY_TX0_TX1_LANE_CTL  0x078U
 #define QSERDES_V4_DP_PHY_TX2_TX3_LANE_CTL  0x09CU
+#define QSERDES_DP_PHY_SPARE0               0x0C8U
 #define QSERDES_V6_DP_PHY_AUX_INT_STATUS    0x0E0U
 #define QSERDES_V6_DP_PHY_STATUS            0x0E4U
 
@@ -127,12 +128,22 @@
 
 /* SM8550 DPU 9.0 DP Pipeline Offsets (relative to MDP_BASE_PA = 0x0AE01000, dpu_9_0_sm8550.h) */
 #define DPU9_MDP_DISP_INTF_SEL                  0x00004U
+#define DPU9_MDP_PPB_FIFO_SIZE                  0x00354U
 #define DPU9_MDP_DP_PHY_INTF_SEL                0x00460U
 #define DPU9_SSPP_VIG2_OFFSET                   0x08000U
+#define DPU9_SSPP_DMA0_OFFSET                   0x24000U
 #define DPU9_CTL2_OFFSET                        0x17000U
 #define DPU9_INTF0_OFFSET                       0x34000U
 #define DPU9_LM2_OFFSET                         0x46000U
+#define DPU9_MERGE_3D1_OFFSET                   0x4F000U
 #define DPU9_PP2_OFFSET                         0x6B000U
+
+#define DPU10_PA_VBIF_RT                        0x0AEB0000ULL
+#define DPU10_SZ_VBIF_RT                        0x00002008U
+#define DPU10_VBIF_READ_LIMIT                   0x000B0U
+#define DPU10_VBIF_HALT                         0x00200U
+#define DPU10_VBIF_QOS_REQUEST                  0x00550U
+#define DPU10_VBIF_QOS_LEVEL                    0x00590U
 
 /* DPU 9.0 INTF register offsets (dpu_hw_intf.c) */
 #define DPU9_INTF_TIMING_ENGINE_EN              0x000U
@@ -170,9 +181,11 @@
 #define DPU9_CTL_START                          0x01CU
 #define DPU9_CTL_INTF_ACTIVE                    0x0F4U
 #define DPU9_CTL_FETCH_PIPE_ACTIVE              0x0FCU
+#define DPU9_CTL_MERGE_3D_FLUSH                 0x100U
 #define DPU9_CTL_INTF_FLUSH                     0x110U
 #define DPU9_CTL_PERIPH_FLUSH                   0x128U
 #define DPU9_CTL_INTF_MASTER                    0x134U
+#define DPU9_INTF_PROG_FETCH_START              0x170U
 
 /* DPU 9.0 LM register offsets (dpu_hw_lm.c) */
 #define DPU9_LM_OP_MODE                         0x000U
@@ -202,7 +215,8 @@ typedef enum _A740_DP_MMIO_REGION {
     A740_DP_MMIO_DP     = 0,
     A740_DP_MMIO_QMP    = 1,
     A740_DP_MMIO_DISPCC = 2,
-    A740_DP_MMIO_MDP    = 3
+    A740_DP_MMIO_MDP    = 3,
+    A740_DP_MMIO_VBIF   = 4
 } A740_DP_MMIO_REGION;
 
 typedef struct _A740_DP_HW_IO {
@@ -287,6 +301,9 @@ int a740_dp_dpcd_write(const A740_DP_HW_IO *io, uint32_t addr, const uint8_t *bu
 int a740_dp_edid_read(const A740_DP_HW_IO *io, uint8_t *edid_buf, uint32_t max_len,
                       uint32_t *out_len);
 int a740_dp_ctrl_train_link(const A740_DP_HW_IO *io, A740_DP_STATE *st, uint8_t max_pin_lanes);
+int a740_dp_ctrl_prepare_stream(const A740_DP_HW_IO *io, A740_DP_STATE *st,
+                                const A740_DP_TIMING *timing);
+int a740_dp_ctrl_commit_video(const A740_DP_HW_IO *io, A740_DP_STATE *st);
 int a740_dp_ctrl_on_stream(const A740_DP_HW_IO *io, A740_DP_STATE *st,
                            const A740_DP_TIMING *timing);
 void a740_dp_ctrl_teardown(const A740_DP_HW_IO *io, A740_DP_STATE *st);

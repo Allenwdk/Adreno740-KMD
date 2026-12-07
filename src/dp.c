@@ -831,12 +831,86 @@ static VOID DpKernelIoClose(DP_KERNEL_IO_CTX *k)
     k->Se0ClockLive = FALSE;
 }
 
+#ifdef ADRENO_TARGET_UKE
+static const GUID kGuidUkeUsbPhy = {
+    0x7C4E91B0U, 0x3A62U, 0x4F8DU, { 0xA2U, 0xE1U, 0x91U, 0xB4U, 0xC6U, 0xD8U, 0xE5U, 0x01U }
+};
+
+#ifndef CTL_CODE
+#define FILE_DEVICE_UNKNOWN 0x00000022U
+#define METHOD_BUFFERED     0U
+#define FILE_WRITE_DATA     0x0002U
+#define CTL_CODE(DeviceType, Function, Method, Access) \
+    (((DeviceType) << 16) | ((Access) << 14) | ((Function) << 2) | (Method))
+#endif
+
+#define UKE_IOCTL_USB_PHY_SET_DP_AUX \
+    CTL_CODE(FILE_DEVICE_UNKNOWN, 0x842, METHOD_BUFFERED, FILE_WRITE_DATA)
+
+static BOOLEAN UkeUsbPhyRouteDpAux(LONG Lane)
+{
+    PZZWSTR symList = NULL;
+    UNICODE_STRING devName;
+    OBJECT_ATTRIBUTES oa;
+    IO_STATUS_BLOCK iosb;
+    HANDLE hFile = NULL;
+    LONG inLane = Lane;
+    ULONG obs407 = 0U;
+    NTSTATUS st = STATUS_OBJECT_NAME_NOT_FOUND;
+    ULONG attempt;
+    ULONG maxAttempts = (Lane >= 0) ? 15U : 1U;
+
+    for (attempt = 0U; attempt < maxAttempts; attempt++) {
+        st = IoGetDeviceInterfaces(&kGuidUkeUsbPhy, NULL, 0, &symList);
+        if (NT_SUCCESS(st) && symList != NULL && symList[0] != L'\0') {
+            break;
+        }
+        if (symList != NULL) {
+            ExFreePool((PVOID)symList);
+            symList = NULL;
+        }
+        if (attempt + 1U < maxAttempts) {
+            LARGE_INTEGER dt;
+            dt.QuadPart = -100LL * 10000LL; /* 100 ms */
+            (VOID)KeDelayExecutionThread(KernelMode, FALSE, &dt);
+        }
+    }
+    if (!NT_SUCCESS(st) || symList == NULL || symList[0] == L'\0') {
+        if (symList != NULL) ExFreePool((PVOID)symList);
+        LogPrint("dp: uke_usb_phy interface not found (lane=%d st=0x%08x)\n", (int)Lane, st);
+        return FALSE;
+    }
+
+    RtlInitUnicodeString(&devName, symList);
+    InitializeObjectAttributes(&oa, &devName, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, NULL, NULL);
+    st = ZwCreateFile(&hFile, GENERIC_READ | GENERIC_WRITE | SYNCHRONIZE, &oa, &iosb,
+                      NULL, 0, FILE_SHARE_READ | FILE_SHARE_WRITE, FILE_OPEN,
+                      FILE_SYNCHRONOUS_IO_NONALERT, NULL, 0);
+    ExFreePool((PVOID)symList);
+    if (!NT_SUCCESS(st) || hFile == NULL) {
+        LogPrint("dp: uke_usb_phy ZwCreateFile failed (lane=%d st=0x%08x)\n", (int)Lane, st);
+        return FALSE;
+    }
+
+    RtlZeroMemory(&iosb, sizeof(iosb));
+    st = ZwDeviceIoControlFile(hFile, NULL, NULL, NULL, &iosb,
+                               UKE_IOCTL_USB_PHY_SET_DP_AUX,
+                               &inLane, sizeof(inLane),
+                               &obs407, sizeof(obs407));
+    if (st == STATUS_PENDING) {
+        (VOID)ZwWaitForSingleObject(hFile, FALSE, NULL);
+        st = iosb.Status;
+    }
+    ZwClose(hFile);
+
+    LogPrint("dp: WCD939x DP AUX route lane=%d -> st=0x%08x reg407=0x%02x\n",
+             (int)Lane, st, obs407 & 0xFFU);
+    return NT_SUCCESS(st) ? TRUE : FALSE;
+}
+#endif
+
 static VOID DpProcessAltModeEvent(const A740_DP_ALTMODE_EVENT *ev)
 {
-#ifdef ADRENO_TARGET_UKE
-    UNREFERENCED_PARAMETER(ev);
-    LogPrint("dp: altmode event ignored on uke (SM8550 PS5169/QMP path disabled)\n");
-#else
     DP_KERNEL_IO_CTX kctx;
     A740_DP_HW_IO io;
     A740_DP_ORIENTATION orient = A740_DP_ORIENT_NONE;
@@ -866,9 +940,16 @@ static VOID DpProcessAltModeEvent(const A740_DP_ALTMODE_EVENT *ev)
             notifyHpd = TRUE;
             notifyState = FALSE;
         } else {
+#ifndef ADRENO_TARGET_UKE
             (void)a740_ps5169_configure(&io, orient, A740_DP_PIN_NONE, 0U);
+#endif
         }
+#ifdef ADRENO_TARGET_UKE
+        (void)UkeUsbPhyRouteDpAux(-1);
+        LogPrint("dp: unplugged -> WCD939x AUX isolated, DP PHY & clocks torn down\n");
+#else
         LogPrint("dp: unplugged -> PS5169 USB-only, DP PHY & clocks torn down\n");
+#endif
     } else if (ev->hpd_irq != 0U && wasConnected && g_DpState.link_trained) {
         /* Short HPD IRQ attention: verify link status and retrain if needed */
         uint8_t lstat[6] = { 0 };
@@ -887,9 +968,15 @@ static VOID DpProcessAltModeEvent(const A740_DP_ALTMODE_EVENT *ev)
         g_DpState.orientation = orient;
         g_DpState.pin_assign = pin;
 
+#ifdef ADRENO_TARGET_UKE
+        if (!UkeUsbPhyRouteDpAux((orient == A740_DP_ORIENT_REVERSE) ? 1 : 0)) {
+            LogPrint("dp: WARNING uke_usb_phy WCD939x DP AUX route failed (continuing)\n");
+        }
+#else
         if (a740_ps5169_configure(&io, orient, pin, 1U) != 0) {
             LogPrint("dp: WARNING PS5169 I2C write failed (continuing)\n");
         }
+#endif
         (void)a740_qmp_dp_com_init(&io, orient, pin);
         a740_qmp_v4_dp_aux_init(&io);
 
@@ -935,10 +1022,16 @@ static VOID DpProcessAltModeEvent(const A740_DP_ALTMODE_EVENT *ev)
                              g_DpState.active_timing.refresh_hz,
                              (g_DpState.audio_caps.basic_audio || g_DpState.audio_caps.max_lpcm_channels > 0U) ? 1U : 0U);
                 } else {
+#ifdef ADRENO_TARGET_UKE
+                    (void)UkeUsbPhyRouteDpAux(-1);
+#endif
                     LogPrint("dp: link training failed rc=%d\n", rc);
                 }
             }
         } else {
+#ifdef ADRENO_TARGET_UKE
+            (void)UkeUsbPhyRouteDpAux(-1);
+#endif
             LogPrint("dp: DISP_CC MDSS/AUX clock gate closed -> skipped DP0 access\n");
         }
     }
@@ -950,7 +1043,6 @@ static VOID DpProcessAltModeEvent(const A740_DP_ALTMODE_EVENT *ev)
     if (notifyHpd) {
         DispNotifyDpHotplug(notifyState);
     }
-#endif
 }
 
 static KSTART_ROUTINE DpWorkerThread;
@@ -1165,6 +1257,77 @@ static BOOLEAN DpVerifyDispCcClocksLive(BOOLEAN RequireLinkBranch)
         MmUnmapIoSpace((PVOID)cc, 0x10000u);
     }
     return live;
+}
+
+NTSTATUS DpPrepareVideoStream(const A740_DP_TIMING *Timing)
+{
+    DP_KERNEL_IO_CTX kctx;
+    A740_DP_HW_IO io;
+    int rc;
+
+    if (Timing == NULL || KeGetCurrentIrql() != PASSIVE_LEVEL || !g_DpLockInit) {
+        return STATUS_INVALID_DEVICE_STATE;
+    }
+
+    KeWaitForSingleObject(&g_DpLock, Executive, KernelMode, FALSE, NULL);
+    if (!g_DpState.connected || !g_DpState.link_trained) {
+        KeReleaseMutex(&g_DpLock, FALSE);
+        return STATUS_DEVICE_NOT_CONNECTED;
+    }
+
+    DpKernelIoOpen(&kctx, &io);
+    rc = a740_dp_ctrl_prepare_stream(&io, &g_DpState, Timing);
+    DpKernelIoClose(&kctx);
+    KeReleaseMutex(&g_DpLock, FALSE);
+
+    if (rc != 0) {
+        LogPrint("dp: DpPrepareVideoStream %ux%u@%uHz failed rc=%d\n",
+                 Timing->h_active, Timing->v_active, Timing->refresh_hz, rc);
+        return STATUS_UNSUCCESSFUL;
+    }
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS DpCommitSendVideo(VOID)
+{
+    DP_KERNEL_IO_CTX kctx;
+    A740_DP_HW_IO io;
+    int rc;
+    BOOLEAN enableAudio = FALSE;
+
+    if (KeGetCurrentIrql() != PASSIVE_LEVEL || !g_DpLockInit) {
+        return STATUS_INVALID_DEVICE_STATE;
+    }
+
+    KeWaitForSingleObject(&g_DpLock, Executive, KernelMode, FALSE, NULL);
+    if (!g_DpState.connected || !g_DpState.link_trained) {
+        KeReleaseMutex(&g_DpLock, FALSE);
+        return STATUS_DEVICE_NOT_CONNECTED;
+    }
+
+    DpKernelIoOpen(&kctx, &io);
+    rc = a740_dp_ctrl_commit_video(&io, &g_DpState);
+    enableAudio = (rc == 0 && (g_DpState.audio_caps.basic_audio || g_DpState.audio_caps.max_lpcm_channels > 0U))
+                      ? TRUE : FALSE;
+    DpKernelIoClose(&kctx);
+    KeReleaseMutex(&g_DpLock, FALSE);
+
+    if (rc != 0) {
+        LogPrint("dp: DpCommitSendVideo %ux%u@%uHz failed rc=%d\n",
+                 g_DpState.active_timing.h_active, g_DpState.active_timing.v_active,
+                 g_DpState.active_timing.refresh_hz, rc);
+        return STATUS_UNSUCCESSFUL;
+    }
+
+    LogPrint("dp: video stream ACTIVE %ux%u@%uHz pclk=%ukHz link=0x%02x lanes=%u\n",
+             g_DpState.active_timing.h_active, g_DpState.active_timing.v_active,
+             g_DpState.active_timing.refresh_hz, g_DpState.active_timing.pixel_clk_khz,
+             g_DpState.active_link_rate, g_DpState.active_lanes);
+
+    if (enableAudio) {
+        (VOID)DpAudioConfigure(48000U, 2U, 16U, TRUE);
+    }
+    return STATUS_SUCCESS;
 }
 
 NTSTATUS DpStartVideoStream(const A740_DP_TIMING *Timing)

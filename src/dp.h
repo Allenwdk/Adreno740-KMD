@@ -14,6 +14,21 @@
 #include <stdint.h>
 #include <stddef.h>
 
+#ifdef ADRENO_TARGET_UKE
+/* SM7675 (cliffs / uke) Hardware Base Addresses (DPTX0 @ 0x0AF54000) */
+#define SM8550_PA_DP_AHB            0x0AF54000ULL  /* 0x200 */
+#define SM8550_PA_DP_AUX            0x0AF54200ULL  /* 0x200 */
+#define SM8550_PA_DP_LINK           0x0AF55000ULL  /* 0x770 */
+#define SM8550_PA_DP_P0             0x0AF56000ULL  /* 0x400 */
+#define SM8550_PA_DP_P1             0x0AF56400ULL  /* 0x400 */
+#define SM8550_SZ_DP_ALL            0x00003000U
+
+#define SM8550_DP_AHB_OFFSET        0x00000000U
+#define SM8550_DP_AUX_OFFSET        0x00000200U
+#define SM8550_DP_LINK_OFFSET       0x00001000U
+#define SM8550_DP_P0_OFFSET         0x00002000U
+#define SM8550_DP_P1_OFFSET         0x00002400U
+#else
 /* SM8550 Hardware Base Addresses (verified from live sheng DT & sm8550.dtsi) */
 #define SM8550_PA_DP_AHB            0x0AE90000ULL  /* 0x200 */
 #define SM8550_PA_DP_AUX            0x0AE90200ULL  /* 0x200 */
@@ -27,6 +42,7 @@
 #define SM8550_DP_LINK_OFFSET       0x00000400U
 #define SM8550_DP_P0_OFFSET         0x00001000U
 #define SM8550_DP_P1_OFFSET         0x00001400U
+#endif
 
 #define SM8550_PA_QMP_COMBO_PHY     0x088E8000ULL
 #define SM8550_SZ_QMP_COMBO_PHY     0x00003000U
@@ -142,12 +158,16 @@
 #define DP_LINK_MAINLINK_READY      0x0040U
 #define DP_LINK_MAINLINK_LEVELS     0x0044U
 #define DP_LINK_TU                  0x004CU
+#define DP_LINK_COMPRESSION_MODE_CTRL 0x0180U
 
-/* DP P0 pixel stream block (0x0AE91000) */
+/* DP P0 pixel stream block */
 #define DP_P0_BIST_ENABLE           0x0000U
 #define DP_P0_TIMING_ENGINE_EN      0x0010U
+#define DP_P0_TIMING_DPU_INPUT      (1U << 8)
 #define DP_P0_INTF_CONFIG           0x0014U
 #define DP_P0_DSC_DTO               0x007CU
+#define DP_P0_DSC_DTO_COUNT         0x0084U
+#define DP_P0_ASYNC_FIFO            0x0088U
 #define DP_P0_INTF_CONFIG_WIDE_BUS  (1U << 4)
 
 /* DP MAINLINK / STATE / CONFIG bits (dp_reg.h) */
@@ -510,6 +530,8 @@ BOOLEAN DpIsConnected(VOID);
 BOOLEAN DpGetEdid(PUCHAR OutBuf, ULONG BufLen, PULONG OutLen);
 BOOLEAN DpGetPreferredTiming(A740_DP_TIMING *OutTiming);
 const A740_DP_STATE *DpGetState(VOID);
+NTSTATUS DpPrepareVideoStream(const A740_DP_TIMING *Timing);
+NTSTATUS DpCommitSendVideo(VOID);
 NTSTATUS DpStartVideoStream(const A740_DP_TIMING *Timing);
 VOID DpStopVideoStream(VOID);
 NTSTATUS DpAudioConfigure(uint32_t sample_rate_hz, uint32_t channels,

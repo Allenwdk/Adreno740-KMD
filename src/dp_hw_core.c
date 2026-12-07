@@ -896,7 +896,11 @@ static const QMP_REG_VAL kQmpV6DpSerdesHbr3[] = {
 
 /* Exact verbatim from Linux sm8550_usb3dpphy_cfg swing/pre-emphasis tables */
 static const uint8_t kQmpDpV5SwingHbrRbr[4][4] = {
+#ifdef ADRENO_TARGET_UKE
+    { 0x27U, 0x2FU, 0x36U, 0x3FU },
+#else
     { 0x28U, 0x2FU, 0x36U, 0x3FU },
+#endif
     { 0x31U, 0x3EU, 0x3FU, 0xFFU },
     { 0x36U, 0x3FU, 0xFFU, 0xFFU },
     { 0x3FU, 0xFFU, 0xFFU, 0xFFU }
@@ -1080,6 +1084,12 @@ int a740_qmp_v6_dp_power_on(const A740_DP_HW_IO *io, A740_DP_ORIENTATION orient,
         return -1;
     }
 
+#ifdef ADRENO_TARGET_UKE
+    /* SM7675 QMP DP PHY shares orientation (CC1=1/CC2=2) and lane count with PLL via SPARE0 */
+    hw_wr32(io, A740_DP_MMIO_QMP, QMP_V3_DP_PHY_BASE + QSERDES_DP_PHY_SPARE0,
+            (((reverse ? 2U : 1U) << 4) | (uint32_t)lanes));
+#endif
+
     /* 1. SerDes common init table */
     qmp_write_tbl(io, QMP_V3_DP_SERDES_BASE, kQmpV6DpSerdesTbl,
                   sizeof(kQmpV6DpSerdesTbl) / sizeof(kQmpV6DpSerdesTbl[0]));
@@ -1258,8 +1268,13 @@ int a740_dispcc_enable_aux_clk(const A740_DP_HW_IO *io)
     if (!a740_dispcc_mdss_ready(io)) {
         return -1;
     }
+#ifdef ADRENO_TARGET_UKE
+    /* AUX RCGR @ 0x81BC: parent_map_0 src_sel=0 (BI_TCXO 19.2 MHz), div=1 (SRC_DIV=1) */
+    hw_wr32(io, A740_DP_MMIO_DISPCC, DISP_CC_MDSS_DPTX0_AUX_RCGR + 0x04U, 0x00000001U);
+#else
     /* AUX RCGR @ 0x81BC: parent_map_0 src_sel=0 (BI_TCXO 19.2 MHz), div=1 (hid=0) */
     hw_wr32(io, A740_DP_MMIO_DISPCC, DISP_CC_MDSS_DPTX0_AUX_RCGR + 0x04U, 0x00000000U);
+#endif
     if (dispcc_rcg_update(io, DISP_CC_MDSS_DPTX0_AUX_RCGR) != 0) {
         return -2;
     }
@@ -1275,8 +1290,13 @@ int a740_dispcc_enable_link_clks(const A740_DP_HW_IO *io)
     if (!a740_dispcc_mdss_ready(io)) {
         return -1;
     }
+#ifdef ADRENO_TARGET_UKE
+    /* LINK RCGR @ 0x8170: parent_map_7 src_sel=1 (P_DP0_PHY_PLL_LINK_CLK), SRC_DIV=1 (/1) */
+    hw_wr32(io, A740_DP_MMIO_DISPCC, DISP_CC_MDSS_DPTX0_LINK_RCGR + 0x04U, 0x00000101U);
+#else
     /* LINK RCGR @ 0x8170: parent_map_7 src_sel=1 (P_DP0_PHY_PLL_LINK_CLK), pre_div=0 (div 1) */
     hw_wr32(io, A740_DP_MMIO_DISPCC, DISP_CC_MDSS_DPTX0_LINK_RCGR + 0x04U, (1U << 8));
+#endif
     if (dispcc_rcg_update(io, DISP_CC_MDSS_DPTX0_LINK_RCGR) != 0) {
         return -2;
     }
@@ -1307,7 +1327,12 @@ int a740_dispcc_enable_pixel0_clk(const A740_DP_HW_IO *io, uint8_t link_rate_cod
     hw_wr32(io, A740_DP_MMIO_DISPCC, DISP_CC_MDSS_DPTX0_PIXEL0_RCGR + 0x08U, mnd.m);
     hw_wr32(io, A740_DP_MMIO_DISPCC, DISP_CC_MDSS_DPTX0_PIXEL0_RCGR + 0x0CU, mnd.n_reg);
     hw_wr32(io, A740_DP_MMIO_DISPCC, DISP_CC_MDSS_DPTX0_PIXEL0_RCGR + 0x10U, mnd.d_reg);
+#ifdef ADRENO_TARGET_UKE
+    hw_wr32(io, A740_DP_MMIO_DISPCC, DISP_CC_MDSS_DPTX0_PIXEL0_RCGR + 0x04U,
+            mnd.cfg | 0x00000001U); /* DP0 VCO divider, /1, dual-edge M/N = 0x2201 */
+#else
     hw_wr32(io, A740_DP_MMIO_DISPCC, DISP_CC_MDSS_DPTX0_PIXEL0_RCGR + 0x04U, mnd.cfg);
+#endif
     if (dispcc_rcg_update(io, DISP_CC_MDSS_DPTX0_PIXEL0_RCGR) != 0) {
         return -3;
     }
@@ -1642,7 +1667,12 @@ int a740_dp_edid_read(const A740_DP_HW_IO *io, uint8_t *edid_buf, uint32_t max_l
 static void dp_ctrl_mainlink_enable(const A740_DP_HW_IO *io)
 {
     uint32_t ctrl = dp_link_rd(io, DP_LINK_MAINLINK_CTRL);
+#ifdef ADRENO_TARGET_UKE
+    ctrl &= ~(0x04000100U | (1U << 12) | DP_MAINLINK_CTRL_RESET | DP_MAINLINK_CTRL_ENABLE);
+    ctrl |= DP_MAINLINK_FB_BOUNDARY_SEL;
+#else
     ctrl &= ~(DP_MAINLINK_CTRL_RESET | DP_MAINLINK_CTRL_ENABLE);
+#endif
     dp_link_wr(io, DP_LINK_MAINLINK_CTRL, ctrl);
     ctrl |= DP_MAINLINK_CTRL_RESET;
     dp_link_wr(io, DP_LINK_MAINLINK_CTRL, ctrl);
@@ -1824,10 +1854,15 @@ int a740_dp_ctrl_train_link(const A740_DP_HW_IO *io, A740_DP_STATE *st, uint8_t 
     }
 
     max_lanes = (st->caps.max_lane_count < max_pin_lanes) ? st->caps.max_lane_count : max_pin_lanes;
+#ifdef ADRENO_TARGET_UKE
+    /* SM7675 QMP DP PHY PLL supports up to HBR2 (0x14, 5.4 Gbps). */
+    rate = (st->caps.max_link_rate > DP_LINK_RATE_HBR2) ? DP_LINK_RATE_HBR2 : st->caps.max_link_rate;
+#else
     rate = st->caps.max_link_rate;
+#endif
     lanes = max_lanes;
 
-    /* 3. Training + fallback loop (HBR3 -> HBR2 -> HBR -> RBR, then 4 -> 2 -> 1 lanes) */
+    /* 3. Training + fallback loop (HBR3/HBR2 -> HBR -> RBR, then 4 -> 2 -> 1 lanes) */
     for (uint32_t iter = 0U; iter < 8U; iter++) {
         uint32_t cfg = 0U;
         uint8_t lane_set;
@@ -1845,6 +1880,13 @@ int a740_dp_ctrl_train_link(const A740_DP_HW_IO *io, A740_DP_STATE *st, uint8_t 
             goto fallback;
         }
 
+#ifdef ADRENO_TARGET_UKE
+        {
+            uint32_t levels = dp_link_rd(io, REG_DP_MAINLINK_LEVELS);
+            dp_link_wr(io, REG_DP_MAINLINK_LEVELS,
+                       (levels & ~0x1FU) | a740_dp_audio_safe_to_exit_level(lanes));
+        }
+#endif
         dp_ctrl_mainlink_enable(io);
 
         /* DP_CONFIGURATION_CTRL (msm_dp_ctrl_config_ctrl_link + 8bpc RGB stream) */
@@ -1888,7 +1930,11 @@ fallback:
                 rate = next_rate;
             } else if (lanes > 1U) {
                 lanes = (uint8_t)(lanes >> 1);
+#ifdef ADRENO_TARGET_UKE
+                rate = (st->caps.max_link_rate > DP_LINK_RATE_HBR2) ? DP_LINK_RATE_HBR2 : st->caps.max_link_rate;
+#else
                 rate = st->caps.max_link_rate;
+#endif
             } else {
                 break;
             }
@@ -1899,25 +1945,51 @@ fallback:
     return -10;
 }
 
+static int a740_dp_use_wide_bus(const A740_DP_TIMING *timing)
+{
+#ifdef ADRENO_TARGET_UKE
+    uint32_t non_sync_hblank;
+    if (!timing) return 0;
+    non_sync_hblank = (timing->h_blank > timing->h_sync_width)
+                          ? (timing->h_blank - timing->h_sync_width)
+                          : 0U;
+    return (((timing->pixel_clk_khz | timing->h_active | timing->h_sync_width | non_sync_hblank) & 1U) == 0U)
+               ? 1 : 0;
+#else
+    (void)timing;
+    return 0;
+#endif
+}
+
 /*
- * Exact 1:1 Linux msm_dp_ctrl_on_stream() + msm_dp_panel_timing_cfg() + msm_dp_ctrl_setup_tr_unit().
+ * Exact 1:1 Linux msm_dp_ctrl_on_stream() split into prepare (clocks + MSA + TU + P0)
+ * and commit (SEND_VIDEO + MAINLINK_READY_FOR_VIDEO) so DPU INTF0 can be armed before SEND_VIDEO.
  */
-int a740_dp_ctrl_on_stream(const A740_DP_HW_IO *io, A740_DP_STATE *st,
-                           const A740_DP_TIMING *timing)
+int a740_dp_ctrl_prepare_stream(const A740_DP_HW_IO *io, A740_DP_STATE *st,
+                                const A740_DP_TIMING *timing)
 {
     uint32_t h_total, v_total, h_start_from_sync, v_start_from_sync;
     uint32_t hs_vs_pol, active_hv, misc_val, mvid, nvid;
     uint32_t dp_tu, valid_b1, valid_b2, cfg, mainlink_ctrl, p0_cfg;
+    uint32_t rcg_pixel_khz;
+    int wide_bus;
     A740_DP_TU_RESULT tu;
 
     if (!io || !st || !timing || !st->link_trained || timing->pixel_clk_khz == 0U) {
         return -1;
     }
 
+    wide_bus = a740_dp_use_wide_bus(timing);
+    rcg_pixel_khz = wide_bus ? (timing->pixel_clk_khz / 2U) : timing->pixel_clk_khz;
+
     /* 1. Enable DISP_CC DPTX0_PIXEL0 clock with exact 16-bit M/N/D rational divider */
-    if (a740_dispcc_enable_pixel0_clk(io, st->active_link_rate, timing->pixel_clk_khz) != 0) {
+    if (a740_dispcc_enable_pixel0_clk(io, st->active_link_rate, rcg_pixel_khz) != 0) {
         return -2;
     }
+
+#ifdef ADRENO_TARGET_UKE
+    dp_link_wr(io, DP_LINK_STATE_CTRL, 0U);
+#endif
 
     /* 2. Logical-to-physical lane mapping (identity 0,1,2,3 -> 0xE4) */
     dp_link_wr(io, DP_LINK_LANE_MAPPING, (0U << 0) | (1U << 2) | (2U << 4) | (3U << 6));
@@ -1967,12 +2039,26 @@ int a740_dp_ctrl_on_stream(const A740_DP_HW_IO *io, A740_DP_STATE *st,
     dp_link_wr(io, DP_LINK_ACTIVE_HOR_VER, active_hv);
 
     p0_cfg = dp_p0_rd(io, DP_P0_INTF_CONFIG);
-    p0_cfg &= ~DP_P0_INTF_CONFIG_WIDE_BUS;
+    if (wide_bus) {
+        p0_cfg |= DP_P0_INTF_CONFIG_WIDE_BUS;
+    } else {
+        p0_cfg &= ~DP_P0_INTF_CONFIG_WIDE_BUS;
+    }
     dp_p0_wr(io, DP_P0_INTF_CONFIG, p0_cfg);
     dp_p0_wr(io, DP_P0_DSC_DTO, 0U);
+#ifdef ADRENO_TARGET_UKE
+    dp_link_wr(io, DP_LINK_COMPRESSION_MODE_CTRL, 0U);
+    dp_p0_wr(io, DP_P0_ASYNC_FIFO, (mainlink_ctrl >> 8) & 1U);
+    dp_p0_wr(io, DP_P0_DSC_DTO_COUNT, 0U);
+    dp_p0_wr(io, DP_P0_TIMING_ENGINE_EN,
+             dp_p0_rd(io, DP_P0_TIMING_ENGINE_EN) | DP_P0_TIMING_DPU_INPUT);
+#endif
 
-    /* 7. MSA MVID / NVID (msm_dp_ctrl_config_msa) */
-    a740_dp_calc_msa_mvid_nvid(timing->pixel_clk_khz, st->active_link_rate, &mvid, &nvid);
+    /* 7. MSA MVID / NVID (msm_dp_ctrl_config_msa; double MVID to compensate wide-bus /2 RCG) */
+    a740_dp_calc_msa_mvid_nvid(rcg_pixel_khz, st->active_link_rate, &mvid, &nvid);
+    if (wide_bus) {
+        mvid *= 2U;
+    }
     dp_link_wr(io, DP_LINK_SOFTWARE_MVID, mvid);
     dp_link_wr(io, DP_LINK_SOFTWARE_NVID, nvid);
 
@@ -1993,6 +2079,16 @@ int a740_dp_ctrl_on_stream(const A740_DP_HW_IO *io, A740_DP_STATE *st,
     dp_link_wr(io, DP_LINK_TU, dp_tu);
     dp_link_wr(io, DP_LINK_VALID_BOUNDARY_2, valid_b2);
 
+    st->active_timing = *timing;
+    return 0;
+}
+
+int a740_dp_ctrl_commit_video(const A740_DP_HW_IO *io, A740_DP_STATE *st)
+{
+    if (!io || !st || !st->link_trained) {
+        return -1;
+    }
+
     /* 9. Trigger SEND_VIDEO and poll MAINLINK_READY_FOR_VIDEO */
     dp_link_wr(io, DP_LINK_STATE_CTRL, DP_STATE_CTRL_SEND_VIDEO);
     if (hw_poll_mask(io, A740_DP_MMIO_DP, SM8550_DP_LINK_OFFSET + DP_LINK_MAINLINK_READY,
@@ -2001,9 +2097,18 @@ int a740_dp_ctrl_on_stream(const A740_DP_HW_IO *io, A740_DP_STATE *st,
         return -3;
     }
 
-    st->active_timing = *timing;
     st->stream_active = 1U;
     return 0;
+}
+
+int a740_dp_ctrl_on_stream(const A740_DP_HW_IO *io, A740_DP_STATE *st,
+                           const A740_DP_TIMING *timing)
+{
+    int rc = a740_dp_ctrl_prepare_stream(io, st, timing);
+    if (rc != 0) {
+        return rc;
+    }
+    return a740_dp_ctrl_commit_video(io, st);
 }
 
 void a740_dp_ctrl_teardown(const A740_DP_HW_IO *io, A740_DP_STATE *st)
@@ -2033,7 +2138,9 @@ void a740_dp_ctrl_teardown(const A740_DP_HW_IO *io, A740_DP_STATE *st)
 
     a740_dispcc_disable_dp_clks(io, 0U);
     a740_qmp_dp_power_off(io);
+#ifndef ADRENO_TARGET_UKE
     (void)a740_ps5169_configure(io, st->orientation, A740_DP_PIN_NONE, 0U);
+#endif
 
     st->audio_enabled = 0U;
     st->stream_active = 0U;
@@ -2043,9 +2150,245 @@ void a740_dp_ctrl_teardown(const A740_DP_HW_IO *io, A740_DP_STATE *st)
 }
 
 /* ============================================================================
- * 5. SM8550 DPU 9.0 INTF_0 Pipeline (VIG2 -> LM2 -> PINGPONG_2 -> INTF_0 -> CTL_2)
+ * 5. DPU INTF_0 Pipeline:
+ *    - SM8550 (DPU 9.0): VIG2 -> LM2 -> PINGPONG_2 -> INTF_0 -> CTL_2
+ *    - SM7675 (DPU 10.1): DMA0 (VBIF_RT XIN1) -> LM2 -> PP2 -> MERGE_3D1 -> INTF_0 -> CTL_2
  *    Completely independent of Target 0 (VIG0+VIG1 / LM0+LM1 / INTF_1+2 / CTL_0).
  * ========================================================================== */
+
+#ifdef ADRENO_TARGET_UKE
+static int a740_dpu10_vbif_prepare(const A740_DP_HW_IO *io, uint32_t *out_old_dma_clk)
+{
+    static const uint8_t kRtPriority[8] = { 4U, 4U, 5U, 5U, 5U, 5U, 5U, 6U };
+    const uint32_t xin = 1U; /* DMA0 = XIN1 */
+    const uint32_t xin_bit = (1U << xin);
+    const uint32_t limit_shift = 8U * xin;
+    const uint32_t qos_shift = 4U * xin;
+    uint32_t version = hw_rd32(io, A740_DP_MMIO_VBIF, 0x0000U);
+    uint32_t halt = hw_rd32(io, A740_DP_MMIO_VBIF, DPU10_VBIF_HALT);
+    uint32_t old_clk, old_lim, lim_reg, p;
+
+    if (version == 0U || version == 0xFFFFFFFFU || (halt & xin_bit) != 0U) {
+        return -2;
+    }
+
+    old_clk = hw_rd32(io, A740_DP_MMIO_MDP, DPU9_SSPP_DMA0_OFFSET + 0x330U);
+    *out_old_dma_clk = old_clk;
+    hw_wr32(io, A740_DP_MMIO_MDP, DPU9_SSPP_DMA0_OFFSET + 0x330U, old_clk | 1U);
+
+    lim_reg = hw_rd32(io, A740_DP_MMIO_VBIF, DPU10_VBIF_READ_LIMIT);
+    old_lim = lim_reg & (0xFFU << limit_shift);
+    if (old_lim != (0x28U << limit_shift)) {
+        hw_wr32(io, A740_DP_MMIO_VBIF, DPU10_VBIF_READ_LIMIT,
+                (lim_reg & ~(0xFFU << limit_shift)) | (0x28U << limit_shift));
+        hw_wr32(io, A740_DP_MMIO_VBIF, DPU10_VBIF_HALT, halt | xin_bit);
+        if (hw_poll_mask(io, A740_DP_MMIO_VBIF, DPU10_VBIF_HALT + 4U,
+                         xin_bit << 16, xin_bit << 16, 10U, 4000U) != 0) {
+            hw_wr32(io, A740_DP_MMIO_VBIF, DPU10_VBIF_HALT, halt & ~xin_bit);
+            hw_wr32(io, A740_DP_MMIO_VBIF, DPU10_VBIF_READ_LIMIT,
+                    (lim_reg & ~(0xFFU << limit_shift)) | old_lim);
+            hw_wr32(io, A740_DP_MMIO_MDP, DPU9_SSPP_DMA0_OFFSET + 0x330U, old_clk);
+            return -3;
+        }
+        hw_wr32(io, A740_DP_MMIO_VBIF, DPU10_VBIF_HALT, halt & ~xin_bit);
+    }
+
+    for (p = 0U; p < 8U; p++) {
+        uint32_t r_req = DPU10_VBIF_QOS_REQUEST + 8U * p;
+        uint32_t r_lvl = DPU10_VBIF_QOS_LEVEL + 8U * p;
+        uint32_t qv = (uint32_t)kRtPriority[p] << qos_shift;
+        uint32_t qmask = 0x7U << qos_shift;
+        hw_wr32(io, A740_DP_MMIO_VBIF, r_req,
+                (hw_rd32(io, A740_DP_MMIO_VBIF, r_req) & ~qmask) | qv);
+        hw_wr32(io, A740_DP_MMIO_VBIF, r_lvl,
+                (hw_rd32(io, A740_DP_MMIO_VBIF, r_lvl) & ~qmask) | qv);
+    }
+    return 0;
+}
+
+int a740_dpu9_dp_setup_pipeline(const A740_DP_HW_IO *io, const A740_DP_TIMING *timing,
+                                uint32_t fb_pa_32, uint32_t stride_bytes)
+{
+    uint32_t w, h, dims, h_bp, v_bp, h_fp, v_fp, h_sync, w_intf;
+    uint32_t line, total, hstart, vstart, first, last, shortage, fetch_lines;
+    uint32_t hsync_ctl, polarity_ctl, active_hctl, intf_cfg, prefetch;
+    uint32_t old_dma_clk = 0U, ppb;
+    int wide_bus;
+    int rc;
+
+    if (!io || !timing || timing->h_active == 0U || timing->v_active == 0U ||
+        fb_pa_32 == 0U || stride_bytes < timing->h_active * 4U) {
+        return -1;
+    }
+
+    rc = a740_dpu10_vbif_prepare(io, &old_dma_clk);
+    if (rc != 0) {
+        return rc;
+    }
+
+    w = timing->h_active;
+    h = timing->v_active;
+    dims = (h << 16) | w;
+    h_fp = timing->h_front_porch;
+    v_fp = timing->v_front_porch;
+    h_sync = timing->h_sync_width;
+    h_bp = (timing->h_blank > (h_fp + h_sync)) ? (timing->h_blank - h_fp - h_sync) : 0U;
+    v_bp = (timing->v_blank > (v_fp + timing->v_sync_width))
+               ? (timing->v_blank - v_fp - timing->v_sync_width) : 0U;
+    wide_bus = a740_dp_use_wide_bus(timing);
+
+    /* 1. Cliffs DPU 10.1 programs PP2 FIFO size in MDP top (0x354[31:16]) before wide-bus /2 */
+    ppb = hw_rd32(io, A740_DP_MMIO_MDP, DPU9_MDP_PPB_FIFO_SIZE);
+    hw_wr32(io, A740_DP_MMIO_MDP, DPU9_MDP_PPB_FIFO_SIZE,
+            (ppb & 0x0000FFFFU) | ((w & 0xFFFFU) << 16));
+
+    /* 2. SSPP DMA0 (0x24000): linear ARGB/XRGB8888 (little-endian BGRA) */
+    hw_wr32(io, A740_DP_MMIO_MDP, DPU9_SSPP_DMA0_OFFSET + 0x000U, dims);
+    hw_wr32(io, A740_DP_MMIO_MDP, DPU9_SSPP_DMA0_OFFSET + 0x008U, 0U);
+    hw_wr32(io, A740_DP_MMIO_MDP, DPU9_SSPP_DMA0_OFFSET + 0x00CU, dims);
+    hw_wr32(io, A740_DP_MMIO_MDP, DPU9_SSPP_DMA0_OFFSET + 0x010U, 0U);
+    hw_wr32(io, A740_DP_MMIO_MDP, DPU9_SSPP_DMA0_OFFSET + 0x014U, fb_pa_32);
+    hw_wr32(io, A740_DP_MMIO_MDP, DPU9_SSPP_DMA0_OFFSET + 0x018U, 0U);
+    hw_wr32(io, A740_DP_MMIO_MDP, DPU9_SSPP_DMA0_OFFSET + 0x01CU, 0U);
+    hw_wr32(io, A740_DP_MMIO_MDP, DPU9_SSPP_DMA0_OFFSET + 0x020U, 0U);
+    hw_wr32(io, A740_DP_MMIO_MDP, DPU9_SSPP_DMA0_OFFSET + 0x024U, stride_bytes);
+    hw_wr32(io, A740_DP_MMIO_MDP, DPU9_SSPP_DMA0_OFFSET + 0x028U, 0U);
+    hw_wr32(io, A740_DP_MMIO_MDP, DPU9_SSPP_DMA0_OFFSET + 0x030U, 0x000237FFU);
+    hw_wr32(io, A740_DP_MMIO_MDP, DPU9_SSPP_DMA0_OFFSET + 0x034U, DPU9_UNPACK_BGRX);
+    hw_wr32(io, A740_DP_MMIO_MDP, DPU9_SSPP_DMA0_OFFSET + 0x038U, (1U << 31));
+    hw_wr32(io, A740_DP_MMIO_MDP, DPU9_SSPP_DMA0_OFFSET + 0x040U, 0U);
+    hw_wr32(io, A740_DP_MMIO_MDP, DPU9_SSPP_DMA0_OFFSET + 0x0B4U, 0U);
+    hw_wr32(io, A740_DP_MMIO_MDP, DPU9_SSPP_DMA0_OFFSET + 0x134U, 0U);
+    hw_wr32(io, A740_DP_MMIO_MDP, DPU9_SSPP_DMA0_OFFSET + 0x060U, 0xFFFFU);
+    hw_wr32(io, A740_DP_MMIO_MDP, DPU9_SSPP_DMA0_OFFSET + 0x064U, 0xFFF0U);
+    hw_wr32(io, A740_DP_MMIO_MDP, DPU9_SSPP_DMA0_OFFSET + 0x06CU, 1U);
+    hw_wr32(io, A740_DP_MMIO_MDP, DPU9_SSPP_DMA0_OFFSET + 0x070U,
+            hw_rd32(io, A740_DP_MMIO_MDP, DPU9_SSPP_DMA0_OFFSET + 0x070U) & ~0xFU);
+    hw_wr32(io, A740_DP_MMIO_MDP, DPU9_SSPP_DMA0_OFFSET + 0x074U, 0x44556666U);
+    hw_wr32(io, A740_DP_MMIO_MDP, DPU9_SSPP_DMA0_OFFSET + 0x078U, 0x00112233U);
+    hw_wr32(io, A740_DP_MMIO_MDP, DPU9_SSPP_DMA0_OFFSET + 0x100U, 0U);
+    hw_wr32(io, A740_DP_MMIO_MDP, DPU9_SSPP_DMA0_OFFSET + 0x104U, 0U);
+    hw_wr32(io, A740_DP_MMIO_MDP, DPU9_SSPP_DMA0_OFFSET + 0x108U, dims);
+    hw_wr32(io, A740_DP_MMIO_MDP, DPU9_SSPP_DMA0_OFFSET + 0x110U, 0U);
+    hw_wr32(io, A740_DP_MMIO_MDP, DPU9_SSPP_DMA0_OFFSET + 0x114U, 0U);
+    hw_wr32(io, A740_DP_MMIO_MDP, DPU9_SSPP_DMA0_OFFSET + 0x118U, dims);
+    hw_wr32(io, A740_DP_MMIO_MDP, DPU9_SSPP_DMA0_OFFSET + 0x120U, 0U);
+    hw_wr32(io, A740_DP_MMIO_MDP, DPU9_SSPP_DMA0_OFFSET + 0x124U, 0U);
+    hw_wr32(io, A740_DP_MMIO_MDP, DPU9_SSPP_DMA0_OFFSET + 0x128U, dims);
+    hw_wr32(io, A740_DP_MMIO_MDP, DPU9_SSPP_DMA0_OFFSET + 0x170U, 0U);
+
+    /* 3. Layer Mixer LM2 (0x46000) */
+    hw_wr32(io, A740_DP_MMIO_MDP, DPU9_LM2_OFFSET + DPU9_LM_OP_MODE, 0U);
+    hw_wr32(io, A740_DP_MMIO_MDP, DPU9_LM2_OFFSET + DPU9_LM_OUT_SIZE, dims);
+    hw_wr32(io, A740_DP_MMIO_MDP, DPU9_LM2_OFFSET + DPU9_LM_BORDER_COLOR_0, 0U);
+    hw_wr32(io, A740_DP_MMIO_MDP, DPU9_LM2_OFFSET + DPU9_LM_BORDER_COLOR_1, 0U);
+    hw_wr32(io, A740_DP_MMIO_MDP, DPU9_LM2_OFFSET + DPU9_LM_BLEND0_OP, (1U << 8));
+    hw_wr32(io, A740_DP_MMIO_MDP, DPU9_LM2_OFFSET + DPU9_LM_BLEND0_CONST_ALPHA, (0xFFU << 16));
+
+    /* 4. CTL_2 (0x17000) & MERGE_3D1 (0x4F000): stage DMA0 BASE -> LM2 -> PP2 -> INTF0 */
+    hw_wr32(io, A740_DP_MMIO_MDP, DPU9_CTL2_OFFSET + DPU9_CTL_LAYER_LM2, (1U << 18)); /* DMA0 BASE */
+    hw_wr32(io, A740_DP_MMIO_MDP, DPU9_CTL2_OFFSET + DPU9_CTL_LAYER_EXT_LM2, 0U);
+    hw_wr32(io, A740_DP_MMIO_MDP, DPU9_CTL2_OFFSET + DPU9_CTL_LAYER_EXT2_LM2, 0U);
+    hw_wr32(io, A740_DP_MMIO_MDP, DPU9_CTL2_OFFSET + DPU9_CTL_LAYER_EXT3_LM2, 0U);
+    hw_wr32(io, A740_DP_MMIO_MDP, DPU9_CTL2_OFFSET + DPU9_CTL_LAYER_EXT4_LM2, 0U);
+    hw_wr32(io, A740_DP_MMIO_MDP, DPU9_CTL2_OFFSET + DPU9_CTL_TOP, 0xF0000000U);
+    hw_wr32(io, A740_DP_MMIO_MDP, DPU9_CTL2_OFFSET + DPU9_CTL_INTF_ACTIVE, 1U);
+    hw_wr32(io, A740_DP_MMIO_MDP, DPU9_CTL2_OFFSET + DPU9_CTL_FETCH_PIPE_ACTIVE, 1U); /* DMA0 */
+    hw_wr32(io, A740_DP_MMIO_MDP, DPU9_CTL2_OFFSET + DPU9_CTL_MERGE_3D_FLUSH, (1U << 1)); /* MERGE_3D1 */
+    hw_wr32(io, A740_DP_MMIO_MDP, DPU9_CTL2_OFFSET + DPU9_CTL_INTF_FLUSH, 1U);
+    hw_wr32(io, A740_DP_MMIO_MDP, DPU9_CTL2_OFFSET + DPU9_CTL_PERIPH_FLUSH, 1U);
+    hw_wr32(io, A740_DP_MMIO_MDP, DPU9_CTL2_OFFSET + DPU9_CTL_INTF_MASTER, 1U);
+    hw_wr32(io, A740_DP_MMIO_MDP, DPU9_MERGE_3D1_OFFSET + 0x004U, 0U); /* unmerged single-mixer PP2 */
+
+    /* 5. INTF_0 (0x34000): wide-bus timing transformation (sde_encoder_phys_vid / UkeDpDpu.h) */
+    hw_wr32(io, A740_DP_MMIO_MDP, DPU9_INTF0_OFFSET + DPU9_INTF_TIMING_ENGINE_EN, 0U);
+    w_intf = w;
+    if (wide_bus) {
+        h_bp = (h_bp + h_fp) / 2U;
+        h_fp = 0U;
+        h_sync /= 2U;
+        w_intf /= 2U;
+        v_bp += v_fp;
+        v_fp = 0U;
+    }
+
+    line = h_sync + h_bp + w_intf + h_fp;
+    total = timing->v_sync_width + v_bp + h + v_fp;
+    hstart = h_bp + h_sync;
+    vstart = v_bp + timing->v_sync_width;
+    first = vstart * line + hstart;
+    last = (total - v_fp) * line - h_fp - 1U;
+    shortage = (vstart < 24U) ? (24U - vstart) : 0U;
+    fetch_lines = (shortage < v_fp) ? shortage : v_fp;
+
+    hsync_ctl = (line << 16) | h_sync;
+    active_hctl = ((hstart + w_intf - 1U) << 16) | hstart;
+    polarity_ctl = ((timing->vsync_pos ? 0U : 1U) << 1) |
+                   ((timing->hsync_pos ? 0U : 1U) << 0);
+    intf_cfg = (1U << 29) | (1U << 30) | (fetch_lines ? (1U << 31) : 0U);
+    prefetch = fetch_lines ? ((total - fetch_lines) * line + 1U) : 0U;
+
+    hw_wr32(io, A740_DP_MMIO_MDP, DPU9_INTF0_OFFSET + DPU9_INTF_CONFIG, intf_cfg);
+    hw_wr32(io, A740_DP_MMIO_MDP, DPU9_INTF0_OFFSET + DPU9_INTF_HSYNC_CTL, hsync_ctl);
+    hw_wr32(io, A740_DP_MMIO_MDP, DPU9_INTF0_OFFSET + DPU9_INTF_VSYNC_PERIOD_F0, total * line);
+    hw_wr32(io, A740_DP_MMIO_MDP, DPU9_INTF0_OFFSET + DPU9_INTF_VSYNC_PULSE_WIDTH_F0,
+            timing->v_sync_width * line);
+    hw_wr32(io, A740_DP_MMIO_MDP, DPU9_INTF0_OFFSET + DPU9_INTF_DISPLAY_V_START_F0, first);
+    hw_wr32(io, A740_DP_MMIO_MDP, DPU9_INTF0_OFFSET + DPU9_INTF_DISPLAY_V_END_F0, last);
+    hw_wr32(io, A740_DP_MMIO_MDP, DPU9_INTF0_OFFSET + DPU9_INTF_ACTIVE_V_START_F0, first);
+    hw_wr32(io, A740_DP_MMIO_MDP, DPU9_INTF0_OFFSET + DPU9_INTF_ACTIVE_V_END_F0,
+            first + (h * line) - 1U);
+    hw_wr32(io, A740_DP_MMIO_MDP, DPU9_INTF0_OFFSET + DPU9_INTF_DISPLAY_HCTL, active_hctl);
+    hw_wr32(io, A740_DP_MMIO_MDP, DPU9_INTF0_OFFSET + DPU9_INTF_ACTIVE_HCTL, active_hctl);
+    hw_wr32(io, A740_DP_MMIO_MDP, DPU9_INTF0_OFFSET + DPU9_INTF_BORDER_COLOR, 0U);
+    hw_wr32(io, A740_DP_MMIO_MDP, DPU9_INTF0_OFFSET + DPU9_INTF_UNDERFLOW_COLOR, 0U);
+    hw_wr32(io, A740_DP_MMIO_MDP, DPU9_INTF0_OFFSET + DPU9_INTF_HSYNC_SKEW, 0U);
+    hw_wr32(io, A740_DP_MMIO_MDP, DPU9_INTF0_OFFSET + DPU9_INTF_POLARITY_CTL, polarity_ctl);
+    hw_wr32(io, A740_DP_MMIO_MDP, DPU9_INTF0_OFFSET + DPU9_INTF_CONFIG2,
+            wide_bus ? 0x11U : (1U << 4));
+    hw_wr32(io, A740_DP_MMIO_MDP, DPU9_INTF0_OFFSET + DPU9_INTF_DISPLAY_DATA_HCTL, active_hctl);
+    hw_wr32(io, A740_DP_MMIO_MDP, DPU9_INTF0_OFFSET + DPU9_INTF_ACTIVE_DATA_HCTL, 0U);
+    hw_wr32(io, A740_DP_MMIO_MDP, DPU9_INTF0_OFFSET + DPU9_INTF_PANEL_FORMAT, 0x0000213FU);
+    hw_wr32(io, A740_DP_MMIO_MDP, DPU9_INTF0_OFFSET + DPU9_INTF_FRAME_LINE_COUNT_EN, 0x3U);
+    hw_wr32(io, A740_DP_MMIO_MDP, DPU9_INTF0_OFFSET + 0x100U, 0U);
+    hw_wr32(io, A740_DP_MMIO_MDP, DPU9_INTF0_OFFSET + DPU9_INTF_PROG_FETCH_START, prefetch);
+    hw_wr32(io, A740_DP_MMIO_MDP, DPU9_INTF0_OFFSET + DPU9_INTF_MUX,
+            (hw_rd32(io, A740_DP_MMIO_MDP, DPU9_INTF0_OFFSET + DPU9_INTF_MUX) & ~0xFU) | 2U);
+
+    hw_wr32(io, A740_DP_MMIO_MDP, DPU9_SSPP_DMA0_OFFSET + 0x330U,
+            (hw_rd32(io, A740_DP_MMIO_MDP, DPU9_SSPP_DMA0_OFFSET + 0x330U) & ~1U) | (old_dma_clk & 1U));
+
+    /* Flush: INTF(31) | MERGE_3D(23) | CTL(17) | DMA0(11) | LM2(8) | PERIPH(30) */
+    hw_wr32(io, A740_DP_MMIO_MDP, DPU9_CTL2_OFFSET + DPU9_CTL_FLUSH,
+            (1U << 31) | (1U << 23) | (1U << 17) | (1U << 11) | (1U << 8) | (1U << 30));
+    hw_wr32(io, A740_DP_MMIO_MDP, DPU9_INTF0_OFFSET + DPU9_INTF_TIMING_ENGINE_EN, 1U);
+    return 0;
+}
+
+void a740_dpu9_dp_flip(const A740_DP_HW_IO *io, uint32_t fb_pa_32, uint32_t stride_bytes)
+{
+    if (!io || fb_pa_32 == 0U || stride_bytes == 0U) return;
+    hw_wr32(io, A740_DP_MMIO_MDP, DPU9_SSPP_DMA0_OFFSET + 0x014U, fb_pa_32);
+    hw_wr32(io, A740_DP_MMIO_MDP, DPU9_SSPP_DMA0_OFFSET + 0x024U, stride_bytes);
+    hw_wr32(io, A740_DP_MMIO_MDP, DPU9_CTL2_OFFSET + DPU9_CTL_PERIPH_FLUSH, 1U);
+    hw_wr32(io, A740_DP_MMIO_MDP, DPU9_CTL2_OFFSET + DPU9_CTL_FLUSH, (1U << 11) | (1U << 30));
+}
+
+void a740_dpu9_dp_disable(const A740_DP_HW_IO *io)
+{
+    if (!io) return;
+    hw_wr32(io, A740_DP_MMIO_MDP, DPU9_INTF0_OFFSET + DPU9_INTF_TIMING_ENGINE_EN, 0U);
+    hw_wr32(io, A740_DP_MMIO_MDP, DPU9_CTL2_OFFSET + DPU9_CTL_LAYER_LM2, 0U);
+    hw_wr32(io, A740_DP_MMIO_MDP, DPU9_CTL2_OFFSET + DPU9_CTL_FETCH_PIPE_ACTIVE, 0U);
+    hw_wr32(io, A740_DP_MMIO_MDP, DPU9_CTL2_OFFSET + DPU9_CTL_INTF_ACTIVE, 0U);
+    hw_wr32(io, A740_DP_MMIO_MDP, DPU9_CTL2_OFFSET + DPU9_CTL_INTF_MASTER, 0U);
+    hw_wr32(io, A740_DP_MMIO_MDP, DPU9_CTL2_OFFSET + DPU9_CTL_MERGE_3D_FLUSH, (1U << 1));
+    hw_wr32(io, A740_DP_MMIO_MDP, DPU9_CTL2_OFFSET + DPU9_CTL_INTF_FLUSH, 1U);
+    hw_wr32(io, A740_DP_MMIO_MDP, DPU9_CTL2_OFFSET + DPU9_CTL_PERIPH_FLUSH, 1U);
+    hw_wr32(io, A740_DP_MMIO_MDP, DPU9_CTL2_OFFSET + DPU9_CTL_FLUSH,
+            (1U << 31) | (1U << 23) | (1U << 17) | (1U << 11) | (1U << 8) | (1U << 30));
+}
+#else
 
 int a740_dpu9_dp_setup_pipeline(const A740_DP_HW_IO *io, const A740_DP_TIMING *timing,
                                 uint32_t fb_pa_32, uint32_t stride_bytes)
@@ -2183,5 +2526,6 @@ void a740_dpu9_dp_disable(const A740_DP_HW_IO *io)
     hw_wr32(io, A740_DP_MMIO_MDP, DPU9_CTL2_OFFSET + DPU9_CTL_FLUSH,
             (1U << 2) | (1U << 8) | (1U << 17) | (1U << 31));
 }
+#endif
 
 #endif /* A740_DP_HW_CORE_IMPL_GUARD */

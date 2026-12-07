@@ -93,6 +93,9 @@ static volatile LONG            g_ScanPending = 0;
 static KDPC                     g_ScanDpc;
 static volatile UCHAR          *g_MdpVa = NULL;
 static volatile UCHAR          *g_DispCcVa = NULL;
+#ifdef ADRENO_TARGET_UKE
+static volatile UCHAR          *g_VbifRtVa = NULL;
+#endif
 static volatile UCHAR          *g_AppsSmmuVa = NULL;
 static ULONG                    g_MdssSmmuCbOff = 0u;
 static ULONG                    g_MdssSmmuSlotCnt = 0u;
@@ -1081,6 +1084,13 @@ NTSTATUS DispStart(PDXGKRNL_INTERFACE Dxgk)
         ccPa.QuadPart  = (LONGLONG)DISP_CC_BASE_PA;
         g_MdpVa    = (volatile UCHAR *)MmMapIoSpaceEx(mdpPa, MDP_SIZE, PAGE_READWRITE | PAGE_NOCACHE);
         g_DispCcVa = (volatile UCHAR *)MmMapIoSpaceEx(ccPa, DISP_CC_SIZE, PAGE_READWRITE | PAGE_NOCACHE);
+#ifdef ADRENO_TARGET_UKE
+        {
+            PHYSICAL_ADDRESS vbifPa;
+            vbifPa.QuadPart = (LONGLONG)DPU10_PA_VBIF_RT;
+            g_VbifRtVa = (volatile UCHAR *)MmMapIoSpaceEx(vbifPa, DPU10_SZ_VBIF_RT, PAGE_READWRITE | PAGE_NOCACHE);
+        }
+#endif
         g_DirectFlipCount = 0;
         g_LastDirectPa = 0;
         g_ZeroCopyHwVerified = FALSE;
@@ -1372,6 +1382,12 @@ VOID DispStop(VOID)
         MmUnmapIoSpace((PVOID)g_MdpVa, MDP_SIZE);
         g_MdpVa = NULL;
     }
+#ifdef ADRENO_TARGET_UKE
+    if (g_VbifRtVa != NULL) {
+        MmUnmapIoSpace((PVOID)g_VbifRtVa, DPU10_SZ_VBIF_RT);
+        g_VbifRtVa = NULL;
+    }
+#endif
     if (g_DispCcVa != NULL) {
         MmUnmapIoSpace((PVOID)g_DispCcVa, DISP_CC_SIZE);
         g_DispCcVa = NULL;
@@ -2147,8 +2163,15 @@ VOID DispSystemWrite(PVOID Src, UINT W, UINT H, UINT Stride, UINT X, UINT Y)
 static uint32_t DispMdpIoRd32(void *ctx, A740_DP_MMIO_REGION reg, uint32_t off)
 {
     UNREFERENCED_PARAMETER(ctx);
-    if (reg != A740_DP_MMIO_MDP || g_MdpVa == NULL || g_DispCcVa == NULL ||
-        off >= MDP_SIZE || !IsG116GateOpenQuiet(g_DispCcVa)) {
+    if (g_DispCcVa == NULL || !IsG116GateOpenQuiet(g_DispCcVa)) {
+        return 0U;
+    }
+#ifdef ADRENO_TARGET_UKE
+    if (reg == A740_DP_MMIO_VBIF) {
+        return (g_VbifRtVa != NULL && off + 4U <= DPU10_SZ_VBIF_RT) ? MmioR32(g_VbifRtVa, off) : 0U;
+    }
+#endif
+    if (reg != A740_DP_MMIO_MDP || g_MdpVa == NULL || off >= MDP_SIZE) {
         return 0U;
     }
     return MmioR32(g_MdpVa, off);
@@ -2157,8 +2180,18 @@ static uint32_t DispMdpIoRd32(void *ctx, A740_DP_MMIO_REGION reg, uint32_t off)
 static void DispMdpIoWr32(void *ctx, A740_DP_MMIO_REGION reg, uint32_t off, uint32_t val)
 {
     UNREFERENCED_PARAMETER(ctx);
-    if (reg != A740_DP_MMIO_MDP || g_MdpVa == NULL || g_DispCcVa == NULL ||
-        off >= MDP_SIZE || !IsG116GateOpenQuiet(g_DispCcVa)) {
+    if (g_DispCcVa == NULL || !IsG116GateOpenQuiet(g_DispCcVa)) {
+        return;
+    }
+#ifdef ADRENO_TARGET_UKE
+    if (reg == A740_DP_MMIO_VBIF) {
+        if (g_VbifRtVa != NULL && off + 4U <= DPU10_SZ_VBIF_RT) {
+            MmioW32(g_VbifRtVa, off, val);
+        }
+        return;
+    }
+#endif
+    if (reg != A740_DP_MMIO_MDP || g_MdpVa == NULL || off >= MDP_SIZE) {
         return;
     }
     MmioW32(g_MdpVa, off, val);
@@ -2255,6 +2288,46 @@ static BOOLEAN DispDpPipelineEnable(const A740_DP_TIMING *Timing)
     }
     KeReleaseMutex(&g_ScanLock, FALSE);
 
+#ifdef ADRENO_TARGET_UKE
+    st = DpPrepareVideoStream(Timing);
+    if (!NT_SUCCESS(st)) {
+        LogPrint("disp: DP PrepareVideoStream failed 0x%08x\n", st);
+        return FALSE;
+    }
+
+    KeWaitForSingleObject(&g_ScanLock, Executive, KernelMode, FALSE, NULL);
+    DispDpMakeMdpIo(&io);
+    int dpuRc = a740_dpu9_dp_setup_pipeline(&io, Timing, (uint32_t)g_DpStagingPa, g_DpStagingPitch);
+    if (dpuRc != 0) {
+        KeReleaseMutex(&g_ScanLock, FALSE);
+        LogPrint("disp: DPU10 INTF_0 setup_pipeline failed rc=%d\n", dpuRc);
+        DpStopVideoStream();
+        return FALSE;
+    }
+    g_DpCommitTiming = *Timing;
+    g_DpLastDirectPa = g_DpStagingPa;
+    KeReleaseMutex(&g_ScanLock, FALSE);
+
+    st = DpCommitSendVideo();
+    if (!NT_SUCCESS(st)) {
+        KeWaitForSingleObject(&g_ScanLock, Executive, KernelMode, FALSE, NULL);
+        DispDpMakeMdpIo(&io);
+        a740_dpu9_dp_disable(&io);
+        KeReleaseMutex(&g_ScanLock, FALSE);
+        DpStopVideoStream();
+        LogPrint("disp: DP CommitSendVideo failed 0x%08x\n", st);
+        return FALSE;
+    }
+
+    InterlockedExchange(&g_DpActive, 1);
+    {
+        ULONG fcnt = MmioR32(g_MdpVa, DPU9_INTF0_OFFSET + DPU9_INTF_FRAME_COUNT);
+        ULONG ctlFlush = MmioR32(g_MdpVa, DPU9_CTL2_OFFSET + DPU9_CTL_FLUSH);
+        LogPrint("disp: DPU10 INTF_0 (DMA0->LM2->PP2->MERGE_3D1->CTL2) LIVE %ux%u@%uHz fbPa=0x%llx frame=%u flush=0x%08x\n",
+                 Timing->h_active, Timing->v_active, Timing->refresh_hz, g_DpStagingPa, fcnt, ctlFlush);
+    }
+    return TRUE;
+#else
     st = DpStartVideoStream(Timing);
     if (!NT_SUCCESS(st)) {
         LogPrint("disp: DP StartVideoStream failed 0x%08x\n", st);
@@ -2274,6 +2347,7 @@ static BOOLEAN DispDpPipelineEnable(const A740_DP_TIMING *Timing)
     }
     KeReleaseMutex(&g_ScanLock, FALSE);
     return FALSE;
+#endif
 }
 
 static VOID DispDpScanoutWork(VOID)
