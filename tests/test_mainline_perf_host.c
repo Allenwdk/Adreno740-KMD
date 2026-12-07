@@ -586,6 +586,44 @@ static void test_preempt_entry_progress_guard(void) {
     assert(A740GicPickHealRouter(0x00000400ULL, 0x81000600ULL) == 0ULL); /* Drifted -> restore CPU0 */
     assert(A740GicPickHealRouter(0x000000AB00000700ULL, 0ULL) == 0ULL);  /* Remote affinity -> restore CPU0 */
 
+    /* 8. A740 BR/BV yield-crossing hazard detector (prevents CP_OPCODE_ERROR_BV 0x2000) */
+    {
+        static uint32_t ring[8192];
+        const uint32_t yieldHdr = A740Pm4Type7(A740_CP_CONTEXT_SWITCH_YIELD, 4u);
+        memset(ring, 0, sizeof(ring));
+        /* Replay exact v1.4.0 crash layout on RING[2]:
+         * [04e5..04e9] = CP_CONTEXT_SWITCH_YIELD (ends at 0x04ea)
+         * [04ea..054b] = next submit (CP_THREAD_CONTROL SYNC|BR at 0x04ea..0x04eb) */
+        ring[0x04e5u] = yieldHdr;
+        ring[0x04eau] = A740Pm4Type7(A740_CP_THREAD_CONTROL, 1u);
+        ring[0x04ebu] = A740_CP_THREAD_SYNC | A740_CP_THREAD_BR;
+
+        /* (a) Exact crash point: BR at 0x04ea, BV at 0x04eb, wptr at 0x054c -> MUST defer */
+        assert(A740PreemptIsBvYieldHazard(ring, 0x04eau, 0x04ebu, 0x054cu, mask) == 1);
+        /* (b) BV already crossed YIELD ahead of BR (BR at 0x04e3, BV at 0x04ea) -> MUST defer */
+        assert(A740PreemptIsBvYieldHazard(ring, 0x04e3u, 0x04eau, 0x054cu, mask) == 1);
+        /* (c) BR approaching NON-TERMINAL YIELD (within 24 dw, wptr 0x054c != 0x04ea) -> MUST defer */
+        assert(A740PreemptIsBvYieldHazard(ring, 0x04d8u, 0x04d8u, 0x054cu, mask) == 1);
+        /* (d) BR approaching TERMINAL YIELD (wptr == yield_end == 0x04ea) -> SAFE */
+        assert(A740PreemptIsBvYieldHazard(ring, 0x04d8u, 0x04d8u, 0x04eau, mask) == 0);
+        /* (e) Ring completely idle at wptr (br == bv == wp == 0x04ea) -> SAFE */
+        assert(A740PreemptIsBvYieldHazard(ring, 0x04eau, 0x04eau, 0x04eau, mask) == 0);
+        /* (f) BR parked at wptr while BV still catching up -> MUST defer */
+        assert(A740PreemptIsBvYieldHazard(ring, 0x04eau, 0x04e6u, 0x04eau, mask) == 1);
+        /* (g) BR & BV inside IB1 far from YIELD (>24 dw away) -> SAFE */
+        assert(A740PreemptIsBvYieldHazard(ring, 0x04b0u, 0x04b4u, 0x054cu, mask) == 0);
+        /* (h) BR & BV cleanly past submit header (0x04f5, >7 dw past YIELD) -> SAFE */
+        assert(A740PreemptIsBvYieldHazard(ring, 0x04f5u, 0x04f5u, 0x054cu, mask) == 0);
+
+        /* (i) Wrap-around across 8191 -> 0 boundary */
+        memset(ring, 0, sizeof(ring));
+        ring[8190u] = yieldHdr; /* yield_end = (8190 + 5) & 8191 = 3 */
+        assert(A740PreemptIsBvYieldHazard(ring, 8188u, 4u, 60u, mask) == 1);  /* BV crossed wrapped YIELD */
+        assert(A740PreemptIsBvYieldHazard(ring, 8180u, 8180u, 60u, mask) == 1); /* Non-terminal wrapped YIELD */
+        assert(A740PreemptIsBvYieldHazard(ring, 8180u, 8180u, 3u, mask) == 0);  /* Terminal wrapped YIELD */
+        assert(A740PreemptIsBvYieldHazard(ring, 3u, 4u, 60u, mask) == 1);      /* Just exited wrapped YIELD */
+    }
+
     printf("[PASS] test_preempt_entry_progress_guard\n");
 }
 

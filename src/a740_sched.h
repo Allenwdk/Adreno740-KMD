@@ -262,6 +262,15 @@ int  A740PreemptCanSwitchCurRing(int need_progress,
                                  uint32_t min_dwords,
                                  uint32_t ring_mask);
 
+/* Detect A740 BR/BV yield-crossing preemption hazard (prevents CP_OPCODE_ERROR_BV 0x2000):
+ * returns 1 if writing CP_CONTEXT_SWITCH_CNTL.STOP=1 right now could split BV past a
+ * non-terminal CP_CONTEXT_SWITCH_YIELD while BR yields out and switches CP_RB_BASE. */
+int  A740PreemptIsBvYieldHazard(const uint32_t *ring_dw,
+                                uint32_t br_rptr,
+                                uint32_t bv_rptr,
+                                uint32_t hw_wptr,
+                                uint32_t ring_mask);
+
 /* Detect A740 SQE quirk where RB_BASE already switched to next_ring and next_ring
  * executed past rec[next]->rptr (or has been idle on next_ring >= 2 ms) while
  * CP_CONTEXT_SWITCH_CNTL.STOP remained latched at 1 with zero error. */

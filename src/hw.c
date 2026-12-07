@@ -198,6 +198,7 @@ static volatile LONG g_PreemptState = A740_PREEMPT_NONE;
 static volatile LONGLONG g_PreemptTriggerQpc = 0;
 static volatile LONG g_PreemptCount = 0;
 static volatile LONG g_PreemptStopFixups = 0;
+static volatile LONG g_PreemptBvDeferCount = 0;
 static volatile LONG g_PreemptFaults = 0;
 static volatile LONG g_ErrIrqCount = 0;
 static volatile ULONG g_PendingErrStatus = 0u;
@@ -3658,6 +3659,38 @@ static VOID HwPreemptTriggerDirql(VOID)
         g_CurRingNeedProgress = FALSE;
     }
 
+    /* Prevent A740 BR/BV yield-crossing split (CP_OPCODE_ERROR_BV 0x2000):
+     * Never assert CP_CONTEXT_SWITCH_CNTL.STOP=1 while BV has already stepped past a
+     * CP_CONTEXT_SWITCH_YIELD ahead of BR, or while BR/BV are straddling a non-terminal
+     * YIELD with another submit already queued in CP_RB_WPTR. Spin up to 8 us for the
+     * 5-dword YIELD to clear; if still in the hazard zone, defer cleanly and re-arm BIT(20). */
+    if (g_CurRing < A740_NR_RINGS && g_RingVa[g_CurRing] != NULL) {
+        ULONG brRptr = KgslR32(0x0806u) & KGSL_RING_MASK;
+        ULONG bvRptr = KgslR32(0x0A66u) & KGSL_RING_MASK;
+        ULONG curWptr = KgslR32(0x0807u) & KGSL_RING_MASK;
+        if (A740PreemptIsBvYieldHazard((const uint32_t *)g_RingVa[g_CurRing],
+                                       brRptr, bvRptr, curWptr, KGSL_RING_MASK)) {
+            BOOLEAN stillHazard = TRUE;
+            for (ULONG waitUs = 0u; waitUs < 8u; waitUs++) {
+                KeStallExecutionProcessor(1u);
+                brRptr = KgslR32(0x0806u) & KGSL_RING_MASK;
+                bvRptr = KgslR32(0x0A66u) & KGSL_RING_MASK;
+                curWptr = KgslR32(0x0807u) & KGSL_RING_MASK;
+                if (!A740PreemptIsBvYieldHazard((const uint32_t *)g_RingVa[g_CurRing],
+                                                brRptr, bvRptr, curWptr, KGSL_RING_MASK)) {
+                    stillHazard = FALSE;
+                    break;
+                }
+            }
+            if (stillHazard) {
+                InterlockedIncrement(&g_PreemptBvDeferCount);
+                InterlockedExchange(&g_PreemptState, A740_PREEMPT_NONE);
+                HwArmFenceIrqDirql();
+                return;
+            }
+        }
+    }
+
     sinfo = (A740_CP_SMMU_INFO *)((PUCHAR)g_PreemptSmmuVa + (SIZE_T)next * PAGE_SIZE);
     rec = g_PreemptRecVa[next];
     if (rec == NULL) {
@@ -5204,8 +5237,10 @@ BOOLEAN HwIfpcEnabled(VOID)
 
 typedef struct _A740_FLUSH_CTX {
     ULONG   Ring;
+    ULONG   OldWptr;
     ULONG   NewWptr;
     ULONG   Seq;
+    BOOLEAN HasSmmu;
     BOOLEAN RestoredMask;
     BOOLEAN UnstuckIrq;
     ULONG   PrevMask;
@@ -5294,15 +5329,25 @@ static BOOLEAN HwSubmitFlushSyncCb(PVOID Context)
     }
     HwPreemptReconcileDirql();
     LONG pState = InterlockedCompareExchange(&g_PreemptState, 0, 0);
-    if (pState == A740_PREEMPT_NONE && g_CurRing == r) {
+    if (pState == A740_PREEMPT_NONE && g_CurRing == r && HwPickNextRingDirql() == r) {
+        ULONG hwRptr = KgslR32(0x0806u) & KGSL_RING_MASK;
+        ULONG hwWptr = KgslR32(0x0807u) & KGSL_RING_MASK;
+        if (hwRptr == hwWptr) {
+            /* Waking an idle ring at fc->OldWptr: arm progress guard so a higher-priority
+             * submit arriving 1 us later cannot slam STOP=1 while BV/BR are at [OldWptr..OldWptr+1]
+             * (CP_THREAD_CONTROL SYNC|BR) before CP_SET_PSEUDO_REG executes. */
+            g_CurRingEntryRptr    = fc->OldWptr & KGSL_RING_MASK;
+            g_CurRingEntryDone    = (g_MemptrsVa != NULL && r < A740_NR_RINGS)
+                                    ? g_MemptrsVa[MEMPTRS_RING(r) + MEMPTRS_OFF_FENCE_BR] : 0u;
+            g_CurRingEntryMinDw   = fc->HasSmmu ? A740_PREEMPT_MIN_DW_SMMU : A740_PREEMPT_MIN_DW_PLAIN;
+            g_CurRingNeedProgress = TRUE;
+        }
         HwFencedWriteDirql(0x0807u, fc->NewWptr, 1u);
         g_RingRestoreWptr[r] = FALSE;
     } else {
         /* Never push new user IB1 packets onto g_CurRing while STOP=1 is already armed
-         * for another ring (doing so races IB1LIST_START against the in-flight preemption
-         * switch and can execute user IB1s under the target ring's TTBR0/ASID). If an
-         * idle ring truly stalls past YIELD, HwKickStuckIdlePreempt() wakes it with a
-         * bare SYNC|BOTH + IB1LIST_END + YIELD packet (zero user IB1s). */
+         * for another ring OR while a higher-priority ring is already runnable (keeping
+         * g_CurRing's current YIELD terminal so BV cannot cross into the new submit). */
         g_RingRestoreWptr[r] = TRUE;
         HwPreemptTriggerDirql();
     }
@@ -5553,8 +5598,10 @@ NTSTATUS HwSubmitPrioEx(ULONG Prio, A740_AS *As, const ULONGLONG *IbIova, const 
     A740_FLUSH_CTX fc;
     RtlZeroMemory(&fc, sizeof(fc));
     fc.Ring = ring;
+    fc.OldWptr = wptr;
     fc.NewWptr = (wptr + n) & KGSL_RING_MASK;
     fc.Seq = seq;
+    fc.HasSmmu = (smmuDw > 0u);
 
     DmbSy();
 
@@ -5613,11 +5660,12 @@ NTSTATUS HwSubmitPrioEx(ULONG Prio, A740_AS *As, const ULONGLONG *IbIova, const 
     if (doLog) {
         ULONG gEn = 0, gP = 0, gA = 0;
         HwReadGicSpiState(A740_GIC_INTID_GPU, &gEn, &gP, &gA);
-        LogPrint("hw: submit seq=%u ring=%u asid=%u hwIrqs=%u arms=%ld preempts=%ld stopFix=%ld gicHeals=%ld gic300=%u/%u/%u intSt=0x%x busyCycles=%llu fstate=F%u\n",
+        LogPrint("hw: submit seq=%u ring=%u asid=%u hwIrqs=%u arms=%ld preempts=%ld stopFix=%ld bvDefer=%ld gicHeals=%ld gic300=%u/%u/%u intSt=0x%x busyCycles=%llu fstate=F%u\n",
                  seq, ring, (ULONG)logAsid, logIrqs,
                  InterlockedCompareExchange(&g_FenceIrqArmCount, 0, 0),
                  InterlockedCompareExchange(&g_PreemptCount, 0, 0),
                  InterlockedCompareExchange(&g_PreemptStopFixups, 0, 0),
+                 InterlockedCompareExchange(&g_PreemptBvDeferCount, 0, 0),
                  InterlockedCompareExchange(&g_GicGpuHealCount, 0, 0),
                  gEn, gP, gA, logIntSt, logBusy, logFState);
     }

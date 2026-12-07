@@ -222,6 +222,68 @@ int A740PreemptCanSwitchCurRing(int need_progress,
     return (advanced >= min_dwords) ? 1 : 0;
 }
 
+int A740PreemptIsBvYieldHazard(const uint32_t *ring_dw,
+                               uint32_t br_rptr,
+                               uint32_t bv_rptr,
+                               uint32_t hw_wptr,
+                               uint32_t ring_mask)
+{
+    uint32_t br, bv, wp, yield_hdr;
+    uint32_t bv_ahead, rem, scan, i;
+
+    if (!ring_dw || ring_mask == 0u) {
+        return 0;
+    }
+    br = br_rptr & ring_mask;
+    bv = bv_rptr & ring_mask;
+    wp = hw_wptr & ring_mask;
+    yield_hdr = A740Pm4Type7(A740_CP_CONTEXT_SWITCH_YIELD, 4u);
+
+    if (br == wp) {
+        /* BR is parked at hw_wptr; ensure BV has also caught up to hw_wptr if active. */
+        if (bv != wp && bv != 0u && ((wp - bv) & ring_mask) <= 64u) {
+            return 1;
+        }
+        return 0;
+    }
+
+    /* 1. BV has already stepped ahead of BR across a CP_CONTEXT_SWITCH_YIELD packet:
+     *    triggering STOP=1 now lets BR yield & swap CP_RB_BASE while BV fetches from the
+     *    new ring at the old offset (CP_OPCODE_ERROR_BV 0x2000). */
+    bv_ahead = (bv - br) & ring_mask;
+    if (bv_ahead > 0u && bv_ahead <= 64u) {
+        for (i = 0u; i < bv_ahead; i++) {
+            if (ring_dw[(br + i) & ring_mask] == yield_hdr) {
+                return 1;
+            }
+        }
+    }
+
+    /* 2. BR is within 24 dwords approaching a NON-TERMINAL CP_CONTEXT_SWITCH_YIELD
+     *    (another submit is already flushed past yield_end != hw_wptr), where an async
+     *    STOP=1 can land right between BV and BR crossing YIELD. */
+    rem = (wp - br) & ring_mask;
+    scan = (rem < 24u) ? rem : 24u;
+    for (i = 0u; i < scan; i++) {
+        if (ring_dw[(br + i) & ring_mask] == yield_hdr) {
+            uint32_t yield_end = (br + i + 5u) & ring_mask;
+            if (yield_end != wp) {
+                return 1;
+            }
+        }
+    }
+
+    /* 3. BR just exited CP_CONTEXT_SWITCH_YIELD into the first 2 dwords of the next submit's
+     *    CP_THREAD_CONTROL(SYNC|BR) header (e.g. br == yield_end while wp > br). */
+    for (i = 5u; i <= 7u; i++) {
+        if (ring_dw[(br - i) & ring_mask] == yield_hdr) {
+            return 1;
+        }
+    }
+
+    return 0;
+}
+
 int A740PreemptIsHwAlreadyOnNextRing(uint64_t hw_rbase,
                                      uint64_t next_rbase,
                                      uint32_t ctx_cntl,
