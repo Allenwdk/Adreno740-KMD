@@ -262,6 +262,20 @@ int  A740PreemptCanSwitchCurRing(int need_progress,
                                  uint32_t min_dwords,
                                  uint32_t ring_mask);
 
+/* Detect A740 SQE quirk where RB_BASE already switched to next_ring and next_ring
+ * executed past rec[next]->rptr (or has been idle on next_ring >= 2 ms) while
+ * CP_CONTEXT_SWITCH_CNTL.STOP remained latched at 1 with zero error. */
+int  A740PreemptIsHwAlreadyOnNextRing(uint64_t hw_rbase,
+                                      uint64_t next_rbase,
+                                      uint32_t ctx_cntl,
+                                      uint32_t rec_err,
+                                      uint32_t hw_rptr,
+                                      uint32_t hw_wptr,
+                                      uint32_t rec_next_rptr,
+                                      uint32_t rbbm_status,
+                                      uint64_t elapsed_ms,
+                                      uint32_t ring_mask);
+
 /* Map PoFx F-State (0..2) to GMU DCVS OPP level (9=680MHz, 5=401MHz, 1=124.8MHz) */
 void A740IfpcFStateToOpp(uint32_t fstate, uint32_t *out_gpu_lvl, uint32_t *out_bw_lvl, uint64_t *out_freq_hz);
 

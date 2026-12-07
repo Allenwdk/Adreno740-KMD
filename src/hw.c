@@ -197,6 +197,7 @@ static volatile BOOLEAN g_CurRingNeedProgress = FALSE;
 static volatile LONG g_PreemptState = A740_PREEMPT_NONE;
 static volatile LONGLONG g_PreemptTriggerQpc = 0;
 static volatile LONG g_PreemptCount = 0;
+static volatile LONG g_PreemptStopFixups = 0;
 static volatile LONG g_PreemptFaults = 0;
 static volatile LONG g_ErrIrqCount = 0;
 static volatile ULONG g_PendingErrStatus = 0u;
@@ -3286,6 +3287,36 @@ static ULONG HwPickNextRingDirql(VOID)
 
 static VOID HwPreemptIrqDirql(VOID);
 
+/* Check if A740 SQE already completed the switch to g_NextRing (RB_BASE==next & rptr advanced
+ * or idle >= 2 ms) while leaving CP_CONTEXT_SWITCH_CNTL.STOP latched at 1 with zero error.
+ * If so, clear STOP=0 so software can immediately complete the transition and flush WPTR. */
+static BOOLEAN HwPreemptTryClearStuckStopDirql(ULONG Cntl, ULONG RecErr)
+{
+    ULONG next = g_NextRing;
+    if (next >= A740_NR_RINGS || g_PreemptRecVa[next] == NULL) {
+        return FALSE;
+    }
+    ULONGLONG hwRbBase   = ((ULONGLONG)KgslR32(0x0801u) << 32) | KgslR32(0x0800u);
+    ULONGLONG nextRbBase = g_KernVaBase + A740_OFF_RING + (ULONGLONG)next * A740_RING_STRIDE_BYTES;
+    ULONG hwRptr = KgslR32(0x0806u) & KGSL_RING_MASK;
+    ULONG hwWptr = KgslR32(0x0807u) & KGSL_RING_MASK;
+    ULONG rbbmSt = KgslR32(0x0210u);
+    LARGE_INTEGER freq = { 0 };
+    LONGLONG now = KeQueryPerformanceCounter(&freq).QuadPart;
+    LONGLONG t0  = InterlockedCompareExchange64(&g_PreemptTriggerQpc, 0, 0);
+    ULONGLONG elapsedMs = (freq.QuadPart > 0 && now > t0 && t0 > 0)
+                          ? (((ULONGLONG)(now - t0) * 1000ULL) / (ULONGLONG)freq.QuadPart)
+                          : 0ULL;
+    if (A740PreemptIsHwAlreadyOnNextRing(hwRbBase, nextRbBase, Cntl, RecErr,
+                                         hwRptr, hwWptr, g_PreemptRecVa[next]->rptr,
+                                         rbbmSt, elapsedMs, KGSL_RING_MASK)) {
+        HwFencedWriteDirql(REG_A7XX_CP_CONTEXT_SWITCH_CNTL, 0u, 2u);
+        InterlockedIncrement(&g_PreemptStopFixups);
+        return TRUE;
+    }
+    return FALSE;
+}
+
 /* Reconcile completed HW preemption switch if CP_SW IRQ was raced/delayed,
  * and recover if CP_CONTEXT_SWITCH_CNTL.STOP=1 deadlocked on an already-idle (rptr==wptr) ring. */
 static VOID HwPreemptReconcileDirql(VOID)
@@ -3299,6 +3330,17 @@ static VOID HwPreemptReconcileDirql(VOID)
              * GIC-600's back and race into spurious status==0 ISRs. If CP_SW is already
              * in-flight, HwIsr clears it and HwPreemptIrqDirql() safely ignores it once
              * g_PreemptState transitions out of TRIGGERED. */
+            HwPreemptIrqDirql();
+            return;
+        }
+        ULONG recErr = 0u;
+        if (g_CurRing < A740_NR_RINGS && g_PreemptRecVa[g_CurRing] != NULL) {
+            recErr |= g_PreemptRecVa[g_CurRing]->err_no;
+        }
+        if (g_NextRing < A740_NR_RINGS && g_PreemptRecVa[g_NextRing] != NULL) {
+            recErr |= g_PreemptRecVa[g_NextRing]->err_no;
+        }
+        if (HwPreemptTryClearStuckStopDirql(cntl, recErr)) {
             HwPreemptIrqDirql();
             return;
         }
@@ -3528,17 +3570,22 @@ static VOID HwPreemptIrqDirql(VOID)
             recErr |= g_PreemptRecVa[g_NextRing]->err_no;
         }
         if ((st & 0x2u) == 0u && recErr == 0u) {
-            /* Spurious/raced CP_SW while hardware is still cleanly switching with zero error:
-             * restore TRIGGERED so the genuine completion CP_SW finishes the switch without
-             * poisoning g_PreemptState to FAULTED. */
-            InterlockedExchange(&g_PreemptState, A740_PREEMPT_TRIGGERED);
+            if (!HwPreemptTryClearStuckStopDirql(st, recErr)) {
+                /* Spurious/raced CP_SW while hardware is still cleanly switching with zero error:
+                 * restore TRIGGERED so the genuine completion CP_SW finishes the switch without
+                 * poisoning g_PreemptState to FAULTED. */
+                InterlockedExchange(&g_PreemptState, A740_PREEMPT_TRIGGERED);
+                return;
+            }
+            /* Hardware already switched RB_BASE to g_NextRing and ran past rec[next]->rptr:
+             * STOP has been cleared above, fall through to complete transition cleanly! */
+        } else {
+            InterlockedExchange(&g_PreemptState, A740_PREEMPT_FAULTED);
+            InterlockedIncrement(&g_PreemptFaults);
+            g_PendingErrStatus |= A740_RBBM_INT_CP_SW;
+            HwPreemptKeepaliveDirql(FALSE);
             return;
         }
-        InterlockedExchange(&g_PreemptState, A740_PREEMPT_FAULTED);
-        InterlockedIncrement(&g_PreemptFaults);
-        g_PendingErrStatus |= A740_RBBM_INT_CP_SW;
-        HwPreemptKeepaliveDirql(FALSE);
-        return;
     }
 
     g_CurRing = g_NextRing;
@@ -5143,10 +5190,11 @@ NTSTATUS HwSubmitPrioEx(ULONG Prio, A740_AS *As, const ULONGLONG *IbIova, const 
     if (doLog) {
         ULONG gEn = 0, gP = 0, gA = 0;
         HwReadGicSpiState(A740_GIC_INTID_GPU, &gEn, &gP, &gA);
-        LogPrint("hw: submit seq=%u ring=%u asid=%u hwIrqs=%u arms=%ld preempts=%ld gic300=%u/%u/%u intSt=0x%x busyCycles=%llu fstate=F%u\n",
+        LogPrint("hw: submit seq=%u ring=%u asid=%u hwIrqs=%u arms=%ld preempts=%ld stopFix=%ld gic300=%u/%u/%u intSt=0x%x busyCycles=%llu fstate=F%u\n",
                  seq, ring, (ULONG)logAsid, logIrqs,
                  InterlockedCompareExchange(&g_FenceIrqArmCount, 0, 0),
                  InterlockedCompareExchange(&g_PreemptCount, 0, 0),
+                 InterlockedCompareExchange(&g_PreemptStopFixups, 0, 0),
                  gEn, gP, gA, logIntSt, logBusy, logFState);
     }
     return STATUS_SUCCESS;

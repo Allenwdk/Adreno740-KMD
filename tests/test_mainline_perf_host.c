@@ -560,6 +560,23 @@ static void test_preempt_entry_progress_guard(void) {
     assert(A740PreemptCanSwitchCurRing(1, 0x0b44u, 61468u, 0x0b44u, 0x0b44u, 61468u,
                                        A740_PREEMPT_MIN_DW_SMMU, mask) == 1);
 
+    /* 6. A740 stuck STOP=1 detector: exact Crash #4 (hwRbBase==Ring0, rptr=0x37a != rec.r=0x318, cntl=1) */
+    {
+        const uint64_t r0 = 0x0001ff8000200000ULL;
+        const uint64_t r2 = 0x0001ff8000210000ULL;
+        /* Still on outgoing Ring 2 -> must NOT clear STOP */
+        assert(A740PreemptIsHwAlreadyOnNextRing(r2, r0, 0x1u, 0u, 0x1191u, 0x11f7u, 0x318u, 0x800005u, 10ULL, mask) == 0);
+        /* Mid-switch on Ring 0 at t=0ms with rptr==rec.r (postamble still running) -> must NOT clear STOP */
+        assert(A740PreemptIsHwAlreadyOnNextRing(r0, r0, 0x1u, 0u, 0x318u, 0x37au, 0x318u, 0x800005u, 0ULL, mask) == 0);
+        /* Exact Crash #4: Ring 0 already executed 0x318->0x37a with zero error -> MUST clear STOP */
+        assert(A740PreemptIsHwAlreadyOnNextRing(r0, r0, 0x1u, 0u, 0x37au, 0x37au, 0x318u, 0x1u, 0ULL, mask) == 1);
+        /* Ring 0 idle at rptr==wptr for >= 2ms -> MUST clear STOP */
+        assert(A740PreemptIsHwAlreadyOnNextRing(r0, r0, 0x1u, 0u, 0x318u, 0x318u, 0x318u, 0x1u, 2ULL, mask) == 1);
+        /* Fault bit (0x2) or rec_err != 0 -> must NOT clear STOP */
+        assert(A740PreemptIsHwAlreadyOnNextRing(r0, r0, 0x3u, 0u, 0x37au, 0x37au, 0x318u, 0x1u, 10ULL, mask) == 0);
+        assert(A740PreemptIsHwAlreadyOnNextRing(r0, r0, 0x1u, 1u, 0x37au, 0x37au, 0x318u, 0x1u, 10ULL, mask) == 0);
+    }
+
     printf("[PASS] test_preempt_entry_progress_guard\n");
 }
 

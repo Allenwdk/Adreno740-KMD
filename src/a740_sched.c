@@ -222,6 +222,40 @@ int A740PreemptCanSwitchCurRing(int need_progress,
     return (advanced >= min_dwords) ? 1 : 0;
 }
 
+int A740PreemptIsHwAlreadyOnNextRing(uint64_t hw_rbase,
+                                     uint64_t next_rbase,
+                                     uint32_t ctx_cntl,
+                                     uint32_t rec_err,
+                                     uint32_t hw_rptr,
+                                     uint32_t hw_wptr,
+                                     uint32_t rec_next_rptr,
+                                     uint32_t rbbm_status,
+                                     uint64_t elapsed_ms,
+                                     uint32_t ring_mask)
+{
+    uint32_t r, w, rec_r;
+
+    if (hw_rbase == 0ULL || hw_rbase != next_rbase) {
+        return 0;
+    }
+    if ((ctx_cntl & A7XX_CP_CTX_SW_CNTL_STOP) == 0u ||
+        (ctx_cntl & 0x2u) != 0u || rec_err != 0u) {
+        return 0;
+    }
+    r = hw_rptr & ring_mask;
+    w = hw_wptr & ring_mask;
+    rec_r = rec_next_rptr & ring_mask;
+    /* Strongest proof: SQE only advances CP_RB_RPTR on next_ring AFTER restore + postamble finish */
+    if (r != rec_r) {
+        return 1;
+    }
+    /* Secondary proof: next_ring is completely idle at rptr==wptr for >= 2 ms (100x normal 20us switch) */
+    if (elapsed_ms >= 2ULL && r == w && (rbbm_status & ~1u) == 0u) {
+        return 1;
+    }
+    return 0;
+}
+
 void A740IfpcFStateToOpp(uint32_t fstate, uint32_t *out_gpu_lvl, uint32_t *out_bw_lvl, uint64_t *out_freq_hz)
 {
     uint32_t gl = 9u, bl = 9u;
