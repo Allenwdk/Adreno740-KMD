@@ -3284,6 +3284,11 @@ static BOOLEAN HwKickYieldSyncCb(PVOID Context)
         g_PreemptRecVa[kc->Ring]->wptr = kc->NewWptr;
     }
     DmbSy();
+    /* Re-arm STOP with a fresh 0->1 edge before bumping RB_WPTR so SQE wakes into
+     * SYNC|BOTH + IB1LIST_END(0x0E) + CP_CONTEXT_SWITCH_YIELD cleanly. */
+    HwFencedWriteDirql(REG_A7XX_CP_CONTEXT_SWITCH_CNTL, 0u, 2u);
+    HwFencedWriteDirql(REG_A7XX_CP_CONTEXT_SWITCH_CNTL,
+                       A7XX_CP_CTX_SW_CNTL_LEVEL_RING | A7XX_CP_CTX_SW_CNTL_STOP, 2u);
     HwFencedWriteDirql(0x0807u, kc->NewWptr, 1u);
     g_RingRestoreWptr[kc->Ring] = FALSE;
     InterlockedExchange64(&g_PreemptTriggerQpc, KeQueryPerformanceCounter(NULL).QuadPart);
@@ -3292,8 +3297,8 @@ static BOOLEAN HwKickYieldSyncCb(PVOID Context)
 
 /* PASSIVE_LEVEL helper called from HwWaitFenceEx: if CP_CONTEXT_SWITCH_CNTL.STOP=1 has stalled
  * >= 8 ms on an already-idle empty ring (hwRptr == hwWptr, RBBM_STATUS == 0x1), acquire g_HwLock
- * without blocking submitters, emit a standalone 5-dword CP_CONTEXT_SWITCH_YIELD onto g_CurRing,
- * and bump RB_WPTR so SQE wakes up and completes the preemption switch in < 50 us. */
+ * without blocking submitters, emit SYNC|BOTH + IB1LIST_END + CP_CONTEXT_SWITCH_YIELD onto
+ * g_CurRing, and bump RB_WPTR so SQE wakes up and completes the preemption switch in < 50 us. */
 static VOID HwKickStuckIdlePreempt(VOID)
 {
     if (g_ActiveRings <= 1u || !g_HwReady || g_HwWedged || g_Kgsl == NULL ||
@@ -3332,15 +3337,19 @@ static VOID HwKickStuckIdlePreempt(VOID)
             ((hwRptr - hwWptr - 1u) & KGSL_RING_MASK) >= 16u) {
             volatile ULONG *rva = g_RingVa[r];
             ULONG w = hwWptr;
-            rva[(w + 0u) & KGSL_RING_MASK] = Pm4Type7(A740_CP_CONTEXT_SWITCH_YIELD, 4u);
-            rva[(w + 1u) & KGSL_RING_MASK] = 0u;
-            rva[(w + 2u) & KGSL_RING_MASK] = 0u;
-            rva[(w + 3u) & KGSL_RING_MASK] = 1u;
-            rva[(w + 4u) & KGSL_RING_MASK] = 0u;
+            rva[(w + 0u) & KGSL_RING_MASK] = Pm4Type7(0x17u, 1u);
+            rva[(w + 1u) & KGSL_RING_MASK] = A740_CP_THREAD_SYNC | A740_CP_THREAD_BOTH;
+            rva[(w + 2u) & KGSL_RING_MASK] = Pm4Type7(0x65u, 1u);
+            rva[(w + 3u) & KGSL_RING_MASK] = 0x0000000Eu; /* IB1LIST end */
+            rva[(w + 4u) & KGSL_RING_MASK] = Pm4Type7(A740_CP_CONTEXT_SWITCH_YIELD, 4u);
+            rva[(w + 5u) & KGSL_RING_MASK] = 0u;
+            rva[(w + 6u) & KGSL_RING_MASK] = 0u;
+            rva[(w + 7u) & KGSL_RING_MASK] = 1u;
+            rva[(w + 8u) & KGSL_RING_MASK] = 0u;
             DmbSy();
             A740_KICK_YIELD_CTX kc;
             kc.Ring    = r;
-            kc.NewWptr = (w + 5u) & KGSL_RING_MASK;
+            kc.NewWptr = (w + 9u) & KGSL_RING_MASK;
             if (g_DxgkSyncValid && g_DxgkSync.DxgkCbSynchronizeExecution != NULL) {
                 BOOLEAN syncRet = FALSE;
                 (void)g_DxgkSync.DxgkCbSynchronizeExecution(
@@ -4969,6 +4978,10 @@ NTSTATUS HwSubmitPrioEx(ULONG Prio, A740_AS *As, const ULONGLONG *IbIova, const 
         totalDwords += IbDwords[i];
     }
     if (g_ActiveRings > 1u) {
+        /* CRITICAL: restore SYNC | BOTH BEFORE IB1LIST_END (0x0E)! If a user IB1
+         * exited in BR-only thread mode, BV would skip 0x0E and stay trapped inside
+         * IB1LIST_START (0x0D), causing SQE to ignore CP_CONTEXT_SWITCH_YIELD forever! */
+        RW(Pm4Type7(0x17u, 1u)); RW(A740_CP_THREAD_SYNC | A740_CP_THREAD_BOTH);
         RW(Pm4Type7(0x65u, 1u)); RW(0x0000000Eu); /* IB1LIST end */
     }
     RW(Pm4Type7(0x17u, 1u)); RW(A740_CP_THREAD_BR);
@@ -4983,7 +4996,7 @@ NTSTATUS HwSubmitPrioEx(ULONG Prio, A740_AS *As, const ULONGLONG *IbIova, const 
     RW((ULONG)vaFenceBv); RW((ULONG)(vaFenceBv >> 32)); RW(seq);
     RW(Pm4Type7(0x46u, 4u)); RW(0x88000031u);
     RW((ULONG)vaFenceBr); RW((ULONG)(vaFenceBr >> 32)); RW(seq);
-    RW(Pm4Type7(0x17u, 1u)); RW(A740_CP_THREAD_BOTH);
+    RW(Pm4Type7(0x17u, 1u)); RW(A740_CP_THREAD_SYNC | A740_CP_THREAD_BOTH);
     if (g_IfpcEnabled) {
         RW(Pm4Type7(0x65u, 1u)); RW(0x00000100u); /* IFPC_ENABLE */
     }
