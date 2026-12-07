@@ -3491,23 +3491,52 @@ static VOID HwPreemptReconcileDirql(VOID)
             HwPreemptIrqDirql();
             return;
         }
-        /* Detect idle-ring preemption stall: CP already passed CP_CONTEXT_SWITCH_YIELD and parked
-         * at rptr==wptr with RBBM_STATUS==0x1 (idle) before STOP=1 was latched. */
-        ULONG hwRptr = KgslR32(0x0806u) & KGSL_RING_MASK;
-        ULONG hwWptr = KgslR32(0x0807u) & KGSL_RING_MASK;
-        ULONG rbbmSt = KgslR32(0x0210u);
-        if (hwRptr == hwWptr && (rbbmSt & ~1u) == 0u) {
-            LARGE_INTEGER freq = { 0 };
-            LONGLONG now = KeQueryPerformanceCounter(&freq).QuadPart;
-            LONGLONG t0  = InterlockedCompareExchange64(&g_PreemptTriggerQpc, 0, 0);
-            ULONGLONG elapsedMs = (freq.QuadPart > 0 && now > t0 && t0 > 0)
-                                  ? (((ULONGLONG)(now - t0) * 1000ULL) / (ULONGLONG)freq.QuadPart)
-                                  : 0ULL;
-            if (elapsedMs >= 4ULL && g_CurRing < A740_NR_RINGS && g_RingRestoreWptr[g_CurRing]) {
-                /* Flush queued submit on g_CurRing (ends in CP_CONTEXT_SWITCH_YIELD) to wake SQE */
-                HwFencedWriteDirql(0x0807u, g_RingWptr[g_CurRing], 1u);
-                g_RingRestoreWptr[g_CurRing] = FALSE;
-                InterlockedExchange64(&g_PreemptTriggerQpc, now);
+        /* Detect idle-ring or missed-edge preemption stall on g_CurRing:
+         * On A740 SQE, CP_CONTEXT_SWITCH_CNTL.STOP is 0->1 edge-sensitive. If CP already passed
+         * CP_CONTEXT_SWITCH_YIELD and parked at rptr==wptr (idle) before STOP=1 latched, or missed
+         * the edge while busy, re-arm STOP with a fresh 0->1 pulse before flushing RB_WPTR. */
+        if (g_CurRing < A740_NR_RINGS) {
+            ULONGLONG hwRbBase  = ((ULONGLONG)KgslR32(0x0801u) << 32) | KgslR32(0x0800u);
+            ULONGLONG curRbBase = g_KernVaBase + A740_OFF_RING + (ULONGLONG)g_CurRing * A740_RING_STRIDE_BYTES;
+            if (hwRbBase == curRbBase) {
+                ULONG hwRptr = KgslR32(0x0806u) & KGSL_RING_MASK;
+                ULONG hwWptr = KgslR32(0x0807u) & KGSL_RING_MASK;
+                ULONG rbbmSt = KgslR32(0x0210u);
+                LARGE_INTEGER freq = { 0 };
+                LONGLONG now = KeQueryPerformanceCounter(&freq).QuadPart;
+                LONGLONG t0  = InterlockedCompareExchange64(&g_PreemptTriggerQpc, 0, 0);
+                ULONGLONG elapsedMs = (freq.QuadPart > 0 && now > t0 && t0 > 0)
+                                      ? (((ULONGLONG)(now - t0) * 1000ULL) / (ULONGLONG)freq.QuadPart)
+                                      : 0ULL;
+                if (hwRptr == hwWptr && (rbbmSt & ~1u) == 0u) {
+                    if (elapsedMs >= 2ULL && g_RingWptr[g_CurRing] != hwWptr) {
+                        /* Re-arm STOP with a fresh 0->1 edge; only flush WPTR if SQE did not
+                         * immediately complete the switch to g_NextRing on the 0->1 pulse! */
+                        HwFencedWriteDirql(REG_A7XX_CP_CONTEXT_SWITCH_CNTL, 0u, 2u);
+                        HwFencedWriteDirql(REG_A7XX_CP_CONTEXT_SWITCH_CNTL,
+                                           A7XX_CP_CTX_SW_CNTL_LEVEL_RING | A7XX_CP_CTX_SW_CNTL_STOP, 2u);
+                        ULONGLONG rbAfter = ((ULONGLONG)KgslR32(0x0801u) << 32) | KgslR32(0x0800u);
+                        ULONG cntlAfter   = KgslR32(REG_A7XX_CP_CONTEXT_SWITCH_CNTL);
+                        if (rbAfter != curRbBase || (cntlAfter & A7XX_CP_CTX_SW_CNTL_STOP) == 0u) {
+                            if ((cntlAfter & A7XX_CP_CTX_SW_CNTL_STOP) == 0u) {
+                                HwPreemptIrqDirql();
+                            }
+                            return;
+                        }
+                        HwFencedWriteDirql(0x0807u, g_RingWptr[g_CurRing], 1u);
+                        g_RingRestoreWptr[g_CurRing] = FALSE;
+                        InterlockedExchange64(&g_PreemptTriggerQpc, now);
+                    }
+                } else if (elapsedMs >= 4ULL && g_RingVa[g_CurRing] != NULL) {
+                    ULONG bvRptr = KgslR32(0x0A66u) & KGSL_RING_MASK;
+                    if (!A740PreemptIsBvYieldHazard((const uint32_t *)g_RingVa[g_CurRing],
+                                                    hwRptr, bvRptr, hwWptr, KGSL_RING_MASK)) {
+                        HwFencedWriteDirql(REG_A7XX_CP_CONTEXT_SWITCH_CNTL, 0u, 2u);
+                        HwFencedWriteDirql(REG_A7XX_CP_CONTEXT_SWITCH_CNTL,
+                                           A7XX_CP_CTX_SW_CNTL_LEVEL_RING | A7XX_CP_CTX_SW_CNTL_STOP, 2u);
+                        InterlockedExchange64(&g_PreemptTriggerQpc, now);
+                    }
+                }
             }
         }
     }
@@ -3527,13 +3556,28 @@ static BOOLEAN HwKickYieldSyncCb(PVOID Context)
     if (InterlockedCompareExchange(&g_PreemptState, 0, 0) != A740_PREEMPT_TRIGGERED) {
         return TRUE;
     }
-    g_RingWptr[kc->Ring] = kc->NewWptr;
-    DmbSy();
-    /* Re-arm STOP with a fresh 0->1 edge before bumping RB_WPTR so SQE wakes into
-     * SYNC|BOTH + IB1LIST_END(0x0E) + CP_CONTEXT_SWITCH_YIELD cleanly. */
+    ULONGLONG hwRbBase  = ((ULONGLONG)KgslR32(0x0801u) << 32) | KgslR32(0x0800u);
+    ULONGLONG curRbBase = g_KernVaBase + A740_OFF_RING + (ULONGLONG)kc->Ring * A740_RING_STRIDE_BYTES;
+    if (hwRbBase != curRbBase) {
+        /* Hardware already switched RB_BASE to g_NextRing; reconcile instead of touching WPTR */
+        HwPreemptReconcileDirql();
+        return TRUE;
+    }
+    /* Re-arm STOP with a fresh 0->1 edge first. If SQE immediately accepts the pulse and
+     * switches away from kc->Ring, do NOT touch the new ring's CP_RB_WPTR! */
     HwFencedWriteDirql(REG_A7XX_CP_CONTEXT_SWITCH_CNTL, 0u, 2u);
     HwFencedWriteDirql(REG_A7XX_CP_CONTEXT_SWITCH_CNTL,
                        A7XX_CP_CTX_SW_CNTL_LEVEL_RING | A7XX_CP_CTX_SW_CNTL_STOP, 2u);
+    ULONGLONG rbAfter = ((ULONGLONG)KgslR32(0x0801u) << 32) | KgslR32(0x0800u);
+    ULONG cntlAfter   = KgslR32(REG_A7XX_CP_CONTEXT_SWITCH_CNTL);
+    if (rbAfter != curRbBase || (cntlAfter & A7XX_CP_CTX_SW_CNTL_STOP) == 0u) {
+        if ((cntlAfter & A7XX_CP_CTX_SW_CNTL_STOP) == 0u) {
+            HwPreemptIrqDirql();
+        }
+        return TRUE;
+    }
+    g_RingWptr[kc->Ring] = kc->NewWptr;
+    DmbSy();
     HwFencedWriteDirql(0x0807u, kc->NewWptr, 1u);
     g_RingRestoreWptr[kc->Ring] = FALSE;
     InterlockedExchange64(&g_PreemptTriggerQpc, KeQueryPerformanceCounter(NULL).QuadPart);
@@ -3541,9 +3585,10 @@ static BOOLEAN HwKickYieldSyncCb(PVOID Context)
 }
 
 /* PASSIVE_LEVEL helper called from HwWaitFenceEx: if CP_CONTEXT_SWITCH_CNTL.STOP=1 has stalled
- * >= 8 ms on an already-idle empty ring (hwRptr == hwWptr, RBBM_STATUS == 0x1), acquire g_HwLock
- * without blocking submitters, emit SYNC|BOTH + IB1LIST_END + CP_CONTEXT_SWITCH_YIELD onto
- * g_CurRing, and bump RB_WPTR so SQE wakes up and completes the preemption switch in < 50 us. */
+ * >= 2 ms on an already-idle ring (hwRptr == hwWptr, RBBM_STATUS == 0x1), acquire g_HwLock
+ * without blocking submitters, re-arm STOP (0->1) and either flush any queued submit on g_CurRing
+ * (when g_RingRestoreWptr[r] is set) or append a bare SYNC|BOTH + IB1LIST_END + YIELD packet so
+ * SQE wakes up and completes the preemption switch in < 50 us. */
 static VOID HwKickStuckIdlePreempt(VOID)
 {
     if (g_ActiveRings <= 1u || !g_HwReady || g_HwWedged || g_Kgsl == NULL ||
@@ -3560,7 +3605,7 @@ static VOID HwKickStuckIdlePreempt(VOID)
         return;
     }
     ULONGLONG elapsedMs = ((ULONGLONG)(now - t0) * 1000ULL) / (ULONGLONG)freq.QuadPart;
-    if (elapsedMs < 8ULL) {
+    if (elapsedMs < 2ULL) {
         return;
     }
     LARGE_INTEGER zeroTo;
@@ -3569,42 +3614,57 @@ static VOID HwKickStuckIdlePreempt(VOID)
         return;
     }
     ULONG r = g_CurRing;
+    BOOLEAN needReconcile = FALSE;
     if (r < A740_NR_RINGS && g_RingVa[r] != NULL &&
-        InterlockedCompareExchange(&g_PreemptState, 0, 0) == A740_PREEMPT_TRIGGERED &&
-        !g_RingRestoreWptr[r]) {
+        InterlockedCompareExchange(&g_PreemptState, 0, 0) == A740_PREEMPT_TRIGGERED) {
+        ULONGLONG hwRbBase  = ((ULONGLONG)KgslR32(0x0801u) << 32) | KgslR32(0x0800u);
+        ULONGLONG curRbBase = g_KernVaBase + A740_OFF_RING + (ULONGLONG)r * A740_RING_STRIDE_BYTES;
         ULONG cntl   = KgslR32(REG_A7XX_CP_CONTEXT_SWITCH_CNTL);
         ULONG hwRptr = KgslR32(0x0806u) & KGSL_RING_MASK;
         ULONG hwWptr = KgslR32(0x0807u) & KGSL_RING_MASK;
         ULONG rbbmSt = KgslR32(0x0210u);
-        if ((cntl & A7XX_CP_CTX_SW_CNTL_STOP) != 0u &&
-            hwRptr == hwWptr && (rbbmSt & ~1u) == 0u &&
-            g_RingWptr[r] == hwWptr &&
-            ((hwRptr - hwWptr - 1u) & KGSL_RING_MASK) >= 16u) {
-            volatile ULONG *rva = g_RingVa[r];
-            ULONG w = hwWptr;
-            rva[(w + 0u) & KGSL_RING_MASK] = Pm4Type7(0x17u, 1u);
-            rva[(w + 1u) & KGSL_RING_MASK] = A740_CP_THREAD_SYNC | A740_CP_THREAD_BOTH;
-            rva[(w + 2u) & KGSL_RING_MASK] = Pm4Type7(0x65u, 1u);
-            rva[(w + 3u) & KGSL_RING_MASK] = 0x0000000Eu; /* IB1LIST end */
-            rva[(w + 4u) & KGSL_RING_MASK] = Pm4Type7(A740_CP_CONTEXT_SWITCH_YIELD, 4u);
-            rva[(w + 5u) & KGSL_RING_MASK] = 0u;
-            rva[(w + 6u) & KGSL_RING_MASK] = 0u;
-            rva[(w + 7u) & KGSL_RING_MASK] = 1u;
-            rva[(w + 8u) & KGSL_RING_MASK] = 0u;
-            DmbSy();
+        if (hwRbBase != curRbBase) {
+            needReconcile = TRUE;
+        } else if ((cntl & A7XX_CP_CTX_SW_CNTL_STOP) != 0u &&
+                   hwRptr == hwWptr && (rbbmSt & ~1u) == 0u) {
             A740_KICK_YIELD_CTX kc;
-            kc.Ring    = r;
-            kc.NewWptr = (w + 9u) & KGSL_RING_MASK;
-            if (g_DxgkSyncValid && g_DxgkSync.DxgkCbSynchronizeExecution != NULL) {
-                BOOLEAN syncRet = FALSE;
-                (void)g_DxgkSync.DxgkCbSynchronizeExecution(
-                    g_DxgkSync.DeviceHandle, HwKickYieldSyncCb, &kc, 0u, &syncRet);
-            } else {
-                (void)HwKickYieldSyncCb(&kc);
+            BOOLEAN doKick = FALSE;
+            kc.Ring = r;
+            if (g_RingWptr[r] != hwWptr) {
+                /* Queued submit already sitting in g_RingVa[r] ending in YIELD: pulse STOP 0->1 + flush */
+                kc.NewWptr = g_RingWptr[r];
+                doKick = TRUE;
+            } else if (((hwRptr - hwWptr - 1u) & KGSL_RING_MASK) >= 16u) {
+                volatile ULONG *rva = g_RingVa[r];
+                ULONG w = hwWptr;
+                rva[(w + 0u) & KGSL_RING_MASK] = Pm4Type7(0x17u, 1u);
+                rva[(w + 1u) & KGSL_RING_MASK] = A740_CP_THREAD_SYNC | A740_CP_THREAD_BOTH;
+                rva[(w + 2u) & KGSL_RING_MASK] = Pm4Type7(0x65u, 1u);
+                rva[(w + 3u) & KGSL_RING_MASK] = 0x0000000Eu; /* IB1LIST end */
+                rva[(w + 4u) & KGSL_RING_MASK] = Pm4Type7(A740_CP_CONTEXT_SWITCH_YIELD, 4u);
+                rva[(w + 5u) & KGSL_RING_MASK] = 0u;
+                rva[(w + 6u) & KGSL_RING_MASK] = 0u;
+                rva[(w + 7u) & KGSL_RING_MASK] = 1u;
+                rva[(w + 8u) & KGSL_RING_MASK] = 0u;
+                DmbSy();
+                kc.NewWptr = (w + 9u) & KGSL_RING_MASK;
+                doKick = TRUE;
+            }
+            if (doKick) {
+                if (g_DxgkSyncValid && g_DxgkSync.DxgkCbSynchronizeExecution != NULL) {
+                    BOOLEAN syncRet = FALSE;
+                    (void)g_DxgkSync.DxgkCbSynchronizeExecution(
+                        g_DxgkSync.DeviceHandle, HwKickYieldSyncCb, &kc, 0u, &syncRet);
+                } else {
+                    (void)HwKickYieldSyncCb(&kc);
+                }
             }
         }
     }
     KeReleaseMutex(&g_HwLock, FALSE);
+    if (needReconcile) {
+        HwTriggerPreempt(0u);
+    }
 }
 
 /* Exact mainline a6xx_preempt.c: a6xx_preempt_trigger() (called at DIRQL or under SynchronizeExecution) */
