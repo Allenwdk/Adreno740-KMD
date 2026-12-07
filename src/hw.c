@@ -2650,14 +2650,36 @@ static BOOLEAN DisableCb0Locked(VOID)
     return ok;
 }
 
+static DXGKRNL_INTERFACE g_DxgkSync;
+static BOOLEAN           g_DxgkSyncValid = FALSE;
+
+static BOOLEAN HwStopSyncNoopCb(PVOID Context)
+{
+    UNREFERENCED_PARAMETER(Context);
+    return TRUE;
+}
+
 static VOID HwStopLockedEx(BOOLEAN PreserveUserAs)
 {
     BOOLEAN safeFreeCb0 = TRUE, safeFreeGmu = TRUE;
 
     HaltCpLocked();
     KeWaitForSingleObject(&g_DcvsLock, Executive, KernelMode, FALSE, NULL);
+    /* Publish teardown state and clear sub-pointers BEFORE synchronizing ISR/DPCs and freeing
+     * g_SysPoolVa / MMIO so no concurrent HwDpc() at DISPATCH_LEVEL can dereference unmapped
+     * g_MemptrsVa (fixes 0xD1 DRIVER_IRQL_NOT_LESS_OR_EQUAL during HwRecover/HwStop). */
     g_HwReady = FALSE;
-    g_HfiVa = NULL;
+    g_ActiveRings = 1u;
+    g_IfpcEnabled = FALSE;
+    for (ULONG r = 0; r < A740_NR_RINGS; r++) g_RingVa[r] = NULL;
+    g_MemptrsVa = NULL; g_PwrupVa = NULL; g_PostambleVa = NULL; g_HfiVa = NULL;
+    DsbSy();
+    if (g_DxgkSyncValid && g_DxgkSync.DxgkCbSynchronizeExecution != NULL) {
+        BOOLEAN syncRet = FALSE;
+        (void)g_DxgkSync.DxgkCbSynchronizeExecution(
+            g_DxgkSync.DeviceHandle, HwStopSyncNoopCb, NULL, 0u, &syncRet);
+    }
+    KeFlushQueuedDpcs();
     safeFreeCb0 = DisableCb0Locked();
 
     if (g_ZapLoaded) {
@@ -3052,8 +3074,6 @@ fail:
     return ok;
 }
 
-static DXGKRNL_INTERFACE g_DxgkSync;
-static BOOLEAN           g_DxgkSyncValid = FALSE;
 static volatile LONG     g_KeepaliveRef = 0;
 
 VOID HwBindInterruptLock(PDXGKRNL_INTERFACE Dxgk)
@@ -3698,7 +3718,8 @@ static VOID HwPreemptIrqDirql(VOID)
 /* Fast zero-MMIO check: does any ring other than g_CurRing have pending work, or is a preempt active? */
 static BOOLEAN HwAnyOtherRingPendingDirql(VOID)
 {
-    if (g_ActiveRings <= 1u || g_MemptrsVa == NULL) {
+    volatile ULONG *memptrs = g_MemptrsVa;
+    if (!g_HwReady || g_ActiveRings <= 1u || memptrs == NULL) {
         return FALSE;
     }
     if (InterlockedCompareExchange(&g_PreemptState, 0, 0) != A740_PREEMPT_NONE) {
@@ -3711,7 +3732,7 @@ static BOOLEAN HwAnyOtherRingPendingDirql(VOID)
         if (r == g_CurRing) {
             continue;
         }
-        ULONG rptr = g_MemptrsVa[MEMPTRS_RING(r) + MEMPTRS_OFF_RPTR] & KGSL_RING_MASK;
+        ULONG rptr = memptrs[MEMPTRS_RING(r) + MEMPTRS_OFF_RPTR] & KGSL_RING_MASK;
         if (g_RingWptr[r] != rptr) {
             return TRUE;
         }
@@ -3859,7 +3880,7 @@ static VOID HwWakeFenceWaiters(BOOLEAN WakeAll)
     }
     KeReleaseInStackQueuedSpinLock(&lq);
 
-    if (!WakeAll && (hasPending || (g_ActiveRings > 1u && HwAnyOtherRingPendingDirql()))) {
+    if (!WakeAll && g_HwReady && (hasPending || (g_ActiveRings > 1u && HwAnyOtherRingPendingDirql()))) {
         HwArmFenceIrq();
         /* Close the narrow window where a waiter's fence retired right before HwArmFenceIrq()
          * cleared stale BIT(20): re-scan satisfied waiters once after arming BIT(20). */

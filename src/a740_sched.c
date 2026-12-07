@@ -245,12 +245,12 @@ int A740PreemptIsHwAlreadyOnNextRing(uint64_t hw_rbase,
     r = hw_rptr & ring_mask;
     w = hw_wptr & ring_mask;
     rec_r = rec_next_rptr & ring_mask;
-    /* Strongest proof: SQE only advances CP_RB_RPTR on next_ring AFTER restore + postamble finish */
-    if (r != rec_r) {
-        return 1;
-    }
-    /* Secondary proof: next_ring is completely idle at rptr==wptr for >= 2 ms (100x normal 20us switch) */
-    if (elapsed_ms >= 2ULL && r == w && (rbbm_status & ~1u) == 0u) {
+    /* NEVER clear STOP=0 while GPU is still busy or within the first 2 ms of a switch:
+     * A740 SQE prefetches 1-2 dwords on next_ring (advancing CP_RB_RPTR past rec[next]->rptr)
+     * BEFORE SMMU_INFO (TTBR0) and BV restore finish. Clearing STOP mid-switch aborts TTBR0/BV
+     * restore and triggers CP_OPCODE_ERROR. Require BOTH elapsed_ms >= 2 ms (100x normal 20 us
+     * switch) AND GPU completely idle ((rbbm_status & ~1u) == 0u) on next_ring. */
+    if (elapsed_ms >= 2ULL && (rbbm_status & ~1u) == 0u && (r != rec_r || r == w)) {
         return 1;
     }
     return 0;

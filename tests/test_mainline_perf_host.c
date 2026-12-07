@@ -566,10 +566,13 @@ static void test_preempt_entry_progress_guard(void) {
         const uint64_t r2 = 0x0001ff8000210000ULL;
         /* Still on outgoing Ring 2 -> must NOT clear STOP */
         assert(A740PreemptIsHwAlreadyOnNextRing(r2, r0, 0x1u, 0u, 0x1191u, 0x11f7u, 0x318u, 0x800005u, 10ULL, mask) == 0);
-        /* Mid-switch on Ring 0 at t=0ms with rptr==rec.r (postamble still running) -> must NOT clear STOP */
+        /* Mid-switch on Ring 0 at t=0ms (even if SQE prefetched 2 dw past rec.r while GPU is busy!) -> MUST NOT clear STOP */
         assert(A740PreemptIsHwAlreadyOnNextRing(r0, r0, 0x1u, 0u, 0x318u, 0x37au, 0x318u, 0x800005u, 0ULL, mask) == 0);
-        /* Exact Crash #4: Ring 0 already executed 0x318->0x37a with zero error -> MUST clear STOP */
-        assert(A740PreemptIsHwAlreadyOnNextRing(r0, r0, 0x1u, 0u, 0x37au, 0x37au, 0x318u, 0x1u, 0ULL, mask) == 1);
+        assert(A740PreemptIsHwAlreadyOnNextRing(r0, r0, 0x1u, 0u, 0x1ac1u, 0x1b21u, 0x1abfu, 0x800005u, 0ULL, mask) == 0);
+        assert(A740PreemptIsHwAlreadyOnNextRing(r0, r0, 0x1u, 0u, 0x1ac1u, 0x1b21u, 0x1abfu, 0x800005u, 5ULL, mask) == 0);
+        assert(A740PreemptIsHwAlreadyOnNextRing(r0, r0, 0x1u, 0u, 0x37au, 0x37au, 0x318u, 0x1u, 0ULL, mask) == 0);
+        /* Exact Crash #4: Ring 0 already executed 0x318->0x37a and parked IDLE for >= 2ms -> MUST clear STOP */
+        assert(A740PreemptIsHwAlreadyOnNextRing(r0, r0, 0x1u, 0u, 0x37au, 0x37au, 0x318u, 0x1u, 2ULL, mask) == 1);
         /* Ring 0 idle at rptr==wptr for >= 2ms -> MUST clear STOP */
         assert(A740PreemptIsHwAlreadyOnNextRing(r0, r0, 0x1u, 0u, 0x318u, 0x318u, 0x318u, 0x1u, 2ULL, mask) == 1);
         /* Fault bit (0x2) or rec_err != 0 -> must NOT clear STOP */
