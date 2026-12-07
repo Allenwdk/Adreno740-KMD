@@ -825,3 +825,102 @@ void A740BuildSm8550AcdPayload(uint32_t out_pay[A740_HFI_ACD_PAYLOAD_DWORDS])
         out_pay[4u + i] = kSm8550AcdLevels[i];
     }
 }
+
+void A740GpuThermalReset(A740_GPU_THERMAL_STATE *st)
+{
+    if (!st) return;
+    st->prev_peak_mc = 20000;
+    st->last_step_ms = 0ULL;
+    st->cool_state = 0u;
+    st->init = 0u;
+    st->trip0_active = 0u;
+    st->trip1_active = 0u;
+    st->reserved0 = 0u;
+}
+
+/* Smooth SM8550 GPU thermal governor (upstream sm8550.dtsi trip0=85C passive, trip1=90C hot):
+ *  - Rate-limited to A740_THERMAL_PASSIVE_POLL_MS (100 ms) so GPU wake-boost events cannot
+ *    advance cooling state faster than real die thermal inertia.
+ *  - Operates on aggregated peak across gpuss-0..7 with a +-0.5C trend deadband so +-0.1C
+ *    TSENS2 ADC quantization noise cannot 1-way ratchet cooling straight to 220 MHz at 86C.
+ *  - Below trip1 (85C..90C): steps gently up to cool=4 (401 MHz) only when genuinely rising,
+ *    holding equilibrium OPP when flat, and stepping cleanly back down below 83C.
+ *  - At/above trip1 (>=90C): full thermal safety protection up to cool=7 (220 MHz) even
+ *    when steady.
+ * Returns 1 if passive thermal monitoring is active, 0 otherwise. */
+int A740GpuThermalStep(A740_GPU_THERMAL_STATE *st, int32_t peak_mc,
+                       uint64_t now_ms, uint32_t *out_cool_state)
+{
+    if (!st) {
+        if (out_cool_state) *out_cool_state = 0u;
+        return 0;
+    }
+
+    if (!st->init) {
+        st->init = 1u;
+        st->prev_peak_mc = peak_mc;
+        st->last_step_ms = now_ms;
+        if (peak_mc >= A740_GPU_TRIP0_MC) {
+            st->trip0_active = 1u;
+            st->cool_state = 1u;
+        }
+        if (peak_mc >= A740_GPU_TRIP1_MC) {
+            st->trip1_active = 1u;
+        }
+        if (out_cool_state) *out_cool_state = st->cool_state;
+        return (st->trip0_active || st->cool_state > 0u) ? 1 : 0;
+    }
+
+    /* Update trip hysteresis immediately on every tick (cheap, no oscillation),
+     * but only step cooling levels once per A740_THERMAL_PASSIVE_POLL_MS! */
+    if (!st->trip0_active) {
+        if (peak_mc >= A740_GPU_TRIP0_MC) st->trip0_active = 1u;
+    } else if (peak_mc < (A740_GPU_TRIP0_MC - A740_GPU_TRIP_HYST_MC)) {
+        st->trip0_active = 0u;
+    }
+
+    if (!st->trip1_active) {
+        if (peak_mc >= A740_GPU_TRIP1_MC) st->trip1_active = 1u;
+    } else if (peak_mc < (A740_GPU_TRIP1_MC - A740_GPU_TRIP_HYST_MC)) {
+        st->trip1_active = 0u;
+    }
+
+    if (now_ms >= st->last_step_ms &&
+        (now_ms - st->last_step_ms) < (uint64_t)A740_THERMAL_PASSIVE_POLL_MS) {
+        if (out_cool_state) *out_cool_state = st->cool_state;
+        return (st->trip0_active || st->cool_state > 0u) ? 1 : 0;
+    }
+
+    int32_t delta_mc = peak_mc - st->prev_peak_mc;
+    st->prev_peak_mc = peak_mc;
+    st->last_step_ms = now_ms;
+
+    uint32_t c = st->cool_state;
+    if (st->trip1_active) {
+        /* >= 90C hot trip: full safety throttling down to 220 MHz even if flat */
+        if (delta_mc >= -A740_GPU_TREND_DEADBAND_MC) {
+            if (c < A740_GPU_MAX_COOL_STATE) c++;
+        } else {
+            if (c > 1u) c--;
+        }
+    } else if (st->trip0_active) {
+        /* 85C..90C passive trip: hold equilibrium OPP when flat, step gently when rising */
+        if (c == 0u) {
+            c = 1u;
+        } else if (delta_mc >= A740_GPU_TREND_DEADBAND_MC) {
+            if (c < A740_GPU_TRIP0_MAX_COOL) c++;
+        } else if (delta_mc <= -A740_GPU_TREND_DEADBAND_MC) {
+            if (c > 1u) c--;
+        } else if (c > A740_GPU_TRIP0_MAX_COOL) {
+            /* Dropped back below trip1 (< 88C): relax gently toward passive equilibrium */
+            c--;
+        }
+    } else {
+        /* Below 83C: step smoothly back down to full 680 MHz */
+        if (c > 0u) c--;
+    }
+
+    st->cool_state = c;
+    if (out_cool_state) *out_cool_state = c;
+    return (st->trip0_active || st->cool_state > 0u) ? 1 : 0;
+}

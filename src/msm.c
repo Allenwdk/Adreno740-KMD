@@ -2,6 +2,7 @@
  * Mainline parity: per-process TTBR0 address spaces + shared VMAs, msm_gem_shrinker
  * (MADVISE DONTNEED/WILLNEED + Windows LowMemoryCondition reclaim), and fine-grained locking. */
 #include "adreno740.h"
+#include "adreno740_dmabuf.h"
 #include "msm_validate.h"
 
 #define MSM_VERSION_MINOR  12
@@ -69,9 +70,13 @@ static PVOID            g_LastSubmitOwner = NULL;
 static KEVENT           g_ShrinkStopEvent;
 static BOOLEAN          g_ShrinkStopInit = FALSE;
 static PETHREAD         g_ShrinkThread = NULL;
+static PCALLBACK_OBJECT g_DmaBufCbObj = NULL;
+static PVOID            g_DmaBufCbReg = NULL;
 
 static VOID MsmShrinkerStart(VOID);
 static VOID MsmShrinkerStop(VOID);
+static VOID MsmDmaBufInit(VOID);
+static VOID MsmDmaBufCleanup(VOID);
 
 VOID MsmResetLastOwner(VOID)
 {
@@ -105,6 +110,7 @@ VOID MsmInit(VOID)
     g_ShrinkThread = NULL;
     HwInit();
     MsmShrinkerStart();
+    MsmDmaBufInit();
 }
 
 static ULONG MsmStrLen(const CHAR *S, ULONG MaxLen)
@@ -3303,12 +3309,124 @@ VOID MsmEnsureStarted(VOID)
         KeClearEvent(&g_ShrinkStopEvent);
         MsmShrinkerStart();
     }
+    MsmDmaBufInit();
+}
+
+/* Cross-driver kernel DMA-BUF callback (\Callback\Adreno740GemDmaBuf):
+ * Allows QcomIris VPU (or other SM8550 engines) to pin an Adreno 740 GEM BO's physical
+ * pages (PMDL) directly into their own SMMU for true hardware zero-copy DMA. */
+static VOID MsmDmaBufCallback(PVOID CallbackContext, PVOID Argument1, PVOID Argument2)
+{
+    UNREFERENCED_PARAMETER(CallbackContext);
+    UNREFERENCED_PARAMETER(Argument2);
+
+    A740_DMABUF_REQ *req = (A740_DMABUF_REQ *)Argument1;
+    if (req == NULL || req->Magic != A740_DMABUF_MAGIC || req->Version != A740_DMABUF_VERSION) {
+        return;
+    }
+    if (KeGetCurrentIrql() != PASSIVE_LEVEL || g_Bos.Flink == NULL) {
+        req->OutStatus = (int)STATUS_INVALID_DEVICE_STATE;
+        return;
+    }
+
+    if (req->Op == A740_DMABUF_OP_PIN) {
+        req->OutMdl = NULL;
+        req->OutSize = 0ULL;
+        req->OutFlags = 0u;
+        req->Cookie = NULL;
+
+        KeWaitForSingleObject(&g_BoLock, Executive, KernelMode, FALSE, NULL);
+        A740_BO *bo = BoGet(req->GemHandle);
+        if (bo == NULL || bo->Mdl == NULL || bo->Size == 0) {
+            KeReleaseMutex(&g_BoLock, FALSE);
+            req->OutStatus = (int)STATUS_NOT_FOUND;
+            return;
+        }
+        /* Strict process isolation: verify calling process owns this GEM handle */
+        if (req->OwnerProcess != NULL) {
+            BOOLEAN owned = FALSE;
+            for (PLIST_ENTRY oe = bo->Owners.Flink; oe != &bo->Owners; oe = oe->Flink) {
+                BO_OWN *own = CONTAINING_RECORD(oe, BO_OWN, BoLink);
+                if (own->Process == (PEPROCESS)req->OwnerProcess) {
+                    owned = TRUE;
+                    break;
+                }
+            }
+            if (!owned) {
+                KeReleaseMutex(&g_BoLock, FALSE);
+                req->OutStatus = (int)STATUS_ACCESS_DENIED;
+                return;
+            }
+        }
+        /* Pin against shrinker purge & lifetime free while external engine holds SMMU mapping */
+        BoRemoveFromPurgeLruLocked(bo);
+        bo->Madv = MSM_MADV_WILLNEED;
+        bo->Refs++;
+        req->OutMdl    = bo->Mdl;
+        req->OutSize   = (unsigned long long)bo->Size;
+        req->OutFlags  = bo->Flags;
+        req->Cookie    = bo;
+        req->OutStatus = (int)STATUS_SUCCESS;
+        KeReleaseMutex(&g_BoLock, FALSE);
+        return;
+    }
+
+    if (req->Op == A740_DMABUF_OP_UNPIN) {
+        KeWaitForSingleObject(&g_BoLock, Executive, KernelMode, FALSE, NULL);
+        A740_BO *bo = BoGet(req->GemHandle);
+        if (bo == NULL || (req->Cookie != NULL && (PVOID)bo != req->Cookie)) {
+            KeReleaseMutex(&g_BoLock, FALSE);
+            req->OutStatus = (int)STATUS_NOT_FOUND;
+            return;
+        }
+        if (bo->Refs > 0) {
+            if (--bo->Refs == 0) {
+                BoFreeLockedEx(bo, FALSE, TRUE);
+            }
+        }
+        KeReleaseMutex(&g_BoLock, FALSE);
+        req->OutStatus = (int)STATUS_SUCCESS;
+        return;
+    }
+
+    req->OutStatus = (int)STATUS_INVALID_PARAMETER;
+}
+
+static VOID MsmDmaBufInit(VOID)
+{
+    if (g_DmaBufCbReg != NULL) {
+        return;
+    }
+    UNICODE_STRING cbName;
+    OBJECT_ATTRIBUTES oa;
+    RtlInitUnicodeString(&cbName, A740_DMABUF_CALLBACK_NAME);
+    InitializeObjectAttributes(&oa, &cbName, OBJ_CASE_INSENSITIVE | OBJ_PERMANENT, NULL, NULL);
+    NTSTATUS st = ExCreateCallback(&g_DmaBufCbObj, &oa, TRUE, TRUE);
+    if (NT_SUCCESS(st) && g_DmaBufCbObj != NULL) {
+        g_DmaBufCbReg = ExRegisterCallback(g_DmaBufCbObj, MsmDmaBufCallback, NULL);
+        LogPrint("msm: DMA-BUF kernel export callback ready (%wZ reg=%p)\n", &cbName, g_DmaBufCbReg);
+    } else {
+        LogPrint("msm: DMA-BUF ExCreateCallback failed st=0x%08x\n", st);
+    }
+}
+
+static VOID MsmDmaBufCleanup(VOID)
+{
+    if (g_DmaBufCbReg != NULL) {
+        ExUnregisterCallback(g_DmaBufCbReg);
+        g_DmaBufCbReg = NULL;
+    }
+    if (g_DmaBufCbObj != NULL) {
+        ObDereferenceObject(g_DmaBufCbObj);
+        g_DmaBufCbObj = NULL;
+    }
 }
 
 VOID MsmCleanup(VOID)
 {
     PLIST_ENTRY e, next;
 
+    MsmDmaBufCleanup();
     MsmShrinkerStop();
     if (g_Bos.Flink != NULL) {
         KeWaitForSingleObject(&g_BoLock, Executive, KernelMode, FALSE, NULL);
