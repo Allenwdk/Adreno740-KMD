@@ -2543,11 +2543,12 @@ static BOOLEAN ProgramA740AndStartCpLocked(PUCHAR fwBuf)
         r2va[r2Wptr++] = 0u; r2va[r2Wptr++] = 0u; r2va[r2Wptr++] = 1u; r2va[r2Wptr++] = 0u;
 
         A740_CP_SMMU_INFO *sinfo2 = (A740_CP_SMMU_INFO *)((PUCHAR)g_PreemptSmmuVa + 2u * PAGE_SIZE);
-        sinfo2->ttbr0 = initDefTtbr0;
+        ULONGLONG testAsid17Ttbr0 = g_DefaultAs->L1Pa | (17ULL << 48);
+        sinfo2->ttbr0 = testAsid17Ttbr0;
         sinfo2->context_idr = 0u;
         g_PreemptRecVa[2]->rptr = 0u;
         g_PreemptRecVa[2]->wptr = r2Wptr;
-        DmbSy();
+        DsbSy();
 
         KgslW32(0x0037u, 0xFFFFFFFFu);
         DsbSy();
@@ -2587,6 +2588,10 @@ static BOOLEAN ProgramA740AndStartCpLocked(PUCHAR fwBuf)
         g_MemptrsVa[MEMPTRS_RING(2u) + MEMPTRS_OFF_RPTR] = r2Wptr;
         g_PreemptRecVa[2]->rptr = r2Wptr;
         g_PreemptRecVa[2]->wptr = r2Wptr;
+        USHORT preemptTestHwAsid = (USHORT)((((ULONGLONG)R32(g_Smmu, CB0_OFF + 0x24u) << 32) |
+                                             R32(g_Smmu, CB0_OFF + 0x20u)) >> 48);
+        sinfo2->ttbr0 = initDefTtbr0;
+        DsbSy();
 
         /* Step 2: Live test RING[2] -> RING[1] with NOP IB1 on BOTH BR+BV, then RING[1] -> RING[2] */
         scratchVa[0] = Pm4Type7(0x10u, 1u); /* CP_NOP(1) */
@@ -2754,9 +2759,9 @@ static BOOLEAN ProgramA740AndStartCpLocked(PUCHAR fwBuf)
         g_MemptrsVa[MEMPTRS_RING(0u) + MEMPTRS_OFF_RPTR] = r0Wptr;
         g_PreemptRecVa[0]->rptr = r0Wptr;
         g_PreemptRecVa[0]->wptr = r0Wptr;
-        LogPrint("hw: 4-ring HW preemption SELF-TEST PASSED (0->2->1+IB1->2->0 in %uus, cntl=0x%x, int0=0x%x, r0=%u r1=%u r2=%u)\n",
+        LogPrint("hw: 4-ring HW preemption SELF-TEST PASSED (0->2->1+IB1->2->0 in %uus, cntl=0x%x, int0=0x%x, r0=%u r1=%u r2=%u smmuSwAsid=%u)\n",
                  waitUs, KgslR32(REG_A7XX_CP_CONTEXT_SWITCH_CNTL), KgslR32(0x0201u),
-                 r0Wptr, r1Wptr, r2Wptr);
+                 r0Wptr, r1Wptr, r2Wptr, (ULONG)preemptTestHwAsid);
         g_CurRing = 0u;
         baseFence = 4u;
     } else {
@@ -3577,9 +3582,6 @@ static BOOLEAN HwKickYieldSyncCb(PVOID Context)
         return TRUE;
     }
     g_RingWptr[kc->Ring] = kc->NewWptr;
-    if (g_PreemptRecVa[kc->Ring] != NULL) {
-        g_PreemptRecVa[kc->Ring]->wptr = kc->NewWptr;
-    }
     DmbSy();
     /* Re-arm STOP with a fresh 0->1 edge before bumping RB_WPTR so SQE wakes into
      * SYNC|BOTH + IB1LIST_END(0x0E) + CP_CONTEXT_SWITCH_YIELD cleanly. */
@@ -3706,7 +3708,7 @@ static VOID HwPreemptTriggerDirql(VOID)
     }
     rec->wptr = g_RingWptr[next];
     g_RingRestoreWptr[next] = FALSE;
-    DmbSy();
+    DsbSy();
 
     HwPreemptKeepaliveDirql(TRUE);
 
@@ -5030,30 +5032,31 @@ static BOOLEAN HwSubmitFlushSyncCb(PVOID Context)
     g_RingWptr[r] = fc->NewWptr;
     InterlockedExchange((volatile LONG *)&g_RingSubmittedFence[r], (LONG)fc->Seq);
     g_FenceToRing[fc->Seq & 1023u] = (UCHAR)r;
-    if (g_PreemptRecVa[r] != NULL) {
-        g_PreemptRecVa[r]->wptr = fc->NewWptr;
-    }
     DmbSy();
 
     if (g_ActiveRings <= 1u) {
         HwFencedWriteDirql(0x0807u, fc->NewWptr, 1u);
         return TRUE;
     }
+
+    /* HwPreemptTriggerDirql owns the restore record. A submit that arrives during a
+     * switch is published through RB_WPTR once the target ring is active.
+     * Mark it pending before reconciliation, which can complete the switch. */
+    g_RingRestoreWptr[r] = TRUE;
     HwPreemptReconcileDirql();
-    LONG pState = InterlockedCompareExchange(&g_PreemptState, 0, 0);
-    if (pState == A740_PREEMPT_NONE && g_CurRing == r) {
-        HwFencedWriteDirql(0x0807u, fc->NewWptr, 1u);
-        g_RingRestoreWptr[r] = FALSE;
-    } else if (pState == A740_PREEMPT_TRIGGERED && g_CurRing == r &&
-               (KgslR32(0x0806u) & KGSL_RING_MASK) == (KgslR32(0x0807u) & KGSL_RING_MASK) &&
-               (KgslR32(0x0210u) & ~1u) == 0u) {
-        /* Current ring is already parked idle at rptr==wptr while STOP=1 waits for a YIELD:
-         * pushing this submit (which ends in CP_CONTEXT_SWITCH_YIELD) immediately breaks the stall! */
-        HwFencedWriteDirql(0x0807u, fc->NewWptr, 1u);
-        g_RingRestoreWptr[r] = FALSE;
-    } else {
-        g_RingRestoreWptr[r] = TRUE;
-        HwPreemptTriggerDirql();
+    if (g_RingRestoreWptr[r]) {
+        LONG pState = InterlockedCompareExchange(&g_PreemptState, 0, 0);
+        if (pState == A740_PREEMPT_NONE && g_CurRing == r) {
+            HwFencedWriteDirql(0x0807u, fc->NewWptr, 1u);
+            g_RingRestoreWptr[r] = FALSE;
+        } else {
+            /* Never push new user IB1 packets onto g_CurRing while STOP=1 is already armed
+             * for another ring (doing so races IB1LIST_START against the in-flight preemption
+             * switch and can execute user IB1s under the target ring's TTBR0/ASID). If an
+             * idle ring truly stalls past YIELD, HwKickStuckIdlePreempt() wakes it with a
+             * bare SYNC|BOTH + IB1LIST_END + YIELD packet (zero user IB1s). */
+            HwPreemptTriggerDirql();
+        }
     }
     /* If another ring still has pending work (e.g. Ring 2 waiting behind active Ring 0),
      * arm one-shot BIT(20) CP_CACHE_FLUSH_TS at DIRQL so the active ring's completion
@@ -5137,7 +5140,12 @@ NTSTATUS HwSubmitPrioEx(ULONG Prio, A740_AS *As, const ULONGLONG *IbIova, const 
     if (g_SplitPagetables && targetAs != NULL &&
         (targetAs->L1Pa != g_RingTtbr0Pa[ring] ||
          targetAs->Asid != g_RingAsid[ring] ||
-         targetAs->CtxSeqno != g_RingCtxSeqno[ring])) {
+         targetAs->CtxSeqno != g_RingCtxSeqno[ring] ||
+         (g_ActiveRings > 1u &&
+          (ring != g_CurRing ||
+           targetAs->L1Pa != g_ActiveTtbr0Pa ||
+           targetAs->Asid != g_ActiveAsid ||
+           InterlockedCompareExchange(&g_PreemptState, 0, 0) != A740_PREEMPT_NONE)))) {
         ULONG prevSeq = g_RingSubmittedFence[ring];
         smmuDw = A740EmitSmmuTableUpdate(smmuPkt, A740_SMMU_SWITCH_MAX_DWORDS,
                                          targetAs->L1Pa, targetAs->Asid, 0u,
