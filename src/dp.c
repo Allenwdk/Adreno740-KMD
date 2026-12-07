@@ -104,6 +104,9 @@ int a740_dp_parse_dpcd_caps(const uint8_t dpcd[16], A740_DP_LINK_CAPS *out)
     uint8_t rate = dpcd[DPCD_MAX_LINK_RATE];
     uint8_t lanes = dpcd[DPCD_MAX_LANE_COUNT] & 0x1FU;
     if (rev < 0x10U) return -2;
+    if (rate > DP_LINK_RATE_HBR3) {
+        rate = DP_LINK_RATE_HBR3; /* Clamp DP 2.0 UHBR docks to SM8550 QMP v6 max HBR3 (8.1 Gbps) */
+    }
     if (rate != DP_LINK_RATE_RBR && rate != DP_LINK_RATE_HBR &&
         rate != DP_LINK_RATE_HBR2 && rate != DP_LINK_RATE_HBR3) {
         return -3;
@@ -1318,11 +1321,12 @@ static VOID DpProcessAltModeEvent(const A740_DP_ALTMODE_EVENT *ev)
                     g_DpState.connected = 1U;
                     notifyHpd = TRUE;
                     notifyState = TRUE;
-                    LogPrint("dp: LINK TRAINED ver=0x%08x rate=0x%02x lanes=%u(pinMax=%u) dpcd=%02x.%02x.%02x.%02x(tps3=%u,tps4=%u) edid=%uB modes=%u pref=%ux%u@%uHz(pclk=%ukHz) audio=%u\n",
+                    LogPrint("dp: LINK TRAINED ver=0x%08x rate=0x%02x lanes=%u(pinMax=%u) dpcd=%02x.%02x.%02x.%02x.e=%02x(tps3=%u,tps4=%u) edid=%uB modes=%u pref=%ux%u@%uHz(pclk=%ukHz) audio=%u\n",
                              g_DpState.dp_hw_version,
                              g_DpState.active_link_rate, g_DpState.active_lanes, maxPinLanes,
                              g_DpState.dpcd_raw[0], g_DpState.dpcd_raw[1],
                              g_DpState.dpcd_raw[2], g_DpState.dpcd_raw[3],
+                             g_DpState.dpcd_raw[DPCD_TRAINING_AUX_RD_INT],
                              g_DpState.caps.tps3_supported, g_DpState.caps.tps4_supported,
                              g_DpState.edid_len,
                              g_DpState.supported_mode_count,

@@ -1844,12 +1844,29 @@ int a740_dp_ctrl_train_link(const A740_DP_HW_IO *io, A740_DP_STATE *st, uint8_t 
     if (!io || !st) return -1;
     if (max_pin_lanes == 0U || max_pin_lanes > 4U) max_pin_lanes = 4U;
 
-    /* 1. Read 16-byte DPCD receiver capabilities */
+    /* 1. Read 16-byte DPCD receiver capabilities (plus DP 1.3/1.4 Extended Receiver
+     * Capability Field at 0x02200 when DPCD 0x0000E bit 7 is set — matching Linux
+     * drm_dp_read_dpcd_caps(), essential for DP 1.4 HBR3 USB-C to HDMI 2.0/2.1 hubs
+     * that report legacy 0x12/HBR2 in 0x00000 and real 0x14/HBR3 in 0x02200!) */
     if (a740_dp_dpcd_read(io, DPCD_REV, st->dpcd_raw, 16U) != 0) {
         return -2;
     }
     if (a740_dp_parse_dpcd_caps(st->dpcd_raw, &st->caps) != 0) {
         return -3;
+    }
+    if ((st->dpcd_raw[DPCD_TRAINING_AUX_RD_INT] & DPCD_EXT_CAP_PRESENT_BIT) != 0U ||
+        (st->caps.dpcd_rev < 0x14U && (st->dpcd_raw[DPCD_MAX_DOWNSPREAD] & 0x80U) != 0U)) {
+        uint8_t ext_dpcd[16];
+        A740_DP_LINK_CAPS ext_caps;
+        if (a740_dp_dpcd_read(io, DPCD_EXT_REV, ext_dpcd, 16U) == 0 &&
+            a740_dp_parse_dpcd_caps(ext_dpcd, &ext_caps) == 0 &&
+            ext_caps.dpcd_rev >= st->caps.dpcd_rev &&
+            ext_caps.max_link_rate >= st->caps.max_link_rate) {
+            for (uint32_t i = 0U; i < 16U; i++) {
+                st->dpcd_raw[i] = ext_dpcd[i];
+            }
+            st->caps = ext_caps;
+        }
     }
 
     /* 2. Wake sink to D0 (DPCD 0x600 = 0x01, matching msm_dp_aux_link_power_up) */

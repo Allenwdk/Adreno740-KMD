@@ -326,6 +326,8 @@
 #define DPCD_MAX_DOWNSPREAD         0x00003U
 #define DPCD_EDP_CONFIG_CAP         0x0000DU
 #define DPCD_TRAINING_AUX_RD_INT    0x0000EU
+#define DPCD_EXT_CAP_PRESENT_BIT    0x80U
+#define DPCD_EXT_REV                0x02200U /* DP 1.3/1.4 Extended Receiver Capability Field */
 #define DPCD_LINK_BW_SET            0x00100U
 #define DPCD_LANE_COUNT_SET         0x00101U
 #define DPCD_TRAINING_PATTERN_SET   0x00102U

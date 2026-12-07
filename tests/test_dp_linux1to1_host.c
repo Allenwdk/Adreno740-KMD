@@ -41,6 +41,7 @@ typedef struct MOCK_I2C_OP {
 
 typedef struct MOCK_DP_SINK {
     uint8_t  dpcd[0x700];
+    uint8_t  dpcd_ext[16]; /* DP 1.3/1.4 Extended Receiver Caps @ 0x02200..0x0220F */
     uint8_t  edid[256];
     uint32_t edid_len;
     uint8_t  eddc_seg;
@@ -235,7 +236,12 @@ static void mock_sink_exec_aux(MOCK_HW *hw, uint32_t trans_ctrl)
                 mock_sink_update_status(s);
             }
             for (i = 0; i < len_field && i < 16U; i++) {
-                s->rx_fifo[i] = (addr + i < sizeof(s->dpcd)) ? s->dpcd[addr + i] : 0U;
+                uint32_t a = addr + i;
+                if (a >= DPCD_EXT_REV && a < DPCD_EXT_REV + 16U) {
+                    s->rx_fifo[i] = s->dpcd_ext[a - DPCD_EXT_REV];
+                } else {
+                    s->rx_fifo[i] = (a < sizeof(s->dpcd)) ? s->dpcd[a] : 0U;
+                }
             }
             s->rx_len = len_field;
         } else {
@@ -1240,7 +1246,39 @@ static void test_hdmi_2lane_modes_and_fallback_phy(void)
         assert((hw.qmp[(QMP_V3_COM_BASE + QPHY_V3_DP_COM_PHY_MODE_CTRL) / 4U] & QMP_DP_COM_DP_MODE) != 0U);
     }
 
-    printf("[PASS] Test 8: HDMI 2-lane HBR2/HBR3 modes & fallback QMP DP_COM preservation\n");
+    /* 4. Verify DP 1.4 Extended Receiver Caps @ 0x02200 upgrades legacy 12.14.C2.81 -> 14.1E.C2.81 (2-lane HBR3!) */
+    {
+        MOCK_HW hw;
+        A740_DP_HW_IO io;
+        A740_DP_STATE st;
+
+        mock_hw_init(&hw, &io);
+        memset(&st, 0, sizeof(st));
+        st.orientation = A740_DP_ORIENT_REVERSE;
+        st.pin_assign = A740_DP_PIN_D_2LANE;
+        hw.sink.dpcd[DPCD_REV] = 0x12U;
+        hw.sink.dpcd[DPCD_MAX_LINK_RATE] = DP_LINK_RATE_HBR2;
+        hw.sink.dpcd[DPCD_MAX_LANE_COUNT] = 0xC2U;
+        hw.sink.dpcd[DPCD_MAX_DOWNSPREAD] = 0x81U;
+        hw.sink.dpcd[DPCD_TRAINING_AUX_RD_INT] = 0x81U; /* EXT_CAP_PRESENT */
+        hw.sink.dpcd_ext[DPCD_REV] = 0x14U;
+        hw.sink.dpcd_ext[DPCD_MAX_LINK_RATE] = DP_LINK_RATE_HBR3;
+        hw.sink.dpcd_ext[DPCD_MAX_LANE_COUNT] = 0xC2U;
+        hw.sink.dpcd_ext[DPCD_MAX_DOWNSPREAD] = 0x81U;
+        hw.sink.dpcd_ext[DPCD_TRAINING_AUX_RD_INT] = 0x81U;
+
+        assert(a740_dispcc_enable_aux_clk(&io) == 0);
+        assert(a740_qmp_dp_com_init(&io, A740_DP_ORIENT_REVERSE, A740_DP_PIN_D_2LANE) == 0);
+        a740_qmp_v4_dp_aux_init(&io);
+        a740_dp_aux_init_hw(&io);
+        assert(a740_dp_ctrl_train_link(&io, &st, 2U) == 0);
+        assert(st.caps.dpcd_rev == 0x14U);
+        assert(st.active_link_rate == DP_LINK_RATE_HBR3);
+        assert(st.active_lanes == 2U);
+        assert(hw.sink.seen_tps4 == 1U);
+    }
+
+    printf("[PASS] Test 8: HDMI 2-lane HBR2/HBR3 modes, DP 1.4 Ext DPCD 0x2200 & fallback QMP preservation\n");
 }
 
 int main(void)
