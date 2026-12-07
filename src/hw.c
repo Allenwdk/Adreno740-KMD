@@ -270,6 +270,7 @@ static volatile LONG     g_FenceWaiters = 0;
 static volatile LONG     g_FenceIrqArmed = 0;
 static volatile LONG     g_FenceIrqArmCount = 0;
 static ULONG             g_LastCheckedIrqCount = 0;
+static ULONG             g_IrqStuckPendingStreak = 0;
 static volatile ULONG    g_LastRbbmFault = 0;
 
 #define GMU_POOL_PAGES     89u
@@ -3169,6 +3170,7 @@ VOID HwInit(VOID)
     InitializeListHead(&g_FenceWaiterList);
     g_FenceEventInit = TRUE;
     g_LastCheckedIrqCount = 0u;
+    g_IrqStuckPendingStreak = 0u;
     KeInitializeEvent(&g_DcvsStopEvent, NotificationEvent, FALSE);
     KeInitializeEvent(&g_DcvsWakeEvent, SynchronizationEvent, FALSE);
     g_DcvsWakeBoostPending = 0;
@@ -5229,8 +5231,9 @@ static BOOLEAN HwSubmitFlushSyncCb(PVOID Context)
 
     /* DIRQL-serialized RBBM_INT_0 health check (never races HwIsr on 0x0037/0x0038!).
      * Under on-demand one-shot fence IRQs, BIT(20) is intentionally masked when g_FenceIrqArmed==0;
-     * only ensure CP_SW stays unmasked and flag stuck BIT(20) if it remained armed across 16 submits
-     * without an ISR firing (4x faster recovery from rare SM8550 GIC-600 SPI 300 hiccups). */
+     * require TWO consecutive 16-submit checks with unchanged g_IrqCount AND pending (st0 & mask)
+     * before triggering HwHealGicSpiDirql() so a brand-new IRQ arriving right as we enter DIRQL
+     * never causes a false-positive unstuck heal. */
     if ((fc->Seq & 15u) == 0u) {
         ULONG mask = KgslR32(0x0038u);
         ULONG curIrqs = (ULONG)InterlockedCompareExchange(&g_IrqCount, 0, 0);
@@ -5241,31 +5244,39 @@ static BOOLEAN HwSubmitFlushSyncCb(PVOID Context)
             DsbSy();
             fc->RestoredMask = TRUE;
             fc->PrevMask = mask;
+            g_IrqStuckPendingStreak = 0u;
         } else if (curIrqs == g_LastCheckedIrqCount) {
             ULONG st0 = KgslR32(0x0201u);
             if ((st0 & mask & (A740_RBBM_INT_FENCE_BITS | A740_RBBM_INT_CP_SW)) != 0u) {
-                fc->UnstuckIrq = TRUE;
-                fc->StuckSt = st0;
-                fc->StuckMask = mask;
-                fc->StuckIrqs = curIrqs;
-                fc->StuckIsrEntries = (ULONG)InterlockedCompareExchange(&g_IsrEntries, 0, 0);
-                fc->StuckCpInt = KgslR32(0x0823u);
-                fc->StuckRbbm = KgslR32(0x0210u);
-                fc->StuckCurRing = g_CurRing;
-                fc->StuckPreemptCnt = (ULONG)InterlockedCompareExchange(&g_PreemptCount, 0, 0);
-                HwReadGicSpiState(A740_GIC_INTID_GPU, &fc->BeforeGicEn, &fc->BeforeGicP, &fc->BeforeGicA);
-                HwReadGicSpiDetail(A740_GIC_INTID_GPU, NULL, NULL, NULL, NULL, &fc->BeforeRouter);
-                /* Drop physical SPI 300 wire strictly LOW before self-healing GIC-600 Distributor */
-                KgslW32(0x0038u, 0u);
-                KgslW32(0x0037u, 0xFFFFFFFFu);
-                DsbSy();
-                (void)KgslR32(0x0201u);
-                HwHealGicSpiDirql(A740_GIC_INTID_GPU);
-                KgslW32(0x0038u, A740_RBBM_INT_BASE_MASK);
-                DsbSy();
-                (void)KgslR32(0x0038u);
-                InterlockedExchange(&g_FenceIrqArmed, 0);
+                if (++g_IrqStuckPendingStreak >= 2u) {
+                    g_IrqStuckPendingStreak = 0u;
+                    fc->UnstuckIrq = TRUE;
+                    fc->StuckSt = st0;
+                    fc->StuckMask = mask;
+                    fc->StuckIrqs = curIrqs;
+                    fc->StuckIsrEntries = (ULONG)InterlockedCompareExchange(&g_IsrEntries, 0, 0);
+                    fc->StuckCpInt = KgslR32(0x0823u);
+                    fc->StuckRbbm = KgslR32(0x0210u);
+                    fc->StuckCurRing = g_CurRing;
+                    fc->StuckPreemptCnt = (ULONG)InterlockedCompareExchange(&g_PreemptCount, 0, 0);
+                    HwReadGicSpiState(A740_GIC_INTID_GPU, &fc->BeforeGicEn, &fc->BeforeGicP, &fc->BeforeGicA);
+                    HwReadGicSpiDetail(A740_GIC_INTID_GPU, NULL, NULL, NULL, NULL, &fc->BeforeRouter);
+                    /* Drop physical SPI 300 wire strictly LOW before self-healing GIC-600 Distributor */
+                    KgslW32(0x0038u, 0u);
+                    KgslW32(0x0037u, 0xFFFFFFFFu);
+                    DsbSy();
+                    (void)KgslR32(0x0201u);
+                    HwHealGicSpiDirql(A740_GIC_INTID_GPU);
+                    KgslW32(0x0038u, A740_RBBM_INT_BASE_MASK);
+                    DsbSy();
+                    (void)KgslR32(0x0038u);
+                    InterlockedExchange(&g_FenceIrqArmed, 0);
+                }
+            } else {
+                g_IrqStuckPendingStreak = 0u;
             }
+        } else {
+            g_IrqStuckPendingStreak = 0u;
         }
         g_LastCheckedIrqCount = curIrqs;
     }
