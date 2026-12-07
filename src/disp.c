@@ -2717,10 +2717,12 @@ static BOOLEAN DispDpPipelineEnable(const A740_DP_TIMING *Timing)
         InterlockedExchange64(&g_DpMpoCommittedPresentId, 0);
         InterlockedExchange(&g_DpVisible, 1);
         InterlockedExchange(&g_DpActive, 1);
-        LogPrint("disp: DPU9 INTF_0 (%s) LIVE %ux%u@%uHz fbPa=0x%llx vig2=0x%x vig3=0x%x m3d=0x%x intfEn=%u ctlFl=0x%x\n",
+        ULONG mdpRcgr  = (g_DispCcVa != NULL) ? MmioR32(g_DispCcVa, 0x80DCu) : 0u;
+        ULONG intfIntr = (g_MdpVa != NULL) ? MmioR32(g_MdpVa, DPU9_INTF0_OFFSET + 0x2C4u) : 0u;
+        LogPrint("disp: DPU9 INTF_0 (%s) LIVE %ux%u@%uHz fbPa=0x%llx vig2=0x%x vig3=0x%x m3d=0x%x intfEn=%u ctlFl=0x%x mdpCfg=0x%x intr=0x%x\n",
                  dualLm ? "DUAL-LM VIG2+3->LM2+3->M3D1->CTL2" : "VIG2->LM2->PP2->CTL2",
                  Timing->h_active, Timing->v_active, Timing->refresh_hz, g_DpStagingPa,
-                 vig2Addr, vig3Addr, m3dMode, intfEn, ctlFlush);
+                 vig2Addr, vig3Addr, m3dMode, intfEn, ctlFlush, mdpRcgr, intfIntr);
         KeReleaseMutex(&g_ScanLock, FALSE);
         {
             KIRQL vsIrql;
@@ -2875,14 +2877,15 @@ static VOID DispDpScanoutWork(VOID)
                 InterlockedExchange(&g_DpDirectFlipBusy, 0);
                 if (g_DpScanCount <= 10u || (g_DpScanCount % 300u) == 0u) {
                     ULONG fcnt = (g_MdpVa != NULL) ? MmioR32(g_MdpVa, DPU9_INTF0_OFFSET + DPU9_INTF_FRAME_COUNT) : 0u;
+                    ULONG intr = (g_MdpVa != NULL) ? MmioR32(g_MdpVa, DPU9_INTF0_OFFSET + 0x2C4u) : 0u;
                     ULONG p0 = 0u, pMid = 0u;
                     if (al->Bo->KernelVa != NULL) {
                         const volatile ULONG *pix = (const volatile ULONG *)((const UCHAR *)al->Bo->KernelVa + al->Desc.bo_offset);
                         p0 = pix[0];
                         pMid = pix[(SIZE_T)(srcH / 2u) * (srcPitch / 4u) + (srcW / 2u)];
                     }
-                    LogPrint("disp: DP ZERO-COPY scanout #%u pa=0x%llx (%ux%u pitch=%u) pid=%llu px=%08x/%08x intf0Frame=%u\n",
-                             g_DpScanCount, basePa, srcW, srcH, srcPitch, (ULONGLONG)dpPendingId, p0, pMid, fcnt);
+                    LogPrint("disp: DP ZERO-COPY scanout #%u pa=0x%llx (%ux%u pitch=%u) pid=%llu px=%08x/%08x intf0Frame=%u intr=0x%x\n",
+                             g_DpScanCount, basePa, srcW, srcH, srcPitch, (ULONGLONG)dpPendingId, p0, pMid, fcnt, intr);
                 }
                 KeReleaseMutex(&g_ScanLock, FALSE);
                 return;
@@ -4588,9 +4591,9 @@ NTSTATUS DispQueryDeviceDescriptor(ULONG Uid, PDXGK_DEVICE_DESCRIPTOR Desc)
         return STATUS_INVALID_PARAMETER;
     }
     if (Uid == 1u) {
-        UCHAR fullEdid[256];
+        UCHAR fullEdid[512];
         ULONG dpLen = 0;
-        if (Desc->DescriptorOffset != 0u && Desc->DescriptorOffset != 128u) {
+        if ((Desc->DescriptorOffset % 128u) != 0u || Desc->DescriptorOffset >= sizeof(fullEdid)) {
             return STATUS_MONITOR_NO_MORE_DESCRIPTOR_DATA;
         }
         if (Desc->DescriptorBuffer == NULL || Desc->DescriptorLength < 128u) {

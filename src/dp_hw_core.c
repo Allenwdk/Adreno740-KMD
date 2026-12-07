@@ -1667,10 +1667,27 @@ int a740_dp_edid_read(const A740_DP_HW_IO *io, uint8_t *edid_buf, uint32_t max_l
     }
     *out_len = 128U;
 
-    /* Read CTA-861 extension block 1 if present and buffer fits 256 bytes */
-    if (edid_buf[126] >= 1U && max_len >= 256U) {
-        if (dp_edid_read_block(io, 1U, edid_buf + 128U) == 0) {
-            *out_len = 256U;
+    /* Read extension blocks 1..N (CTA-861 + DisplayID 1.3/2.0 up to max_len, e.g. 512 bytes)
+     * with retry per block so cold-boot active DP-to-HDMI bridges never drop CTA/DisplayID blocks. */
+    {
+        uint32_t ext_cnt = (uint32_t)edid_buf[126];
+        uint32_t max_blocks = max_len / 128U;
+        if (ext_cnt + 1U > max_blocks) {
+            ext_cnt = max_blocks - 1U;
+        }
+        for (uint32_t blk = 1U; blk <= ext_cnt; blk++) {
+            int ok = 0;
+            for (uint32_t retry = 0U; retry < 3U; retry++) {
+                if (dp_edid_read_block(io, (uint8_t)blk, edid_buf + blk * 128U) == 0) {
+                    ok = 1;
+                    break;
+                }
+                hw_udelay(io, 2000U);
+            }
+            if (!ok) {
+                break;
+            }
+            *out_len = (blk + 1U) * 128U;
         }
     }
     return 0;

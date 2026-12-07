@@ -261,6 +261,7 @@
 /* CTA-861 EDID Audio Capability Constants */
 #define A740_DP_SAD_MAX                 8U
 #define A740_DP_EDID_EXT_CTA            0x02U
+#define A740_DP_EDID_EXT_DISPLAYID      0x70U
 #define A740_DP_CTA_BASIC_AUDIO_BIT     0x40U
 #define A740_DP_CTA_TAG_AUDIO           0x01U
 #define A740_DP_CTA_TAG_SPEAKER         0x04U
@@ -476,7 +477,7 @@ typedef struct _A740_DP_STATE {
     A740_DP_ORIENTATION orientation;
     A740_DP_PIN_ASSIGN  pin_assign;
     A740_DP_LINK_CAPS   caps;
-    uint8_t  edid[256];
+    uint8_t  edid[512];
     uint32_t edid_len;
     A740_DP_TIMING active_timing;
     A740_DP_TIMING supported_modes[A740_DP_MAX_MODES];
