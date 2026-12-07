@@ -3224,6 +3224,11 @@ static VOID HwPreemptReconcileDirql(VOID)
     if (g_ActiveRings > 1u &&
         InterlockedCompareExchange(&g_PreemptState, 0, 0) == A740_PREEMPT_TRIGGERED) {
         if ((KgslR32(REG_A7XX_CP_CONTEXT_SWITCH_CNTL) & A7XX_CP_CTX_SW_CNTL_STOP) == 0u) {
+            /* Clear the latched CP_SW IRQ bit BEFORE completing/retriggering so a stale
+             * CP_SW from this finished switch can never fire into the NEXT in-flight switch! */
+            KgslW32(0x0037u, A740_RBBM_INT_CP_SW);
+            DsbSy();
+            (void)KgslR32(0x0201u);
             HwPreemptIrqDirql();
         }
     }
@@ -3291,6 +3296,12 @@ static VOID HwPreemptTriggerDirql(VOID)
     g_NextRing = next;
     InterlockedExchange(&g_PreemptState, A740_PREEMPT_TRIGGERED);
 
+    /* Clear any stale CP_SW IRQ status before arming CP_CONTEXT_SWITCH_CNTL so an older
+     * completed switch can never race HwPreemptIrqDirql() against this new switch. */
+    KgslW32(0x0037u, A740_RBBM_INT_CP_SW);
+    DsbSy();
+    (void)KgslR32(0x0201u);
+
     /* Clean ring-level preemption (LEVEL_RING | STOP): switches cleanly at CP_CONTEXT_SWITCH_YIELD
      * boundaries without corrupting mid-bin GMEM/BV state (no NON_PRIV_SAVE_ADDR needed). */
     cntl = A7XX_CP_CTX_SW_CNTL_LEVEL_RING | A7XX_CP_CTX_SW_CNTL_STOP;
@@ -3306,6 +3317,20 @@ static VOID HwPreemptIrqDirql(VOID)
     }
     st = KgslR32(REG_A7XX_CP_CONTEXT_SWITCH_CNTL);
     if ((st & A7XX_CP_CTX_SW_CNTL_STOP) != 0u) {
+        ULONG recErr = 0u;
+        if (g_CurRing < A740_NR_RINGS && g_PreemptRecVa[g_CurRing] != NULL) {
+            recErr |= g_PreemptRecVa[g_CurRing]->err_no;
+        }
+        if (g_NextRing < A740_NR_RINGS && g_PreemptRecVa[g_NextRing] != NULL) {
+            recErr |= g_PreemptRecVa[g_NextRing]->err_no;
+        }
+        if ((st & 0x2u) == 0u && recErr == 0u) {
+            /* Spurious/raced CP_SW while hardware is still cleanly switching with zero error:
+             * restore TRIGGERED so the genuine completion CP_SW finishes the switch without
+             * poisoning g_PreemptState to FAULTED. */
+            InterlockedExchange(&g_PreemptState, A740_PREEMPT_TRIGGERED);
+            return;
+        }
         InterlockedExchange(&g_PreemptState, A740_PREEMPT_FAULTED);
         InterlockedIncrement(&g_PreemptFaults);
         g_PendingErrStatus |= A740_RBBM_INT_CP_SW;
