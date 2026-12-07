@@ -131,6 +131,8 @@ typedef struct _A740_BO {
     A740_AS   *PrimaryAs;  /* Address space of primary VMA */
     BOOLEAN    Softpinned;
     BOOLEAN    Contiguous;
+    BOOLEAN    ScatteredWc; /* Scattered 4KB MmWriteCombined pages (zero <4GB contig pressure!) */
+    ULONG      MdssIova;    /* Cached 32-bit MDSS SMMU Stage-1 IOVA (0x40000000..0x7FFFFFFF), 0 if unmapped */
     USHORT     OwnerAsid;
     ULONG      LastFence;
     ULONG      LastRing;   /* Ring (0..3) that stamped LastFence, or 0xFFFFFFFFu if none */
@@ -314,8 +316,15 @@ BOOLEAN   VaReserve(ULONGLONG Va, SIZE_T Size);
 VOID      VaFree(ULONGLONG Va, SIZE_T Size);
 NTSTATUS  MmuMap(ULONGLONG Va, PMDL Mdl, SIZE_T Size, BOOLEAN ReadOnly);
 VOID      MmuUnmap(ULONGLONG Va, SIZE_T Size);
+static __inline BOOLEAN BoIsWc(const A740_BO *Bo)
+{
+    return (BOOLEAN)(Bo != NULL && (Bo->Contiguous || Bo->ScatteredWc));
+}
+
 PMDL      TgAllocPhysicalMdl(SIZE_T Size);
+PMDL      TgAllocScatteredWcMdl(SIZE_T Size);
 VOID      TgFreePhysicalMdl(PMDL Mdl, PVOID KernelVa);
+VOID      TgContigPoolCleanup(VOID);
 PMDL      TgAllocContiguousMdl(SIZE_T Size, PVOID *KernelVa);
 VOID      TgFreeContiguousMdl(PMDL Mdl, PVOID KernelVa, SIZE_T Size);
 PMDL      TgAllocPages(SIZE_T Size, ULONG Flags, PULONGLONG Iova, PVOID *KernelVa);
@@ -354,6 +363,7 @@ VOID     EngStop(VOID);
 NTSTATUS EngSubmit(const VOID *Cmds, ULONG Bytes, ULONG Fence, BOOLEAN IsPaging);
 NTSTATUS EngSubmitNodePrio(ULONG NodeOrdinal, const VOID *Cmds, ULONG Bytes, ULONG Fence, BOOLEAN IsPaging, ULONG Prio);
 NTSTATUS EngPreemptNode(ULONG NodeOrdinal, ULONG PreemptFence);
+VOID     EngPurgeNode(ULONG NodeOrdinal);
 VOID     EngKickScanout(VOID);
 VOID     EngNotifyFState(UINT FState);
 
@@ -365,17 +375,21 @@ VOID     DispAllocDestroyed(A740_ALLOCATION *Al);
 VOID     DispScanoutLock(VOID);
 VOID     DispScanoutUnlock(VOID);
 VOID     DispVsyncEnable(BOOLEAN Enable);
+VOID     DispVsyncEnableSource(UINT SrcId, BOOLEAN Enable);
 VOID     DispPresentRects(A740_ALLOCATION *Dst, const UCHAR *DstPixels, const RECT *Rects, ULONG Count);
 VOID     DispScanoutWork(VOID);
 VOID     DispSystemDisplayEnable(VOID);
 VOID     DispSystemWrite(PVOID Src, UINT W, UINT H, UINT Stride, UINT X, UINT Y);
 NTSTATUS DispSetSourceAddress(const DXGKARG_SETVIDPNSOURCEADDRESS *A);
 NTSTATUS DispSetVisibility(const DXGKARG_SETVIDPNSOURCEVISIBILITY *A);
+UINT     DispGetSourceRefreshHz(UINT SrcId);
 NTSTATUS DispSetPowerState(ULONG Uid, DEVICE_POWER_STATE Ps);
 NTSTATUS DispCommitVidPn(PDXGKRNL_INTERFACE Dxgk, const DXGKARG_COMMITVIDPN *A);
 UINT     DispGetCurrentRefreshHz(VOID);
 D3DDDI_ROTATION DispGetCurrentRotation(VOID);
 NTSTATUS DispEnumCofuncModality(PDXGKRNL_INTERFACE Dxgk, const DXGKARG_ENUMVIDPNCOFUNCMODALITY *A);
+NTSTATUS DispRecommendFunctionalVidPn(PDXGKRNL_INTERFACE Dxgk, const DXGKARG_RECOMMENDFUNCTIONALVIDPN *A);
+NTSTATUS DispRecommendVidPnTopology(PDXGKRNL_INTERFACE Dxgk, const DXGKARG_RECOMMENDVIDPNTOPOLOGY *A);
 NTSTATUS DispRecommendMonitorModes(const DXGKARG_RECOMMENDMONITORMODES *A);
 NTSTATUS DispQueryChildRelations(PDXGK_CHILD_DESCRIPTOR Rel, ULONG Size);
 NTSTATUS DispQueryChildStatus(PDXGK_CHILD_STATUS St);
@@ -387,3 +401,8 @@ NTSTATUS DispGetMultiPlaneOverlayCaps(DXGKARG_GETMULTIPLANEOVERLAYCAPS *A);
 NTSTATUS DispGetPostCompositionCaps(DXGKARG_GETPOSTCOMPOSITIONCAPS *A);
 NTSTATUS DispCheckMultiPlaneOverlaySupport3(DXGKARG_CHECKMULTIPLANEOVERLAYSUPPORT3 *A);
 NTSTATUS DispSetVidPnSourceAddressWithMultiPlaneOverlay3(DXGKARG_SETVIDPNSOURCEADDRESSWITHMULTIPLANEOVERLAY3 *A);
+BOOLEAN  DispNeedsContiguousScanout(SIZE_T AlignedSize, BOOLEAN ScanoutHint, BOOLEAN SeenHint, BOOLEAN IsCritical);
+BOOLEAN  DispMdssSmmuStage1Active(VOID);
+VOID     DispMdssUnmapIova(ULONG Iova);
+BOOLEAN  DispI2cHub2ReadReg(UCHAR Addr, UCHAR Reg, UCHAR *OutVal);
+BOOLEAN  DispI2cHub2WriteReg(UCHAR Addr, UCHAR Reg, UCHAR Val);

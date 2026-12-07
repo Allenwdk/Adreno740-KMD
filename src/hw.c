@@ -3532,11 +3532,11 @@ static VOID HwPreemptReconcileDirql(VOID)
         InterlockedCompareExchange(&g_PreemptState, 0, 0) == A740_PREEMPT_TRIGGERED) {
         ULONG cntl = KgslR32(REG_A7XX_CP_CONTEXT_SWITCH_CNTL);
         if ((cntl & A7XX_CP_CTX_SW_CNTL_STOP) == 0u) {
-            /* Clear the latched CP_SW IRQ bit BEFORE completing/retriggering so a stale
-             * CP_SW from this finished switch can never fire into the NEXT in-flight switch! */
-            KgslW32(0x0037u, A740_RBBM_INT_CP_SW);
-            DsbSy();
-            (void)KgslR32(0x0201u);
+            /* Match mainline a6xx_preempt.c: never clear RBBM_INT_CP_SW (0x0037) outside
+             * HwIsr while CP_SW is unmasked, or we de-assert level-triggered SPI 300 behind
+             * GIC-600's back and race into spurious status==0 ISRs. If CP_SW is already
+             * in-flight, HwIsr clears it and HwPreemptIrqDirql() safely ignores it once
+             * g_PreemptState transitions out of TRIGGERED. */
             HwPreemptIrqDirql();
             return;
         }
@@ -3722,14 +3722,10 @@ static VOID HwPreemptTriggerDirql(VOID)
     InterlockedExchange64(&g_PreemptTriggerQpc, KeQueryPerformanceCounter(NULL).QuadPart);
     InterlockedExchange(&g_PreemptState, A740_PREEMPT_TRIGGERED);
 
-    /* Clear any stale CP_SW IRQ status before arming CP_CONTEXT_SWITCH_CNTL so an older
-     * completed switch can never race HwPreemptIrqDirql() against this new switch. */
-    KgslW32(0x0037u, A740_RBBM_INT_CP_SW);
-    DsbSy();
-    (void)KgslR32(0x0201u);
-
     /* Clean ring-level preemption (LEVEL_RING | STOP): switches cleanly at CP_CONTEXT_SWITCH_YIELD
-     * boundaries without corrupting mid-bin GMEM/BV state (no NON_PRIV_SAVE_ADDR needed). */
+     * boundaries without corrupting mid-bin GMEM/BV state (no NON_PRIV_SAVE_ADDR needed).
+     * Never clear unmasked CP_SW (0x0037) outside HwIsr; HwPreemptIrqDirql() cleanly handles
+     * any raced CP_SW while STOP==1 && recErr==0 without poisoning g_PreemptState. */
     cntl = A7XX_CP_CTX_SW_CNTL_LEVEL_RING | A7XX_CP_CTX_SW_CNTL_STOP;
     HwFencedWriteDirql(REG_A7XX_CP_CONTEXT_SWITCH_CNTL, cntl, 2u);
 }
@@ -4511,12 +4507,9 @@ BOOLEAN HwWaitFence(ULONG Fence, ULONG TimeoutMs)
  *       polling_ms = 20, upthreshold = 28%, downdifferential = 10%,
  *       wake-boost floor = OPP4 (475 MHz) for 120 ms,
  *       inactive idle drop = 600 ms -> 124.8 MHz / bw=1 (ACV=0)
- *   - Thermal cooling: 8 independent gpuss-0..7-thermal zones (TSENS2 1..8),
- *     trip0 = 85000 mC (passive, hyst = 1000 mC), polling-delay-passive = 10 ms,
- *     exact Linux gov_step_wise.c state machine. */
-#define A740_GPU_TRIP0_MC             85000
-#define A740_GPU_TRIP0_HYST_MC        1000
-#define A740_THERMAL_NO_TARGET        (-1)
+ *   - Thermal cooling: gpuss-thermal sensors (TSENS2) aggregated into
+ *     A740GpuThermalStep (trip0=85C passive, trip1=90C hot, hyst=2C, 100 ms cadence,
+ *     0.5C ADC deadband — prevents 10 ms noise ratcheting straight to min OPP). */
 
 #ifdef ADRENO_TARGET_UKE
 static const ULONG     g_Sm8550GpuOppLvl[A740_ACTIVE_OPP_COUNT] = { 1u, 2u, 3u, 4u, 5u, 6u, 7u, 8u, 9u };
@@ -4540,25 +4533,18 @@ static const ULONGLONG g_Sm8550GpuOppHz[8]  = {
 #define A740_TSENS_REG_OFF(z) (0x00A0u + ((z) + 1u) * 4u)
 #endif
 
-typedef struct _A740_GPU_TZ {
-    LONG    PrevMc;
-    BOOLEAN Init;
-    BOOLEAN Trip0Active;
-    LONG    Target; /* -1 = THERMAL_NO_TARGET, 0..max = cooling state */
-} A740_GPU_TZ;
-
-static volatile LONG     g_DcvsOppIdx = (LONG)(A740_ACTIVE_OPP_COUNT - 1u); /* initial_freq = gpu->fast_rate */
-static ULONG             g_IdleSavedOppIdx = 0u;
-static volatile LONG     g_GpuInactive = 0;
-static ULONGLONG         g_DcvsLastBusy = 0;
-static LONGLONG          g_DcvsLastQpc = 0;
-static volatile LONGLONG g_LastSubmitQpc = 0;
-static ULONGLONG         g_BoostMinHz = 0;
-static LONGLONG          g_BoostEndQpc = 0;
-static ULONG             g_DcvsVotes = 0;
-static ULONG             g_IdleDrops = 0;
-static ULONG             g_GpuCoolState = 0; /* aggregated max across gpuss thermal zones */
-static A740_GPU_TZ       g_GpuTz[8];
+static volatile LONG          g_DcvsOppIdx = (LONG)(A740_ACTIVE_OPP_COUNT - 1u); /* initial_freq = gpu->fast_rate */
+static ULONG                  g_IdleSavedOppIdx = 0u;
+static volatile LONG          g_GpuInactive = 0;
+static ULONGLONG              g_DcvsLastBusy = 0;
+static LONGLONG               g_DcvsLastQpc = 0;
+static volatile LONGLONG      g_LastSubmitQpc = 0;
+static ULONGLONG              g_BoostMinHz = 0;
+static LONGLONG               g_BoostEndQpc = 0;
+static ULONG                  g_DcvsVotes = 0;
+static ULONG                  g_IdleDrops = 0;
+static ULONG                  g_GpuCoolState = 0; /* aggregated cooling state (0..7) */
+static A740_GPU_THERMAL_STATE g_GpuThermState;
 
 static VOID HwDcvsResetStateLocked(VOID)
 {
@@ -4573,12 +4559,7 @@ static VOID HwDcvsResetStateLocked(VOID)
     g_BoostMinHz = 0;
     g_BoostEndQpc = 0;
     g_GpuCoolState = 0;
-    for (ULONG z = 0u; z < 8u; z++) {
-        g_GpuTz[z].PrevMc = 0;
-        g_GpuTz[z].Init = FALSE;
-        g_GpuTz[z].Trip0Active = FALSE;
-        g_GpuTz[z].Target = A740_THERMAL_NO_TARGET;
-    }
+    A740GpuThermalReset(&g_GpuThermState);
 }
 
 static BOOLEAN HwDcvsSendVoteLocked(ULONG GpuLvl, ULONG BwLvl, ULONGLONG FreqHz, PCSTR Label)
@@ -4608,12 +4589,11 @@ static ULONG HwFreqToOppIdx(ULONGLONG DesiredHz, ULONG MaxAllowedOpp)
     return idx;
 }
 
-/* Mainline gpuss thermal zones + gov_step_wise.c */
+/* Mainline gpuss thermal zones (TSENS2) -> A740GpuThermalStep */
 static BOOLEAN HwUpdateGpuThermalLocked(PLONG OutPeakMc)
 {
     LONG peak = 20000;
-    ULONG maxCool = 0u;
-    BOOLEAN passiveActive = FALSE;
+    BOOLEAN anyValid = FALSE;
 
     if (g_Tsens2 == NULL) {
         if (OutPeakMc) *OutPeakMc = peak;
@@ -4622,65 +4602,31 @@ static BOOLEAN HwUpdateGpuThermalLocked(PLONG OutPeakMc)
 
     for (ULONG z = 0u; z < A740_TZ_COUNT; z++) {
         ULONG r = R32(g_Tsens2, A740_TSENS_REG_OFF(z));
-        LONG cur = 0;
-        BOOLEAN valid = FALSE;
         if ((r & (1u << 21)) != 0u) {
             ULONG f = r & 0x0FFFu;
             LONG deci = (f & 0x800u) ? ((LONG)f - 0x1000) : (LONG)f;
-            cur = deci * 100;
+            LONG cur = deci * 100;
             if (cur > -40000 && cur < 130000) {
-                valid = TRUE;
+                if (!anyValid || cur > peak) peak = cur;
+                anyValid = TRUE;
             }
-        }
-        if (!valid) continue;
-        if (cur > peak) peak = cur;
-
-        A740_GPU_TZ *tz = &g_GpuTz[z];
-        LONG prev = tz->Init ? tz->PrevMc : cur;
-        tz->PrevMc = cur;
-
-        /* Linux thermal_core.c hysteresis threshold: trip on >=85C, release on <84C */
-        if (!tz->Trip0Active) {
-            if (cur >= A740_GPU_TRIP0_MC) {
-                tz->Trip0Active = TRUE;
-            }
-        } else {
-            if (cur < (A740_GPU_TRIP0_MC - A740_GPU_TRIP0_HYST_MC)) {
-                tz->Trip0Active = FALSE;
-            }
-        }
-
-        /* Exact gov_step_wise.c get_target_state() */
-        LONG curState = (LONG)g_GpuCoolState;
-        LONG maxState = (LONG)(A740_ACTIVE_OPP_COUNT - 1u);
-        LONG trend = (cur > prev) ? 1 : ((cur < prev) ? -1 : 0);
-        if (!tz->Init) {
-            tz->Target = tz->Trip0Active ? ((curState + 1 > maxState) ? maxState : (curState + 1)) : A740_THERMAL_NO_TARGET;
-            tz->Init = TRUE;
-        } else if (tz->Trip0Active) {
-            if (trend > 0) {
-                tz->Target = (curState + 1 > maxState) ? maxState : (curState + 1);
-            } else if (trend < 0) {
-                LONG nextSt = curState - 1;
-                if (nextSt < 1) nextSt = 1;
-                if (nextSt > maxState) nextSt = maxState;
-                tz->Target = nextSt;
-            }
-        } else if (trend < 0) {
-            tz->Target = A740_THERMAL_NO_TARGET;
-        }
-
-        if (tz->Trip0Active || tz->Target > 0) {
-            passiveActive = TRUE;
-        }
-        if (tz->Target > (LONG)maxCool) {
-            maxCool = (ULONG)tz->Target;
         }
     }
 
-    g_GpuCoolState = maxCool;
+    if (!anyValid) {
+        if (OutPeakMc) *OutPeakMc = 20000;
+        return FALSE;
+    }
+
+    LARGE_INTEGER freq = { 0 }, now = KeQueryPerformanceCounter(&freq);
+    uint64_t nowMs = (freq.QuadPart > 0)
+        ? ((uint64_t)now.QuadPart * 1000ULL) / (uint64_t)freq.QuadPart
+        : 0ULL;
+    uint32_t cool = 0u;
+    int passive = A740GpuThermalStep(&g_GpuThermState, (int32_t)peak, nowMs, &cool);
+    g_GpuCoolState = (ULONG)cool;
     if (OutPeakMc) *OutPeakMc = peak;
-    return passiveActive;
+    return passive ? TRUE : FALSE;
 }
 
 /* Lock-free submit hook (mainline msm_devfreq_active() + msm_devfreq_boost(gpu, 2)):
@@ -4874,7 +4820,10 @@ static VOID HwDcvsThread(PVOID Ctx)
         KeReleaseMutex(&g_DcvsLock, FALSE);
 
         LARGE_INTEGER delay;
-        delay.QuadPart = -((LONGLONG)(passive ? A740_THERMAL_PASSIVE_POLL_MS : A740_DEVFREQ_POLL_MS) * 10000LL);
+        /* Always poll devfreq at A740_DEVFREQ_POLL_MS (20 ms); A740GpuThermalStep internally
+         * enforces A740_THERMAL_PASSIVE_POLL_MS (100 ms) so thermal inertia never slows devfreq. */
+        UNREFERENCED_PARAMETER(passive);
+        delay.QuadPart = -((LONGLONG)A740_DEVFREQ_POLL_MS * 10000LL);
         NTSTATUS wt = KeWaitForMultipleObjects(2, waits, WaitAny, Executive, KernelMode, FALSE, &delay, NULL);
         if (wt == STATUS_WAIT_0) {
             break;
@@ -5355,7 +5304,7 @@ NTSTATUS HwSubmitPrioEx(ULONG Prio, A740_AS *As, const ULONGLONG *IbIova, const 
     ULONGLONG logBusy = doLog ? HwReadGpuBusyCycles() : 0ULL;
     UINT logFState = doLog ? HwCurrentFState() : 0u;
     ULONG logIntSt = doLog ? KgslR32(0x0201u) : 0u;
-    USHORT logAsid = g_ActiveAsid;
+    USHORT logAsid = (targetAs != NULL) ? targetAs->Asid : g_ActiveAsid;
     static ULONG s_SwitchLog = 0;
     BOOLEAN logSwitch = (smmuDw > 0u && ++s_SwitchLog <= 16u);
     ULONGLONG logTtbr0 = targetAs ? targetAs->L1Pa : 0ULL;
@@ -5365,6 +5314,7 @@ NTSTATUS HwSubmitPrioEx(ULONG Prio, A740_AS *As, const ULONGLONG *IbIova, const 
         LogPrint("hw: restored RBBM_INT_0_MASK (was 0x%08x) at seq=%u\n", fc.PrevMask, seq);
     }
     if (fc.UnstuckIrq) {
+        HwWakeFenceWaiters(FALSE);
         static ULONG s_UnstuckLogs = 0;
         if (++s_UnstuckLogs <= 16u || (s_UnstuckLogs % 64u) == 0u) {
             ULONG gEn = 0, gP = 0, gA = 0, mEn = 0, mP = 0, mA = 0;
@@ -5588,12 +5538,51 @@ PMDL TgAllocPhysicalMdl(SIZE_T Size)
     PPFN_NUMBER pfns;
     SIZE_T pages = Size / PAGE_SIZE;
 
-    lo.QuadPart = 0;
+    /* Prefer >4 GiB RAM for scattered GPU BOs so <4 GiB physical memory stays unfragmented
+     * for DPU9 32-bit zero-copy scanout primaries (3K internal + 4K external DP). */
+    lo.QuadPart = 0x100000000LL;
     hi.QuadPart = A740_SMMU_PA_LIMIT;
     skip.QuadPart = 0;
     mdl = MmAllocatePagesForMdlEx(lo, hi, skip, Size, MmCached, MM_ALLOCATE_FULLY_REQUIRED);
-    if (mdl == NULL) return NULL;
+    if (mdl == NULL) {
+        lo.QuadPart = 0;
+        mdl = MmAllocatePagesForMdlEx(lo, hi, skip, Size, MmCached, MM_ALLOCATE_FULLY_REQUIRED);
+        if (mdl == NULL) return NULL;
+    }
 
+    pfns = MmGetMdlPfnArray(mdl);
+    for (SIZE_T i = 0; i < pages; i++) {
+        if ((ULONGLONG)pfns[i] >= (1ULL << 24)) {
+            MmFreePagesFromMdl(mdl);
+            ExFreePool(mdl);
+            return NULL;
+        }
+    }
+    return mdl;
+}
+
+PMDL TgAllocScatteredWcMdl(SIZE_T Size)
+{
+    PHYSICAL_ADDRESS lo, hi, skip;
+    PMDL mdl;
+    PPFN_NUMBER pfns;
+    SIZE_T pages = Size / PAGE_SIZE;
+
+    if (Size == 0 || (Size & (PAGE_SIZE - 1u)) != 0 || Size > (64ULL * 1024ULL * 1024ULL)) {
+        return NULL;
+    }
+    /* Allocate scattered 4KB MmWriteCombined pages anywhere in 8..16 GB RAM (prefer >4 GiB):
+     * ZERO contiguous physical RAM required -> NEVER fails on hot-plug or fragmented RAM,
+     * and maps coherently into both GPU SMMU (NC) and MDSS SMMU Stage-1 (NC) with 0 cache flushes! */
+    lo.QuadPart = 0x100000000LL;
+    hi.QuadPart = A740_SMMU_PA_LIMIT;
+    skip.QuadPart = 0;
+    mdl = MmAllocatePagesForMdlEx(lo, hi, skip, Size, MmWriteCombined, MM_ALLOCATE_FULLY_REQUIRED);
+    if (mdl == NULL) {
+        lo.QuadPart = 0;
+        mdl = MmAllocatePagesForMdlEx(lo, hi, skip, Size, MmWriteCombined, MM_ALLOCATE_FULLY_REQUIRED);
+        if (mdl == NULL) return NULL;
+    }
     pfns = MmGetMdlPfnArray(mdl);
     for (SIZE_T i = 0; i < pages; i++) {
         if ((ULONGLONG)pfns[i] >= (1ULL << 24)) {
@@ -5613,10 +5602,15 @@ VOID TgFreePhysicalMdl(PMDL Mdl, PVOID KernelVa)
     ExFreePool(Mdl);
 }
 
+VOID TgContigPoolCleanup(VOID)
+{
+    /* No static contiguous pool needed when MDSS SMMU Stage-1 scatter IOVA is active (0 bytes overhead!) */
+}
+
 PMDL TgAllocContiguousMdl(SIZE_T Size, PVOID *KernelVa)
 {
     PHYSICAL_ADDRESS lo, hi, bound;
-    PVOID kva;
+    PVOID kva = NULL;
     PMDL mdl;
     PPFN_NUMBER pfns;
 
@@ -5641,7 +5635,7 @@ PMDL TgAllocContiguousMdl(SIZE_T Size, PVOID *KernelVa)
         return NULL;
     }
     RtlZeroMemory(kva, Size);
-    *KernelVa = kva;
+    if (KernelVa != NULL) *KernelVa = kva;
     return mdl;
 }
 

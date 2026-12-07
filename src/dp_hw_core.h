@@ -127,16 +127,26 @@
 #define DP_PHY_TXn_MUX_EN                       0x020U
 
 /* SM8550 DPU 9.0 DP Pipeline Offsets (relative to MDP_BASE_PA = 0x0AE01000, dpu_9_0_sm8550.h) */
+#define DPU9_MAX_MIXER_WIDTH                    2560U
 #define DPU9_MDP_DISP_INTF_SEL                  0x00004U
 #define DPU9_MDP_PPB_FIFO_SIZE                  0x00354U
 #define DPU9_MDP_DP_PHY_INTF_SEL                0x00460U
 #define DPU9_SSPP_VIG2_OFFSET                   0x08000U
+#define DPU9_SSPP_VIG3_OFFSET                   0x0A000U
 #define DPU9_SSPP_DMA0_OFFSET                   0x24000U
 #define DPU9_CTL2_OFFSET                        0x17000U
 #define DPU9_INTF0_OFFSET                       0x34000U
 #define DPU9_LM2_OFFSET                         0x46000U
+#define DPU9_LM3_OFFSET                         0x47000U
 #define DPU9_MERGE_3D1_OFFSET                   0x4F000U
+#define DPU9_MERGE_3D_1_OFFSET                  0x4F000U
 #define DPU9_PP2_OFFSET                         0x6B000U
+#define DPU9_PP3_OFFSET                         0x6C000U
+
+/* DPU 9.0 MERGE_3D register offsets (dpu_hw_merge3d.c) */
+#define DPU9_MERGE_3D_MUX                       0x000U
+#define DPU9_MERGE_3D_MODE                      0x004U
+#define DPU9_MERGE_3D_MODE_H_ROW_INT            0x00000003U /* BIT(0) | ((BLEND_3D_H_ROW_INT - 1) << 1) */
 
 #define DPU10_PA_VBIF_RT                        0x0AEB0000ULL
 #define DPU10_SZ_VBIF_RT                        0x00002008U
@@ -168,17 +178,26 @@
 #define DPU9_INTF_FRAME_LINE_COUNT_EN           0x0A8U
 #define DPU9_INTF_FRAME_COUNT                   0x0ACU
 #define DPU9_INTF_LINE_COUNT                    0x0B0U
+#define DPU9_INTF_PROG_FETCH_START              0x170U
 #define DPU9_INTF_MUX                           0x25CU
+#define DPU9_INTF_STATUS                        0x26CU
 
 /* DPU 9.0 CTL register offsets (dpu_hw_ctl.c) */
 #define DPU9_CTL_LAYER_LM2                      0x008U
+#define DPU9_CTL_LAYER_LM3                      0x00CU
 #define DPU9_CTL_LAYER_EXT_LM2                  0x048U
+#define DPU9_CTL_LAYER_EXT_LM3                  0x04CU
 #define DPU9_CTL_LAYER_EXT2_LM2                 0x078U
+#define DPU9_CTL_LAYER_EXT2_LM3                 0x07CU
 #define DPU9_CTL_LAYER_EXT3_LM2                 0x0A8U
+#define DPU9_CTL_LAYER_EXT3_LM3                 0x0ACU
 #define DPU9_CTL_LAYER_EXT4_LM2                 0x0C0U
+#define DPU9_CTL_LAYER_EXT4_LM3                 0x0C4U
 #define DPU9_CTL_TOP                            0x014U
 #define DPU9_CTL_FLUSH                          0x018U
 #define DPU9_CTL_START                          0x01CU
+#define DPU9_CTL_SW_RESET                       0x030U
+#define DPU9_CTL_MERGE_3D_ACTIVE                0x0E4U
 #define DPU9_CTL_INTF_ACTIVE                    0x0F4U
 #define DPU9_CTL_FETCH_PIPE_ACTIVE              0x0FCU
 #define DPU9_CTL_MERGE_3D_FLUSH                 0x100U
@@ -205,7 +224,25 @@
 #define DPU9_SSPP_SRC_FORMAT                    0x030U
 #define DPU9_SSPP_SRC_UNPACK_PATTERN            0x034U
 #define DPU9_SSPP_SRC_OP_MODE                   0x038U
+#define DPU9_SSPP_DANGER_LUT                    0x060U
+#define DPU9_SSPP_SAFE_LUT                      0x064U
+#define DPU9_SSPP_QOS_CTRL                      0x06CU
+#define DPU9_SSPP_CREQ_LUT_0                    0x074U
+#define DPU9_SSPP_CREQ_LUT_1                    0x078U
+#define DPU9_SSPP_DECIMATION_CONFIG             0x0B4U
+#define DPU9_SSPP_SW_PIX_EXT_C0_LR              0x100U
+#define DPU9_SSPP_SW_PIX_EXT_C0_TB              0x104U
+#define DPU9_SSPP_SW_PIX_EXT_C0_REQ_PIXELS      0x108U
+#define DPU9_SSPP_SW_PIX_EXT_C1C2_LR            0x110U
+#define DPU9_SSPP_SW_PIX_EXT_C1C2_TB            0x114U
+#define DPU9_SSPP_SW_PIX_EXT_C1C2_REQ_PIXELS    0x118U
+#define DPU9_SSPP_SW_PIX_EXT_C3_LR              0x120U
+#define DPU9_SSPP_SW_PIX_EXT_C3_TB              0x124U
+#define DPU9_SSPP_SW_PIX_EXT_C3_REQ_PIXELS      0x128U
+#define DPU9_SSPP_CDP_CNTL                      0x134U
 #define DPU9_SSPP_MULTIRECT_OPMODE              0x170U
+#define DPU9_SSPP_VIG_QSEED_OP_MODE             0xA00U
+#define DPU9_SSPP_VIG_CSC10_OP_MODE             0x1A00U
 
 /* Linear XRGB8888 (Windows D3DDDIFMT_X8R8G8B8 -> B,G,R,X) SSPP format constants */
 #define DPU9_FMT_XRGB8888                       0x000236FFU
@@ -308,8 +345,28 @@ int a740_dp_ctrl_on_stream(const A740_DP_HW_IO *io, A740_DP_STATE *st,
                            const A740_DP_TIMING *timing);
 void a740_dp_ctrl_teardown(const A740_DP_HW_IO *io, A740_DP_STATE *st);
 
-/* 5. SM8550 DPU 9.0 INTF_0 Pipeline (VIG2 -> LM2 -> PINGPONG_2 -> INTF_0 -> CTL_2) */
+/* 5. SM8550 DPU 9.0 INTF_0 Pipeline (VIG2[+VIG3] -> LM2[+LM3] -> PP2[+PP3] -> [MERGE_3D_1] -> INTF_0 -> CTL_2)
+ * Split into dual-LM whenever width > max_mixer_width (2560) OR pixel clock > 360 MHz
+ * (e.g. 1920x1080@240Hz = 594 MHz or 2560x1440@144Hz = 583 MHz exceeds single-pipe MDP_CLK!). */
+static inline int a740_dpu9_dp_needs_dual_lm(const A740_DP_TIMING *timing)
+{
+#ifdef ADRENO_TARGET_UKE
+    /* SM7675 DPU 10.1 uses single-LM DMA0 + wide-bus DP pipeline. */
+    (void)timing;
+    return 0;
+#else
+    if (!timing || timing->h_active == 0U || (timing->h_active & 1U) != 0U) {
+        return 0;
+    }
+    return (timing->h_active > DPU9_MAX_MIXER_WIDTH || timing->pixel_clk_khz > 360000U) ? 1 : 0;
+#endif
+}
+
 int a740_dpu9_dp_setup_pipeline(const A740_DP_HW_IO *io, const A740_DP_TIMING *timing,
                                 uint32_t fb_pa_32, uint32_t stride_bytes);
 void a740_dpu9_dp_flip(const A740_DP_HW_IO *io, uint32_t fb_pa_32, uint32_t stride_bytes);
+void a740_dpu9_dp_flip_ex(const A740_DP_HW_IO *io, uint32_t fb_pa_32, uint32_t stride_bytes,
+                          uint32_t active_width);
+void a740_dpu9_dp_flip_dual(const A740_DP_HW_IO *io, uint32_t fb_pa_32, uint32_t stride_bytes,
+                            uint32_t active_width, int dual_lm);
 void a740_dpu9_dp_disable(const A740_DP_HW_IO *io);
