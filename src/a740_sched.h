@@ -277,8 +277,8 @@ int  A740PreemptIsHwAlreadyOnNextRing(uint64_t hw_rbase,
                                       uint32_t ring_mask);
 
 /* Pick target GICD_IROUTER affinity when self-healing a wedged SM8550 GIC-600 SPI:
- * route back to boot CPU0 (0) if currently non-zero, or bounce to current live PE MPIDR
- * (Aff3..Aff0) if already routed to CPU0 and still wedged. */
+ * always anchor to boot CPU0 (MPIDR=0, never parked on SM8550 Windows ARM64 and matches
+ * Windows HAL's static GSIV 0x14C interrupt affinity). */
 uint64_t A740GicPickHealRouter(uint64_t cur_router, uint64_t cur_mpidr);
 
 /* Map PoFx F-State (0..2) to GMU DCVS OPP level (9=680MHz, 5=401MHz, 1=124.8MHz) */

@@ -987,9 +987,7 @@ int A740GpuThermalStep(A740_GPU_THERMAL_STATE *st, int32_t peak_mc,
 
 uint64_t A740GicPickHealRouter(uint64_t cur_router, uint64_t cur_mpidr)
 {
-    uint64_t aff = cur_mpidr & 0x000000FF00FFFFFFULL;
-    if (cur_router == 0ULL) {
-        return aff;
-    }
+    (void)cur_router;
+    (void)cur_mpidr;
     return 0ULL;
 }
