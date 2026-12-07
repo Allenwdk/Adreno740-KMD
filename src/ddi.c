@@ -21,6 +21,22 @@ static PPFN_NUMBER g_Gart = NULL;
 static KMUTEX g_GartLock;
 static BOOLEAN g_GartLockInit = FALSE;
 
+static __inline BOOLEAN FenceIsNewer(ULONG Fence, ULONG LastFence)
+{
+    return (BOOLEAN)(Fence != 0u && ((LONG)(Fence - LastFence) > 0));
+}
+
+static BOOLEAN AdvanceFenceRoutine(PVOID Ctx)
+{
+    NOTIFY_CTX *n = (NOTIFY_CTX *)Ctx;
+    ULONG node = (n->NodeOrdinal < A740_NUM_NODES) ? n->NodeOrdinal : 0u;
+
+    if (FenceIsNewer(n->Fence, n->Adapter->LastCompletedFence[node])) {
+        n->Adapter->LastCompletedFence[node] = n->Fence;
+    }
+    return TRUE;
+}
+
 static BOOLEAN NotifyRoutine(PVOID Ctx)
 {
     NOTIFY_CTX *n = (NOTIFY_CTX *)Ctx;
@@ -39,6 +55,11 @@ static BOOLEAN NotifyRoutine(PVOID Ctx)
         return TRUE;
     }
     if (n->Fence != 0u) {
+        if (!FenceIsNewer(n->Fence, n->Adapter->LastCompletedFence[node])) {
+            /* Never report a duplicate or older SubmissionFenceId to dxgmms2
+             * (doing so triggers BugCheck 0x119(1, INVALID_FENCE_ID_REPORTED)). */
+            return FALSE;
+        }
         d.InterruptType = DXGK_INTERRUPT_DMA_COMPLETED;
         d.DmaCompleted.SubmissionFenceId = n->Fence;
         d.DmaCompleted.NodeOrdinal = node;
@@ -50,12 +71,28 @@ static BOOLEAN NotifyRoutine(PVOID Ctx)
     return TRUE;
 }
 
+static VOID AdvanceAbortedFence(A740_ADAPTER *A, ULONG NodeOrdinal, ULONG AbortedFence)
+{
+    NOTIFY_CTX n;
+    BOOLEAN ret = FALSE;
+
+    if (A == NULL || AbortedFence == 0u || A->Dxgk.DxgkCbSynchronizeExecution == NULL) {
+        return;
+    }
+    n.Adapter = A;
+    n.NodeOrdinal = (NodeOrdinal < A740_NUM_NODES) ? NodeOrdinal : 0u;
+    n.Fence = AbortedFence;
+    n.IsPreempt = FALSE;
+    (void)A->Dxgk.DxgkCbSynchronizeExecution(A->Dxgk.DeviceHandle, AdvanceFenceRoutine, &n, 0, &ret);
+}
+
 static VOID CompleteFenceEx(A740_ADAPTER *A, ULONG NodeOrdinal, ULONG Fence, BOOLEAN IsPreempt)
 {
     NOTIFY_CTX n;
     BOOLEAN ret = FALSE;
     NTSTATUS st;
     static volatile LONG errLog = 0;
+    static volatile LONG dupLog = 0;
 
     n.Adapter = A;
     n.NodeOrdinal = (NodeOrdinal < A740_NUM_NODES) ? NodeOrdinal : 0u;
@@ -66,6 +103,11 @@ static VOID CompleteFenceEx(A740_ADAPTER *A, ULONG NodeOrdinal, ULONG Fence, BOO
         InterlockedIncrement(&errLog) <= 10) {
         LogPrint("CompleteFence n=%u f=%u (preempt=%u): SynchronizeExecution -> %08x ret=%u\n",
                  n.NodeOrdinal, Fence, IsPreempt ? 1u : 0u, st, ret);
+    } else if (NT_SUCCESS(st) && !ret && !IsPreempt && Fence != 0u &&
+               KeGetCurrentIrql() == PASSIVE_LEVEL &&
+               InterlockedIncrement(&dupLog) <= 16) {
+        LogPrint("CompleteFence: suppressed non-monotonic fence n=%u f=0x%x last=0x%x\n",
+                 n.NodeOrdinal, Fence, A->LastCompletedFence[n.NodeOrdinal]);
     }
 }
 
@@ -1448,6 +1490,7 @@ static NTSTATUS APIENTRY TgPreemptCommand(const HANDLE hAdapter, const DXGKARG_P
     ULONG node = (A->NodeOrdinal < A740_NUM_NODES) ? A->NodeOrdinal : 0u;
 
     if (!NT_SUCCESS(EngPreemptNode(node, A->PreemptionFenceId))) {
+        EngPurgeNode(node);
         PreemptFence(a, node, A->PreemptionFenceId);
     }
     return STATUS_SUCCESS;
@@ -1837,9 +1880,15 @@ static NTSTATUS APIENTRY TgSubmitCommandVirtual(const HANDLE hAdapter, const DXG
 
 static NTSTATUS APIENTRY TgResetFromTimeout(const HANDLE hAdapter)
 {
-    UNREFERENCED_PARAMETER(hAdapter);
+    A740_ADAPTER *a = (A740_ADAPTER *)hAdapter;
     LogPrint("TDR: ResetFromTimeout invoked (wedged=%u done=%u last=%u)\n",
              HwWedged() ? 1u : 0u, HwCompletedFence(), HwLastSubmittedFence());
+    EngPurgeNode(A740_NUM_NODES);
+    if (a != NULL) {
+        for (ULONG node = 0; node < A740_NUM_NODES; node++) {
+            AdvanceAbortedFence(a, node, a->LastSubmittedFence[node]);
+        }
+    }
     if (HwReady() || HwWedged()) {
         (void)HwRecover();
     }
@@ -2041,12 +2090,16 @@ static NTSTATUS APIENTRY TgResetEngine(const HANDLE hAdapter, DXGKARG_RESETENGIN
 {
     A740_ADAPTER *a = (A740_ADAPTER *)hAdapter;
     ULONG node = (A != NULL && A->NodeOrdinal < A740_NUM_NODES) ? A->NodeOrdinal : 0u;
-    LogPrint("TDR: ResetEngine node=%u wedged=%u done=%u\n", node, HwWedged() ? 1u : 0u, HwCompletedFence());
+    ULONG aborted = (a != NULL) ? a->LastSubmittedFence[node] : 0u;
+    LogPrint("TDR: ResetEngine node=%u wedged=%u done=%u aborted=0x%x\n",
+             node, HwWedged() ? 1u : 0u, HwCompletedFence(), aborted);
+    EngPurgeNode(node);
+    AdvanceAbortedFence(a, node, aborted);
     if (HwWedged() && KeGetCurrentIrql() == PASSIVE_LEVEL) {
         (void)HwRecover();
     }
     if (A != NULL) {
-        A->LastAbortedFenceId = (a != NULL) ? a->LastSubmittedFence[node] : 0u;
+        A->LastAbortedFenceId = aborted;
     }
     LogFlush();
     return STATUS_SUCCESS;

@@ -331,6 +331,7 @@ VOID     EngStop(VOID);
 NTSTATUS EngSubmit(const VOID *Cmds, ULONG Bytes, ULONG Fence, BOOLEAN IsPaging);
 NTSTATUS EngSubmitNodePrio(ULONG NodeOrdinal, const VOID *Cmds, ULONG Bytes, ULONG Fence, BOOLEAN IsPaging, ULONG Prio);
 NTSTATUS EngPreemptNode(ULONG NodeOrdinal, ULONG PreemptFence);
+VOID     EngPurgeNode(ULONG NodeOrdinal);
 VOID     EngKickScanout(VOID);
 VOID     EngNotifyFState(UINT FState);
 
