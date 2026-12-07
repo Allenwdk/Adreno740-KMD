@@ -180,9 +180,20 @@ static ULONG g_RingSubmittedFence[A740_NR_RINGS];
 static ULONGLONG g_RingTtbr0Pa[A740_NR_RINGS];
 static USHORT g_RingAsid[A740_NR_RINGS];
 static ULONG g_RingCtxSeqno[A740_NR_RINGS];
-static UCHAR g_FenceToRing[1024]; /* Recent global fence -> ring index (0..3) */
+static ULONG g_RingLastPreemptGen[A740_NR_RINGS];
+#define A740_FENCE_RING_SLOTS 4096u
+#define A740_FENCE_RING_MASK  (A740_FENCE_RING_SLOTS - 1u)
+typedef struct _A740_FENCE_RING_ENTRY {
+    volatile ULONG Fence;
+    volatile UCHAR Ring;
+} A740_FENCE_RING_ENTRY;
+static A740_FENCE_RING_ENTRY g_FenceRingTab[A740_FENCE_RING_SLOTS]; /* Tagged global fence -> ring index (0..3) */
 static volatile ULONG g_CurRing = 0u;
 static volatile ULONG g_NextRing = 0u;
+static volatile ULONG g_CurRingEntryRptr = 0u;
+static volatile ULONG g_CurRingEntryDone = 0u;
+static volatile ULONG g_CurRingEntryMinDw = A740_PREEMPT_MIN_DW_SMMU;
+static volatile BOOLEAN g_CurRingNeedProgress = FALSE;
 static volatile LONG g_PreemptState = A740_PREEMPT_NONE;
 static volatile LONGLONG g_PreemptTriggerQpc = 0;
 static volatile LONG g_PreemptCount = 0;
@@ -293,6 +304,7 @@ struct _A740_AS {
     UCHAR                Reserved0;
     ULONG                CtxSeqno;
     volatile ULONG       LastSubmitFence;
+    volatile ULONG       LastRingFence[A740_NR_RINGS];
     PVOID                ProcessTag;
     KMUTEX               Lock;
     volatile ULONGLONG  *L1Va;
@@ -1264,6 +1276,9 @@ A740_AS *HwAsCreate(USHORT Asid, ULONG CtxSeqno)
     as->OwnsAsid = FALSE;
     as->CtxSeqno = CtxSeqno;
     as->LastSubmitFence = 0u;
+    for (ULONG r = 0; r < A740_NR_RINGS; r++) {
+        as->LastRingFence[r] = 0u;
+    }
     as->ProcessTag = NULL;
     KeInitializeMutex(&as->Lock, 0);
     as->L1Va = (volatile ULONGLONG *)AllocContig36Cached(PAGE_SIZE, &as->L1Pa);
@@ -1308,10 +1323,44 @@ VOID HwAsRelease(A740_AS *As)
     if (InterlockedDecrement(&As->Refs) == 0) {
         USHORT asid = As->Asid;
         BOOLEAN ownsAsid = As->OwnsAsid;
-        ULONG lastFence = As->LastSubmitFence;
-        if (g_HwReady && lastFence != 0u && KeGetCurrentIrql() == PASSIVE_LEVEL &&
-            !HwIsFenceDonePublic(lastFence)) {
-            (void)HwWaitFence(lastFence, 2000u);
+        ULONGLONG l1Pa = As->L1Pa;
+        if (g_HwReady && KeGetCurrentIrql() == PASSIVE_LEVEL) {
+            for (ULONG r = 0; r < A740_NR_RINGS; r++) {
+                ULONG rf = As->LastRingFence[r];
+                if (rf != 0u && !HwIsFenceDonePublic(rf)) {
+                    (void)HwWaitFence(rf, 2000u);
+                }
+            }
+            ULONG lastFence = As->LastSubmitFence;
+            if (lastFence != 0u && !HwIsFenceDonePublic(lastFence)) {
+                (void)HwWaitFence(lastFence, 2000u);
+            }
+            /* Scrub any ring whose cached TTBR0/memptrs still references this dying AS
+             * so a subsequent preemption can never load a freed L1 page table PA! */
+            if (g_DefaultAs != NULL && As != g_DefaultAs) {
+                KeWaitForSingleObject(&g_HwLock, Executive, KernelMode, FALSE, NULL);
+                if (g_HwReady && g_DefaultAs != NULL && g_MemptrsVa != NULL) {
+                    ULONGLONG defTtbr0 = g_DefaultAs->L1Pa | ((ULONGLONG)g_DefaultAs->Asid << 48);
+                    for (ULONG r = 0; r < A740_NR_RINGS; r++) {
+                        ULONGLONG memTtbr0 = ((ULONGLONG)g_MemptrsVa[MEMPTRS_RING(r) + MEMPTRS_OFF_TTBR0_LO + 1u] << 32) |
+                                             (ULONGLONG)g_MemptrsVa[MEMPTRS_RING(r) + MEMPTRS_OFF_TTBR0_LO];
+                        ULONGLONG memPa = memTtbr0 & 0x0000FFFFFFFFFFFFULL;
+                        USHORT memAsid = (USHORT)(memTtbr0 >> 48);
+                        if (g_RingTtbr0Pa[r] == l1Pa || g_RingAsid[r] == asid ||
+                            memPa == l1Pa || memAsid == asid) {
+                            g_RingTtbr0Pa[r] = g_DefaultAs->L1Pa;
+                            g_RingAsid[r] = g_DefaultAs->Asid;
+                            g_RingCtxSeqno[r] = 0u;
+                            g_RingLastPreemptGen[r] = 0xFFFFFFFFu;
+                            g_MemptrsVa[MEMPTRS_RING(r) + MEMPTRS_OFF_TTBR0_LO]      = (ULONG)(defTtbr0 & 0xFFFFFFFFULL);
+                            g_MemptrsVa[MEMPTRS_RING(r) + MEMPTRS_OFF_TTBR0_LO + 1u] = (ULONG)(defTtbr0 >> 32);
+                            g_MemptrsVa[MEMPTRS_RING(r) + MEMPTRS_OFF_TTBR0_LO + 2u] = 0u;
+                        }
+                    }
+                    DmbSy();
+                }
+                KeReleaseMutex(&g_HwLock, FALSE);
+            }
         }
         /* Ensure SMMU TLB drops all entries tagged with this ASID before freeing page tables */
         Cb0TlbInvalidateAsid(asid);
@@ -2024,13 +2073,18 @@ static BOOLEAN ProgramA740AndStartCpLocked(PUCHAR fwBuf)
         g_RingTtbr0Pa[r] = (g_DefaultAs != NULL) ? g_DefaultAs->L1Pa : 0ULL;
         g_RingAsid[r] = (g_DefaultAs != NULL) ? g_DefaultAs->Asid : A740_ASID_KERNEL_CB0;
         g_RingCtxSeqno[r] = 0u;
+        g_RingLastPreemptGen[r] = 0u;
         g_MemptrsVa[MEMPTRS_RING(r) + MEMPTRS_OFF_TTBR0_LO]      = (ULONG)(initDefTtbr0 & 0xFFFFFFFFULL);
         g_MemptrsVa[MEMPTRS_RING(r) + MEMPTRS_OFF_TTBR0_LO + 1u] = (ULONG)(initDefTtbr0 >> 32);
         g_MemptrsVa[MEMPTRS_RING(r) + MEMPTRS_OFF_TTBR0_LO + 2u] = 0u;
     }
-    RtlZeroMemory(g_FenceToRing, sizeof(g_FenceToRing));
+    RtlZeroMemory(g_FenceRingTab, sizeof(g_FenceRingTab));
     g_CurRing = 0u;
     g_NextRing = 0u;
+    g_CurRingEntryRptr = 0u;
+    g_CurRingEntryDone = 0u;
+    g_CurRingEntryMinDw = A740_PREEMPT_MIN_DW_SMMU;
+    g_CurRingNeedProgress = FALSE;
     InterlockedExchange(&g_PreemptState, A740_PREEMPT_NONE);
     /* Exact mainline a7xx_patch_pwrup_reglist() (a6xx_gpu.c:809-879):
      * ifpc_list_len=0, preemption_list_len=16, dynamic_list_len=2 (GRAS_NC_MODE_CNTL 0x8602 for BR & BV). */
@@ -3285,9 +3339,6 @@ static BOOLEAN HwKickYieldSyncCb(PVOID Context)
         return TRUE;
     }
     g_RingWptr[kc->Ring] = kc->NewWptr;
-    if (g_PreemptRecVa[kc->Ring] != NULL) {
-        g_PreemptRecVa[kc->Ring]->wptr = kc->NewWptr;
-    }
     DmbSy();
     /* Re-arm STOP with a fresh 0->1 edge before bumping RB_WPTR so SQE wakes into
      * SYNC|BOTH + IB1LIST_END(0x0E) + CP_CONTEXT_SWITCH_YIELD cleanly. */
@@ -3395,6 +3446,28 @@ static VOID HwPreemptTriggerDirql(VOID)
         return;
     }
 
+    /* Prevent 0-dword back-to-back A->B->A preemption before freshly restored g_CurRing
+     * has executed CP_SET_PSEUDO_REG (which arms SQE's NON_SECURE_SAVE_ADDR for g_CurRing).
+     * Without this guard, triggering 2->0 immediately after 0->2 (with RING[2] still at 0 dwords)
+     * caused SQE to switch RB to RING[0] while leaving CB0_TTBR0 on RING[2] and STOP=1! */
+    if (g_CurRingNeedProgress) {
+        ULONG curRptr = KgslR32(0x0806u) & KGSL_RING_MASK;
+        ULONG curWptr = KgslR32(0x0807u) & KGSL_RING_MASK;
+        ULONG curDone = g_MemptrsVa[MEMPTRS_RING(g_CurRing) + MEMPTRS_OFF_FENCE_BR];
+        if (!A740PreemptCanSwitchCurRing(1, g_CurRingEntryRptr, g_CurRingEntryDone,
+                                         curRptr, curWptr, curDone,
+                                         g_CurRingEntryMinDw, KGSL_RING_MASK)) {
+            if (g_RingRestoreWptr[g_CurRing]) {
+                HwFencedWriteDirql(0x0807u, g_RingWptr[g_CurRing], 1u);
+                g_RingRestoreWptr[g_CurRing] = FALSE;
+            }
+            InterlockedExchange(&g_PreemptState, A740_PREEMPT_NONE);
+            HwArmFenceIrqDirql();
+            return;
+        }
+        g_CurRingNeedProgress = FALSE;
+    }
+
     sinfo = (A740_CP_SMMU_INFO *)((PUCHAR)g_PreemptSmmuVa + (SIZE_T)next * PAGE_SIZE);
     rec = g_PreemptRecVa[next];
     if (rec == NULL) {
@@ -3470,6 +3543,21 @@ static VOID HwPreemptIrqDirql(VOID)
 
     g_CurRing = g_NextRing;
     InterlockedIncrement(&g_PreemptCount);
+    {
+        ULONG entryRptr = (g_CurRing < A740_NR_RINGS && g_PreemptRecVa[g_CurRing] != NULL)
+                          ? (g_PreemptRecVa[g_CurRing]->rptr & KGSL_RING_MASK)
+                          : (KgslR32(0x0806u) & KGSL_RING_MASK);
+        ULONG entryMinDw = A740_PREEMPT_MIN_DW_SMMU;
+        if (g_CurRing < A740_NR_RINGS && g_RingVa[g_CurRing] != NULL &&
+            g_RingVa[g_CurRing][(entryRptr + 2u) & KGSL_RING_MASK] == Pm4Type7(A740_CP_SET_PSEUDO_REG, 12u)) {
+            entryMinDw = A740_PREEMPT_MIN_DW_PLAIN;
+        }
+        g_CurRingEntryRptr = entryRptr;
+        g_CurRingEntryDone = (g_MemptrsVa != NULL && g_CurRing < A740_NR_RINGS)
+                             ? g_MemptrsVa[MEMPTRS_RING(g_CurRing) + MEMPTRS_OFF_FENCE_BR] : 0u;
+        g_CurRingEntryMinDw = entryMinDw;
+        g_CurRingNeedProgress = TRUE;
+    }
     if (g_RingRestoreWptr[g_CurRing]) {
         HwFencedWriteDirql(0x0807u, g_RingWptr[g_CurRing], 1u);
         g_RingRestoreWptr[g_CurRing] = FALSE;
@@ -3477,7 +3565,8 @@ static VOID HwPreemptIrqDirql(VOID)
     InterlockedExchange(&g_PreemptState, A740_PREEMPT_NONE);
     HwPreemptKeepaliveDirql(FALSE);
 
-    /* Retrigger if an even higher-priority ring became runnable while switch was in flight */
+    /* Retrigger if an even higher-priority ring became runnable while switch was in flight
+     * (g_CurRingNeedProgress ensures freshly restored g_CurRing runs past CP_SET_PSEUDO_REG first). */
     HwPreemptTriggerDirql();
 }
 
@@ -3610,17 +3699,18 @@ static BOOLEAN HwIsFenceDone(ULONG Fence)
     if (g_ActiveRings <= 1u) {
         return (LONG)(g_MemptrsVa[MEMPTRS_RING(0u) + MEMPTRS_OFF_FENCE_BR] - Fence) >= 0;
     }
-    /* Check exact owning ring first (fast path: DWM ring 0 unblocks even if game ring 2 is busy!) */
-    r = g_FenceToRing[Fence & 1023u];
-    if (r < g_ActiveRings) {
-        if ((LONG)(g_MemptrsVa[MEMPTRS_RING(r) + MEMPTRS_OFF_FENCE_BR] - Fence) >= 0) {
-            return TRUE;
+    /* Check exact owning ring only when tagged entry matches Fence (prevents 1024-wrap aliasing!) */
+    {
+        ULONG idx = Fence & A740_FENCE_RING_MASK;
+        ULONG tagFence = g_FenceRingTab[idx].Fence;
+        DmbSy();
+        r = g_FenceRingTab[idx].Ring;
+        if (tagFence == Fence && r < g_ActiveRings) {
+            if ((LONG)(g_MemptrsVa[MEMPTRS_RING(r) + MEMPTRS_OFF_FENCE_BR] - Fence) >= 0) {
+                return TRUE;
+            }
+            return FALSE;
         }
-        /* If ring has no pending fence >= Fence (e.g. Fence wrapped >1024 ago), fall back to global min */
-        if ((LONG)(g_RingSubmittedFence[r] - Fence) < 0) {
-            return (LONG)(HwCompletedFence() - Fence) >= 0;
-        }
-        return FALSE;
     }
     return (LONG)(HwCompletedFence() - Fence) >= 0;
 }
@@ -3843,16 +3933,19 @@ static VOID HwDumpFaultStateLocked(PCSTR Reason, ULONG ErrStatus)
                 break;
             }
         }
+        ULONGLONG swSmmuReg = ((ULONGLONG)KgslR32(REG_A7XX_CP_CONTEXT_SWITCH_SMMU_INFO_HI) << 32) |
+                              KgslR32(REG_A7XX_CP_CONTEXT_SWITCH_SMMU_INFO_LO);
         (void)RtlStringCbPrintfExA(end, rem, &end, &rem, 0,
-            "=== Adreno 740 GPU Crash State (reason=%s, faults=%u, curRing=%u, hwRing=%u, preempts=%ld, preemptFaults=%ld, errIrqs=%ld) ===\r\n"
+            "=== Adreno 740 GPU Crash State (reason=%s, faults=%u, curRing=%u, nextRing=%u, hwRing=%u, pState=%ld, preempts=%ld, preemptFaults=%ld, errIrqs=%ld) ===\r\n"
             "RBBM: status=0x%08x st1=0x%08x st2=0x%08x st3=0x%08x int0=0x%08x mask0=0x%08x errSt=0x%08x lastRbbm=0x%08x\r\n"
-            "CP:   rptr=0x%04x wptr=0x%04x cpInt=0x%08x hwFault=0x%08x protSt=0x%08x stat1=0x%08x ctxCntl=0x%08x ctxLvl=0x%08x\r\n"
+            "CP:   rptr=0x%04x wptr=0x%04x cpInt=0x%08x hwFault=0x%08x protSt=0x%08x stat1=0x%08x ctxCntl=0x%08x ctxLvl=0x%08x smmuInfoReg=0x%016llx\r\n"
             "BV:   rptr=0x%04x hwFault=0x%08x protSt=0x%08x ib1=0x%016llx rem=0x%x | ib2=0x%016llx rem=0x%x\r\n"
             "IB:   ib1=0x%016llx rem=0x%x | ib2=0x%016llx rem=0x%x | gmuFence=0x%08x\r\n"
             "SMMU: hwTtbr0=0x%016llx hwAsid=%u swTtbr0=0x%016llx swAsid=%u fsr=0x%08x far=0x%016llx fsynr0=0x%08x fsynr1=0x%08x (%s %s %s) uchePf=0x%08x\r\n",
-            Reason, g_FaultCount, g_CurRing, hwRing, g_PreemptCount, g_PreemptFaults, g_ErrIrqCount,
+            Reason, g_FaultCount, g_CurRing, g_NextRing, hwRing, InterlockedCompareExchange(&g_PreemptState, 0, 0),
+            g_PreemptCount, g_PreemptFaults, g_ErrIrqCount,
             rbbmSt, rbbmSt1, rbbmSt2, rbbmSt3, rbbmInt, rbbmMask, effErr, lastFault,
-            cpRptr, cpWptr, cpInt, cpHwFault, cpProtSt, cpStat1, cpCtxCntl, cpCtxLvl,
+            cpRptr, cpWptr, cpInt, cpHwFault, cpProtSt, cpStat1, cpCtxCntl, cpCtxLvl, swSmmuReg,
             bvRptr, bvHwFault, bvProtSt, bvIb1Base, bvIb1Rem, bvIb2Base, bvIb2Rem,
             ib1Base, ib1Rem, ib2Base, ib2Rem, gmuFence,
             hwTtbr0Pa, (ULONG)hwAsid, g_ActiveTtbr0Pa, (ULONG)g_ActiveAsid,
@@ -3862,13 +3955,19 @@ static VOID HwDumpFaultStateLocked(PCSTR Reason, ULONG ErrStatus)
             ULONG bvDone = g_MemptrsVa ? g_MemptrsVa[MEMPTRS_RING(r) + MEMPTRS_OFF_FENCE_BV] : 0u;
             ULONG rp = g_MemptrsVa ? g_MemptrsVa[MEMPTRS_RING(r) + MEMPTRS_OFF_RPTR] : 0u;
             ULONG bvrp = g_MemptrsVa ? g_MemptrsVa[MEMPTRS_RING(r) + MEMPTRS_OFF_BV_RPTR] : 0u;
+            ULONGLONG memTt = g_MemptrsVa
+                ? (((ULONGLONG)g_MemptrsVa[MEMPTRS_RING(r) + MEMPTRS_OFF_TTBR0_LO + 1u] << 32) |
+                   (ULONGLONG)g_MemptrsVa[MEMPTRS_RING(r) + MEMPTRS_OFF_TTBR0_LO]) : 0ULL;
+            A740_CP_SMMU_INFO *si = g_PreemptSmmuVa
+                ? (A740_CP_SMMU_INFO *)((PUCHAR)g_PreemptSmmuVa + (SIZE_T)r * PAGE_SIZE) : NULL;
+            ULONGLONG siTt = si ? si->ttbr0 : 0ULL;
             ULONG recErr = g_PreemptRecVa[r] ? g_PreemptRecVa[r]->err_no : 0u;
             ULONG recRp  = g_PreemptRecVa[r] ? g_PreemptRecVa[r]->rptr : 0u;
             ULONG recWp  = g_PreemptRecVa[r] ? g_PreemptRecVa[r]->wptr : 0u;
             (void)RtlStringCbPrintfExA(end, rem, &end, &rem, 0,
-                "RING[%u]: rptr=0x%04x bvRptr=0x%04x wptr=0x%04x sub=%u done=%u bvDone=%u ttbr0=0x%llx asid=%u rec[err=%u r=0x%x w=0x%x]\r\n",
+                "RING[%u]: rptr=0x%04x bvRptr=0x%04x wptr=0x%04x sub=%u done=%u bvDone=%u ttbr0=0x%llx asid=%u memTt=0x%llx sinfoTt=0x%llx rec[err=%u r=0x%x w=0x%x]\r\n",
                 r, rp, bvrp, g_RingWptr[r], g_RingSubmittedFence[r], rd, bvDone, g_RingTtbr0Pa[r], (ULONG)g_RingAsid[r],
-                recErr, recRp, recWp);
+                memTt, siTt, recErr, recRp, recWp);
         }
         if (hwRing < A740_NR_RINGS && g_RingVa[hwRing] != NULL) {
             ULONG baseIdx = (cpRptr - 32u) & KGSL_RING_MASK;
@@ -4716,10 +4815,9 @@ static BOOLEAN HwSubmitFlushSyncCb(PVOID Context)
 
     g_RingWptr[r] = fc->NewWptr;
     InterlockedExchange((volatile LONG *)&g_RingSubmittedFence[r], (LONG)fc->Seq);
-    g_FenceToRing[fc->Seq & 1023u] = (UCHAR)r;
-    if (g_PreemptRecVa[r] != NULL) {
-        g_PreemptRecVa[r]->wptr = fc->NewWptr;
-    }
+    /* Match mainline a6xx_flush(): NEVER overwrite g_PreemptRecVa[r]->wptr here while a
+     * preemption save into rec[r] may be in flight; HwPreemptTriggerDirql() updates
+     * rec[next]->wptr strictly when programming the incoming ring! */
     DmbSy();
 
     if (g_ActiveRings <= 1u) {
@@ -4814,13 +4912,21 @@ NTSTATUS HwSubmitPrioEx(ULONG Prio, A740_AS *As, const ULONGLONG *IbIova, const 
     }
 
     /* Mainline a7xx_submit() + a6xx_set_pagetable(): emit real CP_SMMU_TABLE_UPDATE (0x53)
-     * whenever the submitting context uses a different TTBR0 / ASID / CtxSeqno on this ring!
+     * whenever the submitting context uses a different TTBR0 / ASID / CtxSeqno on this ring,
+     * OR on the first submit after/across a cross-ring preemption boundary so CB0_TTBR0 is
+     * hardware-guaranteed to match targetAs before any user IB1 executes!
      * Also decide CTX_RESTORE_BUF skipping strictly under g_HwLock (matching Linux ring->cur_ctx_seqno)
      * so concurrent submits from two devices or a GPU recovery can NEVER skip CTX_RESTORE_BUF after
      * CP_RESET_CONTEXT_STATE(ALL) or hardware reset. */
     targetAs = (g_SplitPagetables && As != NULL && As->L1Pa != 0ULL) ? As : g_DefaultAs;
+    ULONG curPreemptGen = (ULONG)InterlockedCompareExchange(&g_PreemptCount, 0, 0);
+    BOOLEAN ringNeedsSmmu = (g_ActiveRings > 1u) &&
+        (ring != g_CurRing ||
+         InterlockedCompareExchange(&g_PreemptState, 0, 0) != A740_PREEMPT_NONE ||
+         g_RingLastPreemptGen[ring] != curPreemptGen);
     if (g_SplitPagetables && targetAs != NULL &&
-        (targetAs->L1Pa != g_RingTtbr0Pa[ring] ||
+        (ringNeedsSmmu ||
+         targetAs->L1Pa != g_RingTtbr0Pa[ring] ||
          targetAs->Asid != g_RingAsid[ring] ||
          targetAs->CtxSeqno != g_RingCtxSeqno[ring] ||
          (g_ActiveRings > 1u &&
@@ -4885,7 +4991,13 @@ NTSTATUS HwSubmitPrioEx(ULONG Prio, A740_AS *As, const ULONGLONG *IbIova, const 
 
     seq = g_NextFence++;
     if (g_NextFence == 0) g_NextFence = 1;
+    /* Publish tagged fence->ring mapping BEFORE stamping targetAs->LastSubmitFence so any
+     * concurrent HwIsFenceDone() waiter resolves the exact ring without wrap aliasing. */
+    g_FenceRingTab[seq & A740_FENCE_RING_MASK].Ring = (UCHAR)ring;
+    DmbSy();
+    g_FenceRingTab[seq & A740_FENCE_RING_MASK].Fence = seq;
     if (targetAs != NULL) {
+        targetAs->LastRingFence[ring] = seq;
         targetAs->LastSubmitFence = seq;
         if (targetAs->Asid < A740_ASID_TABLE_SIZE) {
             InterlockedExchange(&g_AsidLastFence[targetAs->Asid], (LONG)seq);
@@ -4907,6 +5019,9 @@ NTSTATUS HwSubmitPrioEx(ULONG Prio, A740_AS *As, const ULONGLONG *IbIova, const 
         g_RingTtbr0Pa[ring] = targetAs->L1Pa;
         g_RingAsid[ring] = targetAs->Asid;
         g_RingCtxSeqno[ring] = targetAs->CtxSeqno;
+        if (ring == g_CurRing && InterlockedCompareExchange(&g_PreemptState, 0, 0) == A740_PREEMPT_NONE) {
+            g_RingLastPreemptGen[ring] = curPreemptGen;
+        }
         g_ActiveTtbr0Pa = targetAs->L1Pa;
         g_ActiveAsid = targetAs->Asid;
     } else if (targetAs != NULL) {

@@ -519,6 +519,50 @@ static void test_dpu9_sspp_unpack_pattern(void) {
     printf("[PASS] test_dpu9_sspp_unpack_pattern\n");
 }
 
+static void test_preempt_entry_progress_guard(void) {
+    const uint32_t mask = 8191u; /* 8192-dword ring */
+
+    /* 1. When need_progress == 0, switching is always allowed */
+    assert(A740PreemptCanSwitchCurRing(0, 0x0b44u, 61468u, 0x0b44u, 0x0baau, 61468u,
+                                       A740_PREEMPT_MIN_DW_SMMU, mask) == 1);
+
+    /* 2. Exact Crash #3 scenario (0->2->0 at 0 dwords executed on RING[2]): MUST defer! */
+    assert(A740PreemptCanSwitchCurRing(1, 0x0b44u, 61468u, 0x0b44u, 0x0baau, 61468u,
+                                       A740_PREEMPT_MIN_DW_SMMU, mask) == 0);
+    /* Still inside CP_SMMU_TABLE_UPDATE + CP_SET_PSEUDO_REG (< 54 dw): MUST defer! */
+    assert(A740PreemptCanSwitchCurRing(1, 0x0b44u, 61468u, 0x0b44u + 35u, 0x0baau, 61468u,
+                                       A740_PREEMPT_MIN_DW_SMMU, mask) == 0);
+    assert(A740PreemptCanSwitchCurRing(1, 0x0b44u, 61468u, 0x0b44u + 53u, 0x0baau, 61468u,
+                                       A740_PREEMPT_MIN_DW_SMMU, mask) == 0);
+    /* Past CP_SET_PSEUDO_REG (inside IB1 at +60 dw): ALLOWED! */
+    assert(A740PreemptCanSwitchCurRing(1, 0x0b44u, 61468u, 0x0b44u + 54u, 0x0baau, 61468u,
+                                       A740_PREEMPT_MIN_DW_SMMU, mask) == 1);
+    assert(A740PreemptCanSwitchCurRing(1, 0x0b44u, 61468u, 0x0b44u + 60u, 0x0baau, 61468u,
+                                       A740_PREEMPT_MIN_DW_SMMU, mask) == 1);
+
+    /* 3. Plain submit without CP_SMMU_TABLE_UPDATE (IB1 starts at +27 dw >= 20 dw) */
+    assert(A740PreemptCanSwitchCurRing(1, 0x137du, 61470u, 0x137du, 0x13beu, 61470u,
+                                       A740_PREEMPT_MIN_DW_PLAIN, mask) == 0);
+    assert(A740PreemptCanSwitchCurRing(1, 0x137du, 61470u, 0x137du + 19u, 0x13beu, 61470u,
+                                       A740_PREEMPT_MIN_DW_PLAIN, mask) == 0);
+    assert(A740PreemptCanSwitchCurRing(1, 0x137du, 61470u, 0x137du + 20u, 0x13beu, 61470u,
+                                       A740_PREEMPT_MIN_DW_PLAIN, mask) == 1);
+
+    /* 4. Ring wrap-around across 8192-dword boundary */
+    assert(A740PreemptCanSwitchCurRing(1, 8180u, 100u, 8185u, 40u, 100u,
+                                       A740_PREEMPT_MIN_DW_PLAIN, mask) == 0);
+    assert(A740PreemptCanSwitchCurRing(1, 8180u, 100u, 8u, 40u, 100u,
+                                       A740_PREEMPT_MIN_DW_PLAIN, mask) == 1); /* 12 + 8 = 20 dw */
+
+    /* 5. Fence completed (cur_done != entry_done) OR ring drained (cur_rptr == cur_wptr) -> ALLOWED */
+    assert(A740PreemptCanSwitchCurRing(1, 0x0b44u, 61468u, 0x0b44u, 0x0baau, 61471u,
+                                       A740_PREEMPT_MIN_DW_SMMU, mask) == 1);
+    assert(A740PreemptCanSwitchCurRing(1, 0x0b44u, 61468u, 0x0b44u, 0x0b44u, 61468u,
+                                       A740_PREEMPT_MIN_DW_SMMU, mask) == 1);
+
+    printf("[PASS] test_preempt_entry_progress_guard\n");
+}
+
 int main(void) {
     test_dcvs_wake_boost_policy();
     test_map_hash_bucket_distribution();
@@ -527,6 +571,7 @@ int main(void) {
     test_sm8550_llcc_activation();
     test_gmu_bw_tbl_vote_x_and_acd();
     test_dpu9_sspp_unpack_pattern();
-    printf("ALL 7 mainline_perf + LLCC + GMU BW/ACD + SSPP HOST SUITES PASSED!\n");
+    test_preempt_entry_progress_guard();
+    printf("ALL 8 mainline_perf + LLCC + GMU BW/ACD + SSPP + PREEMPT HOST SUITES PASSED!\n");
     return 0;
 }

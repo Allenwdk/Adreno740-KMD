@@ -196,6 +196,32 @@ void A740SchedFaultPreempt(A740_SCHED_STATE *s)
     s->preempt_faults++;
 }
 
+int A740PreemptCanSwitchCurRing(int need_progress,
+                                uint32_t entry_rptr,
+                                uint32_t entry_done,
+                                uint32_t cur_rptr,
+                                uint32_t cur_wptr,
+                                uint32_t cur_done,
+                                uint32_t min_dwords,
+                                uint32_t ring_mask)
+{
+    uint32_t cur_r, cur_w, advanced;
+
+    if (!need_progress) {
+        return 1;
+    }
+    if (cur_done != entry_done) {
+        return 1;
+    }
+    cur_r = cur_rptr & ring_mask;
+    cur_w = cur_wptr & ring_mask;
+    if (cur_r == cur_w) {
+        return 1;
+    }
+    advanced = (cur_r - (entry_rptr & ring_mask)) & ring_mask;
+    return (advanced >= min_dwords) ? 1 : 0;
+}
+
 void A740IfpcFStateToOpp(uint32_t fstate, uint32_t *out_gpu_lvl, uint32_t *out_bw_lvl, uint64_t *out_freq_hz)
 {
     uint32_t gl = 9u, bl = 9u;
