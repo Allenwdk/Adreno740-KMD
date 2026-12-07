@@ -3235,11 +3235,11 @@ static VOID HwPreemptReconcileDirql(VOID)
         InterlockedCompareExchange(&g_PreemptState, 0, 0) == A740_PREEMPT_TRIGGERED) {
         ULONG cntl = KgslR32(REG_A7XX_CP_CONTEXT_SWITCH_CNTL);
         if ((cntl & A7XX_CP_CTX_SW_CNTL_STOP) == 0u) {
-            /* Clear the latched CP_SW IRQ bit BEFORE completing/retriggering so a stale
-             * CP_SW from this finished switch can never fire into the NEXT in-flight switch! */
-            KgslW32(0x0037u, A740_RBBM_INT_CP_SW);
-            DsbSy();
-            (void)KgslR32(0x0201u);
+            /* Match mainline a6xx_preempt.c: never clear RBBM_INT_CP_SW (0x0037) outside
+             * HwIsr while CP_SW is unmasked, or we de-assert level-triggered SPI 300 behind
+             * GIC-600's back and race into spurious status==0 ISRs. If CP_SW is already
+             * in-flight, HwIsr clears it and HwPreemptIrqDirql() safely ignores it once
+             * g_PreemptState transitions out of TRIGGERED. */
             HwPreemptIrqDirql();
             return;
         }
@@ -3425,14 +3425,10 @@ static VOID HwPreemptTriggerDirql(VOID)
     InterlockedExchange64(&g_PreemptTriggerQpc, KeQueryPerformanceCounter(NULL).QuadPart);
     InterlockedExchange(&g_PreemptState, A740_PREEMPT_TRIGGERED);
 
-    /* Clear any stale CP_SW IRQ status before arming CP_CONTEXT_SWITCH_CNTL so an older
-     * completed switch can never race HwPreemptIrqDirql() against this new switch. */
-    KgslW32(0x0037u, A740_RBBM_INT_CP_SW);
-    DsbSy();
-    (void)KgslR32(0x0201u);
-
     /* Clean ring-level preemption (LEVEL_RING | STOP): switches cleanly at CP_CONTEXT_SWITCH_YIELD
-     * boundaries without corrupting mid-bin GMEM/BV state (no NON_PRIV_SAVE_ADDR needed). */
+     * boundaries without corrupting mid-bin GMEM/BV state (no NON_PRIV_SAVE_ADDR needed).
+     * Never clear unmasked CP_SW (0x0037) outside HwIsr; HwPreemptIrqDirql() cleanly handles
+     * any raced CP_SW while STOP==1 && recErr==0 without poisoning g_PreemptState. */
     cntl = A7XX_CP_CTX_SW_CNTL_LEVEL_RING | A7XX_CP_CTX_SW_CNTL_STOP;
     HwFencedWriteDirql(REG_A7XX_CP_CONTEXT_SWITCH_CNTL, cntl, 2u);
 }
@@ -4990,7 +4986,7 @@ NTSTATUS HwSubmitPrioEx(ULONG Prio, A740_AS *As, const ULONGLONG *IbIova, const 
     ULONGLONG logBusy = doLog ? HwReadGpuBusyCycles() : 0ULL;
     UINT logFState = doLog ? HwCurrentFState() : 0u;
     ULONG logIntSt = doLog ? KgslR32(0x0201u) : 0u;
-    USHORT logAsid = g_ActiveAsid;
+    USHORT logAsid = (targetAs != NULL) ? targetAs->Asid : g_ActiveAsid;
     static ULONG s_SwitchLog = 0;
     BOOLEAN logSwitch = (smmuDw > 0u && ++s_SwitchLog <= 16u);
     ULONGLONG logTtbr0 = targetAs ? targetAs->L1Pa : 0ULL;
@@ -5000,6 +4996,7 @@ NTSTATUS HwSubmitPrioEx(ULONG Prio, A740_AS *As, const ULONGLONG *IbIova, const 
         LogPrint("hw: restored RBBM_INT_0_MASK (was 0x%08x) at seq=%u\n", fc.PrevMask, seq);
     }
     if (fc.UnstuckIrq) {
+        HwWakeFenceWaiters(FALSE);
         static ULONG s_UnstuckLogs = 0;
         if (++s_UnstuckLogs <= 16u || (s_UnstuckLogs % 64u) == 0u) {
             ULONG gEn = 0, gP = 0, gA = 0, mEn = 0, mP = 0, mA = 0;
