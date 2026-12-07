@@ -99,10 +99,14 @@ typedef struct _A740_FAULT_INFO {
     CHAR      BlockName[32];
 } A740_FAULT_INFO;
 
+struct _A740_BO;
+
 typedef struct _A740_MAP {
-    LIST_ENTRY Link;
-    PEPROCESS  Process;
-    PVOID      UserVa;
+    LIST_ENTRY       Link;
+    LIST_ENTRY       HashLink;
+    struct _A740_BO *Bo;
+    PEPROCESS        Process;
+    PVOID            UserVa;
 } A740_MAP;
 
 typedef struct _A740_BO_VMA {
@@ -129,9 +133,11 @@ typedef struct _A740_BO {
     BOOLEAN    Contiguous;
     USHORT     OwnerAsid;
     ULONG      LastFence;
+    ULONG      LastRing;   /* Ring (0..3) that stamped LastFence, or 0xFFFFFFFFu if none */
     ULONG      SubmitPins; /* Count of in-flight Submit() calls between Phase 1 and Phase 3 */
     LIST_ENTRY Maps;
     LIST_ENTRY Vmas;
+    LIST_ENTRY Owners;     /* Per-BO BO_OWN list (O(1) GEM_CLOSE / GEM_OPEN ownership checks) */
     CHAR       Name[32];
     ULONG      MetadataLen;
     UCHAR      Metadata[256];
@@ -187,6 +193,7 @@ typedef struct _A740_DEVICE {
     A740_ADAPTER *Adapter;
     A740_PROCESS *Process;
     A740_AS      *MsmAs;    /* Per-device (drm_file) isolated TTBR0 SMMU address space (lazy) */
+    LIST_ENTRY    OwnedBos; /* Per-device BO_OWN list (O(K) MsmReleaseOwner, guarded by g_BoLock) */
     HANDLE        hRtDevice;
     ULONG         Pasid;
     BOOLEAN       CtxRestoreDone;
@@ -256,6 +263,7 @@ ULONGLONG HwTimestamp(VOID);
 ULONG     HwCompletedFence(VOID);
 BOOLEAN   HwIsFenceDonePublic(ULONG Fence);
 ULONG     HwLastSubmittedFence(VOID);
+ULONG     HwRingLastSubmittedFence(ULONG Ring);
 BOOLEAN   HwWaitFenceEx(ULONG Fence, ULONG TimeoutMs, BOOLEAN WedgeOnTimeout);
 BOOLEAN   HwWaitFence(ULONG Fence, ULONG TimeoutMs);
 NTSTATUS  HwSubmit(const ULONGLONG *IbIova, const ULONG *IbDwords, ULONG Count, PULONG Fence);
@@ -286,6 +294,7 @@ ULONGLONG HwAsTtbr0Pa(const A740_AS *As);
 USHORT    HwAsId(const A740_AS *As);
 PVOID     HwAsProcessTag(const A740_AS *As);
 ULONG     HwAsLastFence(const A740_AS *As);
+ULONG     HwAsidLastFence(USHORT Asid);
 ULONGLONG HwAsVaAlloc(A740_AS *As, SIZE_T Size);
 BOOLEAN   HwAsVaReserve(A740_AS *As, ULONGLONG Va, SIZE_T Size);
 VOID      HwAsVaFree(A740_AS *As, ULONGLONG Va, SIZE_T Size);
@@ -293,8 +302,12 @@ BOOLEAN   HwPrrSupported(VOID);
 BOOLEAN   HwPrrHwActive(VOID);
 NTSTATUS  HwAsMapMdl(A740_AS *As, ULONGLONG Va, PMDL Mdl, SIZE_T Size, BOOLEAN ReadOnly, BOOLEAN Coherent);
 NTSTATUS  HwAsMapMdlSubrange(A740_AS *As, ULONGLONG Va, PMDL Mdl, SIZE_T SrcOffsetBytes, SIZE_T Size, BOOLEAN ReadOnly, BOOLEAN Coherent);
+NTSTATUS  HwAsMapMdlSubrangeNoFlush(A740_AS *As, ULONGLONG Va, PMDL Mdl, SIZE_T SrcOffsetBytes, SIZE_T Size, BOOLEAN ReadOnly, BOOLEAN Coherent, PBOOLEAN OutNeedFlush);
 NTSTATUS  HwAsMapNull(A740_AS *As, ULONGLONG Va, SIZE_T Size);
+NTSTATUS  HwAsMapNullNoFlush(A740_AS *As, ULONGLONG Va, SIZE_T Size, PBOOLEAN OutNeedFlush);
 VOID      HwAsUnmap(A740_AS *As, ULONGLONG Va, SIZE_T Size);
+BOOLEAN   HwAsUnmapNoFlush(A740_AS *As, ULONGLONG Va, SIZE_T Size);
+VOID      HwAsFlushTlb(A740_AS *As);
 
 ULONGLONG VaAlloc(SIZE_T Size);
 BOOLEAN   VaReserve(ULONGLONG Va, SIZE_T Size);
@@ -323,6 +336,8 @@ VOID     MsmRemapAllBos(VOID);
 A740_BO *MsmBoAcquire(ULONG Name);
 VOID     MsmBoRelease(A740_BO *Bo);
 PVOID    MsmBoMapKernelVa(A740_BO *Bo);
+ULONG    MsmBoMaxInFlightFence(A740_BO *Bo);
+ULONG    MsmBoLastFenceFast(A740_BO *Bo);
 SIZE_T   MsmShrinkPurge(SIZE_T TargetBytes);
 VOID     MsmGetMemoryStats(PULONG OutBoCount, PULONGLONG OutBoBytes, PULONGLONG OutDontNeedBytes);
 ULONG    MsmReadIovaDwords(ULONGLONG Ttbr0Pa, ULONGLONG Iova, PULONG OutDwords, ULONG MaxDwords);

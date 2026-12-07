@@ -6,6 +6,7 @@
  * submission, fence completion, hang diagnostics, and clean StopDevice teardown.
  */
 #include "adreno740.h"
+#include "a740_llcc.h"
 
 /* Physical MMIO & carveout bases */
 #define PA_GCC            0x00100000ULL
@@ -192,8 +193,9 @@
 #define MEMPTRS_OFF_TTBR0_LO       8U  /* (+0x20) [8]=TTBR0_LO [9]=TTBR0_HI [10]=CTX_SEQNO */
 #define MEMPTRS_RING(r)            ((r) * MEMPTRS_RING_DW)
 
-/* Hardware globals guarded by g_HwLock */
+/* Hardware globals guarded by g_HwLock (lock order: g_HwLock -> g_DcvsLock -> g_TlbLock) */
 static KMUTEX g_HwLock;
+static KMUTEX g_DcvsLock; /* Dedicated GMU HFI DCVS/thermal mutex (mainline msm_gpu_devfreq df->lock) */
 static KMUTEX g_TlbLock;
 static BOOLEAN g_HwReady = FALSE;
 static BOOLEAN g_HwWedged = FALSE;
@@ -226,13 +228,13 @@ static UCHAR g_FenceToRing[1024]; /* Recent global fence -> ring index (0..3) */
 static volatile ULONG g_CurRing = 0u;
 static volatile ULONG g_NextRing = 0u;
 static volatile LONG g_PreemptState = A740_PREEMPT_NONE;
+static volatile LONGLONG g_PreemptTriggerQpc = 0;
 static volatile LONG g_PreemptCount = 0;
 static volatile LONG g_PreemptFaults = 0;
 static volatile LONG g_ErrIrqCount = 0;
 static volatile ULONG g_PendingErrStatus = 0u;
 static ULONG g_NextFence = 3;
 static volatile LONG g_LastSubmittedFence = 0;
-static volatile LONG g_PendingGpuBusyUs = 0;
 
 static volatile UCHAR * g_CmdDb = NULL;
 static volatile UCHAR * g_Rsc = NULL;
@@ -246,6 +248,12 @@ static volatile UCHAR * g_Gmu = NULL;
 static volatile UCHAR * g_Kgsl = NULL;
 static volatile UCHAR * g_Tsens2 = NULL;
 static volatile UCHAR * g_Gicd = NULL;
+static volatile UCHAR * g_Llcc0 = NULL;
+static volatile UCHAR * g_LlccBanks[SM7675_LLCC_MAX_BANKS] = { NULL, NULL, NULL, NULL };
+static volatile UCHAR * g_LlccBcast = NULL;
+static volatile UCHAR * g_LlccBcastAnd = NULL;
+static BOOLEAN          g_LlccGpuActive = FALSE;
+static BOOLEAN          g_LlccHtwActive = FALSE;
 
 /* Persistent zero-filled 4 KiB PRR page (< 36-bit PA) for sparse NULL / unbacked tiles */
 static PVOID            g_PrrPageVa = NULL;
@@ -284,6 +292,8 @@ static KSPIN_LOCK        g_FenceWaiterLock;
 static LIST_ENTRY        g_FenceWaiterList;
 static BOOLEAN           g_FenceEventInit = FALSE;
 static KEVENT            g_DcvsStopEvent;
+static KEVENT            g_DcvsWakeEvent;
+static volatile LONG     g_DcvsWakeBoostPending = 0;
 static BOOLEAN           g_DcvsStopInit = FALSE;
 static PETHREAD          g_DcvsThread = NULL;
 static volatile LONG     g_IrqCount = 0;
@@ -455,6 +465,39 @@ static PVOID AllocContig36(SIZE_T bytes, PULONGLONG paOut)
     return va;
 }
 
+/* Coherent WBWA cached <36-bit page-table allocator for SM8550 SMMU CB0 (TCR=0xB5193519 ISH WBWA).
+ * Eliminates uncached DRAM page-table writes during BO map/unmap & VM_BIND; callers issue DmbSy()
+ * before publishing PTEs or issuing TLBI. */
+static PVOID AllocContig36Cached(SIZE_T bytes, PULONGLONG paOut)
+{
+    PHYSICAL_ADDRESS lo, hi, bound;
+    PVOID va;
+    ULONGLONG pa;
+
+    lo.QuadPart = 0;
+    hi.QuadPart = A740_SMMU_PA_LIMIT;
+    bound.QuadPart = 0;
+    va = MmAllocateContiguousMemorySpecifyCache(bytes, lo, hi, bound, MmCached);
+    if (va == NULL) {
+        return NULL;
+    }
+    pa = (ULONGLONG)MmGetPhysicalAddress(va).QuadPart;
+    if ((pa & (PAGE_SIZE - 1)) != 0 || pa + bytes > (1ULL << 36)) {
+        MmFreeContiguousMemorySpecifyCache(va, bytes, MmCached);
+        return NULL;
+    }
+    RtlZeroMemory(va, bytes);
+    *paOut = pa;
+    return va;
+}
+
+static VOID FreeContig36Cached(PVOID va, SIZE_T bytes)
+{
+    if (va != NULL) {
+        MmFreeContiguousMemorySpecifyCache(va, bytes, MmCached);
+    }
+}
+
 /* PM4 helpers */
 static ULONG Pm4Parity(ULONG v)
 {
@@ -597,6 +640,56 @@ static BOOLEAN CmdDbLookupArc(PCSTR name, CMD_DB_ARC *out)
                         if (idx > 0 && out->Vlvls[idx - 1] != 0 && aux[idx] == 0) break;
                         out->NumVlvls = idx + 1;
                     }
+                }
+                return TRUE;
+            }
+        }
+    }
+    return FALSE;
+}
+
+typedef struct {
+    ULONG  Addr;
+    ULONG  Unit;
+    USHORT Width;
+    UCHAR  Vcd;
+} CMD_DB_BCM;
+
+/* Mainline drivers/soc/qcom/cmd-db.c + a6xx_gmu.c struct bcm_db lookup */
+static BOOLEAN CmdDbLookupBcm(PCSTR name, CMD_DB_BCM *out)
+{
+    RtlZeroMemory(out, sizeof(*out));
+    if (g_CmdDb == NULL || g_CmdDb[4] != 0xDB || g_CmdDb[5] != 0x30 ||
+        g_CmdDb[6] != 0x03 || g_CmdDb[7] != 0x0C) {
+        return FALSE;
+    }
+    SIZE_T nlen = strlen(name);
+    if (nlen > 8) nlen = 8;
+    for (ULONG i = 0; i < 8u; i++) {
+        const volatile UCHAR *r = g_CmdDb + 8u + 16u * i;
+        USHORT slv = *(const volatile USHORT *)(r + 0);
+        USHORT hOff = *(const volatile USHORT *)(r + 2);
+        USHORT dOff = *(const volatile USHORT *)(r + 4);
+        USHORT cnt = *(const volatile USHORT *)(r + 6);
+        if (slv == 0) break;
+        if (144u + hOff + 24u * cnt > SZ_CMD_DB) continue;
+        const volatile UCHAR *e = g_CmdDb + 144u + hOff;
+        for (ULONG j = 0; j < cnt; j++, e += 24u) {
+            BOOLEAN m = TRUE;
+            for (ULONG k = 0; k < 8u; k++) {
+                UCHAR c = (k < nlen) ? (UCHAR)name[k] : 0;
+                if (e[k] != c) { m = FALSE; break; }
+            }
+            if (m) {
+                out->Addr = *(const volatile ULONG *)(e + 16);
+                USHORT alen = *(const volatile USHORT *)(e + 20);
+                USHORT aoff = *(const volatile USHORT *)(e + 22);
+                ULONG absOff = 144u + dOff + aoff;
+                if (alen >= 8u && absOff + 8u <= SZ_CMD_DB) {
+                    const volatile UCHAR *aux = g_CmdDb + absOff;
+                    out->Unit  = *(const volatile ULONG *)(aux + 0);
+                    out->Width = *(const volatile USHORT *)(aux + 4);
+                    out->Vcd   = *(const volatile UCHAR *)(aux + 6);
                 }
                 return TRUE;
             }
@@ -968,10 +1061,10 @@ static VOID Cb0TlbInvalidateAsid(USHORT Asid)
     KeReleaseMutex(&g_TlbLock, FALSE);
 }
 
-static VOID AsUnmapRangeLocked(A740_AS *As, ULONGLONG Va, SIZE_T Pages, BOOLEAN FlushTlb);
+static BOOLEAN AsUnmapRangeLocked(A740_AS *As, ULONGLONG Va, SIZE_T Pages, BOOLEAN FlushTlb);
 
-static BOOLEAN AsMapRangeLocked(A740_AS *As, ULONGLONG Va, const PFN_NUMBER *Pfns, ULONGLONG ContigPa,
-                                SIZE_T Pages, ULONGLONG Attr)
+static BOOLEAN AsMapRangeLockedEx(A740_AS *As, ULONGLONG Va, const PFN_NUMBER *Pfns, ULONGLONG ContigPa,
+                                  SIZE_T Pages, ULONGLONG Attr, BOOLEAN FlushTlb, PBOOLEAN OutNeedFlush)
 {
     BOOLEAN overwrote = FALSE;
     SIZE_T newlyMapped = 0;
@@ -984,20 +1077,20 @@ static BOOLEAN AsMapRangeLocked(A740_AS *As, ULONGLONG Va, const PFN_NUMBER *Pfn
         ULONG l3i = (ULONG)((cur >> 12) & 0x1FFu);
 
         if (l1i >= A740_AS_L1_SLOTS || pa + PAGE_SIZE > (1ULL << 36)) {
-            if (p > 0) AsUnmapRangeLocked(As, Va, p, TRUE);
+            if (p > 0) (void)AsUnmapRangeLocked(As, Va, p, TRUE);
             return FALSE;
         }
         A740_L2_TABLE *t2 = As->L2[l1i];
         if (t2 == NULL) {
             t2 = (A740_L2_TABLE *)ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(A740_L2_TABLE), A740_POOL_TAG);
             if (t2 == NULL) {
-                if (p > 0) AsUnmapRangeLocked(As, Va, p, TRUE);
+                if (p > 0) (void)AsUnmapRangeLocked(As, Va, p, TRUE);
                 return FALSE;
             }
-            t2->Va = (volatile ULONGLONG *)AllocContig36(PAGE_SIZE, &t2->Pa);
+            t2->Va = (volatile ULONGLONG *)AllocContig36Cached(PAGE_SIZE, &t2->Pa);
             if (t2->Va == NULL) {
                 ExFreePoolWithTag(t2, A740_POOL_TAG);
-                if (p > 0) AsUnmapRangeLocked(As, Va, p, TRUE);
+                if (p > 0) (void)AsUnmapRangeLocked(As, Va, p, TRUE);
                 return FALSE;
             }
             DmbSy();
@@ -1006,9 +1099,9 @@ static BOOLEAN AsMapRangeLocked(A740_AS *As, ULONGLONG Va, const PFN_NUMBER *Pfn
         }
         if (t2->L3Va[l2i] == NULL) {
             ULONGLONG l3Pa = 0;
-            volatile ULONGLONG *l3 = (volatile ULONGLONG *)AllocContig36(PAGE_SIZE, &l3Pa);
+            volatile ULONGLONG *l3 = (volatile ULONGLONG *)AllocContig36Cached(PAGE_SIZE, &l3Pa);
             if (l3 == NULL) {
-                if (p > 0) AsUnmapRangeLocked(As, Va, p, TRUE);
+                if (p > 0) (void)AsUnmapRangeLocked(As, Va, p, TRUE);
                 return FALSE;
             }
             DmbSy();
@@ -1024,16 +1117,25 @@ static BOOLEAN AsMapRangeLocked(A740_AS *As, ULONGLONG Va, const PFN_NUMBER *Pfn
         t2->L3Va[l2i][l3i] = pa | Attr;
     }
     DmbSy(); /* ARMv8 SMMU never caches invalid PTEs (mainline io-pgtable-arm.c:612 wmb()) */
-    if (overwrote) {
+    if (OutNeedFlush != NULL && overwrote) {
+        *OutNeedFlush = TRUE;
+    }
+    if (FlushTlb && overwrote) {
         Cb0TlbInvalidateAsid(As->Asid);
     }
     As->MappedBytes += (ULONGLONG)newlyMapped * PAGE_SIZE;
     return TRUE;
 }
 
+static BOOLEAN AsMapRangeLocked(A740_AS *As, ULONGLONG Va, const PFN_NUMBER *Pfns, ULONGLONG ContigPa,
+                                SIZE_T Pages, ULONGLONG Attr)
+{
+    return AsMapRangeLockedEx(As, Va, Pfns, ContigPa, Pages, Attr, TRUE, NULL);
+}
+
 /* Map a single repeated physical page (e.g. hardware PRR zero page) across [Va, Va + Pages*4K) */
-static BOOLEAN AsMapRepeatPageLocked(A740_AS *As, ULONGLONG Va, ULONGLONG SinglePa,
-                                     SIZE_T Pages, ULONGLONG Attr)
+static BOOLEAN AsMapRepeatPageLockedEx(A740_AS *As, ULONGLONG Va, ULONGLONG SinglePa,
+                                       SIZE_T Pages, ULONGLONG Attr, BOOLEAN FlushTlb, PBOOLEAN OutNeedFlush)
 {
     BOOLEAN overwrote = FALSE;
     SIZE_T newlyMapped = 0;
@@ -1047,20 +1149,20 @@ static BOOLEAN AsMapRepeatPageLocked(A740_AS *As, ULONGLONG Va, ULONGLONG Single
         ULONG l3i = (ULONG)((cur >> 12) & 0x1FFu);
 
         if (l1i >= A740_AS_L1_SLOTS) {
-            if (p > 0) AsUnmapRangeLocked(As, Va, p, TRUE);
+            if (p > 0) (void)AsUnmapRangeLocked(As, Va, p, TRUE);
             return FALSE;
         }
         A740_L2_TABLE *t2 = As->L2[l1i];
         if (t2 == NULL) {
             t2 = (A740_L2_TABLE *)ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(A740_L2_TABLE), A740_POOL_TAG);
             if (t2 == NULL) {
-                if (p > 0) AsUnmapRangeLocked(As, Va, p, TRUE);
+                if (p > 0) (void)AsUnmapRangeLocked(As, Va, p, TRUE);
                 return FALSE;
             }
-            t2->Va = (volatile ULONGLONG *)AllocContig36(PAGE_SIZE, &t2->Pa);
+            t2->Va = (volatile ULONGLONG *)AllocContig36Cached(PAGE_SIZE, &t2->Pa);
             if (t2->Va == NULL) {
                 ExFreePoolWithTag(t2, A740_POOL_TAG);
-                if (p > 0) AsUnmapRangeLocked(As, Va, p, TRUE);
+                if (p > 0) (void)AsUnmapRangeLocked(As, Va, p, TRUE);
                 return FALSE;
             }
             DmbSy();
@@ -1069,9 +1171,9 @@ static BOOLEAN AsMapRepeatPageLocked(A740_AS *As, ULONGLONG Va, ULONGLONG Single
         }
         if (t2->L3Va[l2i] == NULL) {
             ULONGLONG l3Pa = 0;
-            volatile ULONGLONG *l3 = (volatile ULONGLONG *)AllocContig36(PAGE_SIZE, &l3Pa);
+            volatile ULONGLONG *l3 = (volatile ULONGLONG *)AllocContig36Cached(PAGE_SIZE, &l3Pa);
             if (l3 == NULL) {
-                if (p > 0) AsUnmapRangeLocked(As, Va, p, TRUE);
+                if (p > 0) (void)AsUnmapRangeLocked(As, Va, p, TRUE);
                 return FALSE;
             }
             DmbSy();
@@ -1087,17 +1189,20 @@ static BOOLEAN AsMapRepeatPageLocked(A740_AS *As, ULONGLONG Va, ULONGLONG Single
         t2->L3Va[l2i][l3i] = SinglePa | Attr;
     }
     DmbSy();
-    if (overwrote) {
+    if (OutNeedFlush != NULL && overwrote) {
+        *OutNeedFlush = TRUE;
+    }
+    if (FlushTlb && overwrote) {
         Cb0TlbInvalidateAsid(As->Asid);
     }
     As->MappedBytes += (ULONGLONG)newlyMapped * PAGE_SIZE;
     return TRUE;
 }
 
-static VOID AsUnmapRangeLocked(A740_AS *As, ULONGLONG Va, SIZE_T Pages, BOOLEAN FlushTlb)
+static BOOLEAN AsUnmapRangeLocked(A740_AS *As, ULONGLONG Va, SIZE_T Pages, BOOLEAN FlushTlb)
 {
     SIZE_T unmapped = 0;
-    if (As == NULL) return;
+    if (As == NULL) return FALSE;
     for (SIZE_T p = 0; p < Pages; p++) {
         ULONGLONG cur = Va + (ULONGLONG)p * PAGE_SIZE;
         ULONG l1i = (ULONG)((cur >> 30) & 0x1FFu);
@@ -1120,6 +1225,7 @@ static VOID AsUnmapRangeLocked(A740_AS *As, ULONGLONG Va, SIZE_T Pages, BOOLEAN 
     } else {
         DmbSy();
     }
+    return (unmapped > 0) ? TRUE : FALSE;
 }
 
 static VOID AsFreeTables(A740_AS *As)
@@ -1130,17 +1236,17 @@ static VOID AsFreeTables(A740_AS *As)
         if (t2 == NULL) continue;
         for (ULONG j = 0; j < 512u; j++) {
             if (t2->L3Va[j] != NULL) {
-                MmFreeContiguousMemorySpecifyCache((PVOID)t2->L3Va[j], PAGE_SIZE, MmNonCached);
+                FreeContig36Cached((PVOID)t2->L3Va[j], PAGE_SIZE);
             }
         }
         if (t2->Va != NULL) {
-            MmFreeContiguousMemorySpecifyCache((PVOID)t2->Va, PAGE_SIZE, MmNonCached);
+            FreeContig36Cached((PVOID)t2->Va, PAGE_SIZE);
         }
         ExFreePoolWithTag(t2, A740_POOL_TAG);
         As->L2[i] = NULL;
     }
     if (As->L1Va != NULL) {
-        MmFreeContiguousMemorySpecifyCache((PVOID)As->L1Va, PAGE_SIZE, MmNonCached);
+        FreeContig36Cached((PVOID)As->L1Va, PAGE_SIZE);
         As->L1Va = NULL;
         As->L1Pa = 0ULL;
     }
@@ -1209,7 +1315,7 @@ A740_AS *HwAsCreate(USHORT Asid, ULONG CtxSeqno)
     as->LastSubmitFence = 0u;
     as->ProcessTag = NULL;
     KeInitializeMutex(&as->Lock, 0);
-    as->L1Va = (volatile ULONGLONG *)AllocContig36(PAGE_SIZE, &as->L1Pa);
+    as->L1Va = (volatile ULONGLONG *)AllocContig36Cached(PAGE_SIZE, &as->L1Pa);
     if (as->L1Va == NULL) {
         ExFreePoolWithTag(as, A740_POOL_TAG);
         return NULL;
@@ -1272,10 +1378,13 @@ A740_AS *HwDefaultAs(VOID)
     return g_DefaultAs;
 }
 
+static volatile LONG g_AsidLastFence[A740_ASID_TABLE_SIZE] = {0};
+
 ULONGLONG HwAsTtbr0Pa(const A740_AS *As)   { return (As != NULL) ? As->L1Pa : 0ULL; }
 USHORT    HwAsId(const A740_AS *As)        { return (As != NULL) ? As->Asid : 0u; }
 PVOID     HwAsProcessTag(const A740_AS *As){ return (As != NULL) ? As->ProcessTag : NULL; }
 ULONG     HwAsLastFence(const A740_AS *As) { return (As != NULL) ? As->LastSubmitFence : 0u; }
+ULONG     HwAsidLastFence(USHORT Asid)     { return (Asid < A740_ASID_TABLE_SIZE) ? (ULONG)InterlockedCompareExchange(&g_AsidLastFence[Asid], 0, 0) : 0u; }
 
 /* Kernel TTBR1 global 3-level table mapper (L1 slot 0 only, covers SQE/RING/MEMPTRS/PWRUP/PREEMPT) */
 static BOOLEAN KernTtbr1MapLocked(ULONGLONG Off, ULONGLONG ContigPa, SIZE_T Pages, ULONGLONG Attr)
@@ -1291,7 +1400,7 @@ static BOOLEAN KernTtbr1MapLocked(ULONGLONG Off, ULONGLONG ContigPa, SIZE_T Page
         if (g_Cb0KernL2 == NULL) {
             g_Cb0KernL2 = (A740_L2_TABLE *)ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(A740_L2_TABLE), A740_POOL_TAG);
             if (g_Cb0KernL2 == NULL) return FALSE;
-            g_Cb0KernL2->Va = (volatile ULONGLONG *)AllocContig36(PAGE_SIZE, &g_Cb0KernL2->Pa);
+            g_Cb0KernL2->Va = (volatile ULONGLONG *)AllocContig36Cached(PAGE_SIZE, &g_Cb0KernL2->Pa);
             if (g_Cb0KernL2->Va == NULL) {
                 ExFreePoolWithTag(g_Cb0KernL2, A740_POOL_TAG);
                 g_Cb0KernL2 = NULL;
@@ -1302,7 +1411,7 @@ static BOOLEAN KernTtbr1MapLocked(ULONGLONG Off, ULONGLONG ContigPa, SIZE_T Page
         }
         if (g_Cb0KernL2->L3Va[l2i] == NULL) {
             ULONGLONG l3Pa = 0;
-            volatile ULONGLONG *l3 = (volatile ULONGLONG *)AllocContig36(PAGE_SIZE, &l3Pa);
+            volatile ULONGLONG *l3 = (volatile ULONGLONG *)AllocContig36Cached(PAGE_SIZE, &l3Pa);
             if (l3 == NULL) return FALSE;
             DmbSy();
             g_Cb0KernL2->Va[l2i] = l3Pa | 3ULL;
@@ -1330,7 +1439,7 @@ static BOOLEAN KernTtbr1MapMdlLocked(ULONGLONG Off, PMDL Mdl, SIZE_T Pages, ULON
         if (g_Cb0KernL2 == NULL) {
             g_Cb0KernL2 = (A740_L2_TABLE *)ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(A740_L2_TABLE), A740_POOL_TAG);
             if (g_Cb0KernL2 == NULL) return FALSE;
-            g_Cb0KernL2->Va = (volatile ULONGLONG *)AllocContig36(PAGE_SIZE, &g_Cb0KernL2->Pa);
+            g_Cb0KernL2->Va = (volatile ULONGLONG *)AllocContig36Cached(PAGE_SIZE, &g_Cb0KernL2->Pa);
             if (g_Cb0KernL2->Va == NULL) {
                 ExFreePoolWithTag(g_Cb0KernL2, A740_POOL_TAG);
                 g_Cb0KernL2 = NULL;
@@ -1341,7 +1450,7 @@ static BOOLEAN KernTtbr1MapMdlLocked(ULONGLONG Off, PMDL Mdl, SIZE_T Pages, ULON
         }
         if (g_Cb0KernL2->L3Va[l2i] == NULL) {
             ULONGLONG l3Pa = 0;
-            volatile ULONGLONG *l3 = (volatile ULONGLONG *)AllocContig36(PAGE_SIZE, &l3Pa);
+            volatile ULONGLONG *l3 = (volatile ULONGLONG *)AllocContig36Cached(PAGE_SIZE, &l3Pa);
             if (l3 == NULL) return FALSE;
             DmbSy();
             g_Cb0KernL2->Va[l2i] = l3Pa | 3ULL;
@@ -1359,17 +1468,17 @@ static VOID KernTtbr1FreeLocked(VOID)
     if (g_Cb0KernL2 != NULL) {
         for (ULONG j = 0; j < 512u; j++) {
             if (g_Cb0KernL2->L3Va[j] != NULL) {
-                MmFreeContiguousMemorySpecifyCache((PVOID)g_Cb0KernL2->L3Va[j], PAGE_SIZE, MmNonCached);
+                FreeContig36Cached((PVOID)g_Cb0KernL2->L3Va[j], PAGE_SIZE);
             }
         }
         if (g_Cb0KernL2->Va != NULL) {
-            MmFreeContiguousMemorySpecifyCache((PVOID)g_Cb0KernL2->Va, PAGE_SIZE, MmNonCached);
+            FreeContig36Cached((PVOID)g_Cb0KernL2->Va, PAGE_SIZE);
         }
         ExFreePoolWithTag(g_Cb0KernL2, A740_POOL_TAG);
         g_Cb0KernL2 = NULL;
     }
     if (g_Cb0KernL1Va != NULL) {
-        MmFreeContiguousMemorySpecifyCache((PVOID)g_Cb0KernL1Va, PAGE_SIZE, MmNonCached);
+        FreeContig36Cached((PVOID)g_Cb0KernL1Va, PAGE_SIZE);
         g_Cb0KernL1Va = NULL;
         g_Cb0KernL1Pa = 0ULL;
     }
@@ -1819,14 +1928,18 @@ static BOOLEAN BootPowerAndGmuLocked(PUCHAR fwBuf)
 
         RtlZeroMemory(hfiMsg, sizeof(hfiMsg));
         hfiMsg[0] = 12u; hfiMsg[1] = 1u; hfiMsg[2] = 0u;
-        if (!HfiSendWait(hfiVa, 3u, 11u, hfiMsg, 3u, "ACD_ENABLE")) return FALSE;
-
-        RtlZeroMemory(hfiMsg, sizeof(hfiMsg));
-        hfiMsg[0] = 1u; hfiMsg[1] = 0x3FEu; hfiMsg[2] = 1u; hfiMsg[3] = 9u;
-        for (ULONG i = 1; i < 10u; i++) {
-            hfiMsg[4u + (i - 1u)] = kUkeGpuOpps[i].AcdVal;
+        if (HfiSendWait(hfiVa, 3u, 11u, hfiMsg, 3u, "ACD_ENABLE")) {
+            RtlZeroMemory(hfiMsg, sizeof(hfiMsg));
+            hfiMsg[0] = 1u; hfiMsg[1] = 0x3FEu; hfiMsg[2] = 1u; hfiMsg[3] = 9u;
+            for (ULONG i = 1; i < 10u; i++) {
+                hfiMsg[4u + (i - 1u)] = kUkeGpuOpps[i].AcdVal;
+            }
+            if (!HfiSendWait(hfiVa, 4u, 7u, hfiMsg, 36u, "ACD_TABLE")) {
+                LogPrint("hw: UKE HFI ACD_TABLE declined by GMU, continuing without ACD\n");
+            }
+        } else {
+            LogPrint("hw: UKE HFI ACD_ENABLE declined by GMU, continuing without ACD\n");
         }
-        if (!HfiSendWait(hfiVa, 4u, 7u, hfiMsg, 36u, "ACD_TABLE")) return FALSE;
 
         hfiMsg[0] = 0u;
         if (!HfiSendWait(hfiVa, 5u, 14u, hfiMsg, 1u, "CORE_START")) return FALSE;
@@ -1839,7 +1952,7 @@ static BOOLEAN BootPowerAndGmuLocked(PUCHAR fwBuf)
         }
         g_IfpcEnabled = FALSE;
         g_HfiVa = hfiVa;
-        g_HfiSeq = 9u;
+        g_HfiSeq = 10u;
         InterlockedExchange(&g_CurrentFState, 0);
         InterlockedExchange64(&g_CurrentFreqHz, (LONGLONG)A740_MAX_FREQ_HZ);
         LogPrint("hw: UKE GMU HFI/ACD ready gv1=%x gv9=%x sh0=%x mc0=%x acv=%x cn0=%x mask=%x PLL0 L=%x\n",
@@ -1847,23 +1960,42 @@ static BOOLEAN BootPowerAndGmuLocked(PUCHAR fwBuf)
                  ddrWaitMask, R32(g_Gpucc, GPUCC_PLL0_BASE + 0x04u));
     }
 #else
-    /* 5 HFI messages: PERF_TBL, BW_TBL, CORE_START, START, DCVS_VOTE */
+    /* HFI startup sequence (exact mainline a6xx_hfi.c: a6xx_hfi_start):
+     * PERF_TBL -> BW_TBL -> ACD (FEATURE_CTRL + MSG_ACD) -> CORE_START -> START -> DCVS_VOTE */
     {
         static const ULONG kGv[10] = { 0u,3408385u,3408385u,3670530u,3932675u,4194820u,5243653u,8389382u,9438215u,12583944u };
         static const ULONG kGk[10] = { 0u,124800u,220000u,295000u,348000u,401000u,475000u,550000u,615000u,680000u };
         static const ULONG kMv[3]  = { 0u,4194818u,8389379u };
-        static const ULONG kMk[3]  = { 0u,220000u,550000u };
-        /* Exact mainline Linux a6xx_gmu.c:1683-1697 + a7xx_catalog.c A740 ACV perfmode:
-         * ACV perfmode=BIT(3) (0x60000008) is ONLY voted when bw >= perfmode_bw (16500000 kBps,
-         * i.e. kDdr[9] @ 680 MHz). All lower levels kDdr[1..8] MUST vote ACV=0x60000000 (perfmode=0)
-         * so DDR/SH0/MC0 are not pinned to high-power perfmode at idle/low-freq OPPs! */
-        static const ULONG kDdr[10][3] = {
-            {1073741824u,1073741824u,1073741824u},{1610614770u,1610614770u,1610612736u},
-            {1610615593u,1610615593u,1610612736u},{1610618520u,1610618520u,1610612736u},
-            {1610619090u,1610619090u,1610612736u},{1610620518u,1610620518u,1610612736u},
-            {1610622914u,1610622914u,1610612736u},{1610624592u,1610624592u,1610612736u},
-            {1610626448u,1610626448u,1610612736u},{1610628450u,1610628450u,1610612744u},
+        /* Mainline sm8550.dtsi gmu_opp_table: {0, 200000, 500000} kHz */
+        static const ULONG kMk[3]  = { 0u,200000u,500000u };
+        /* Mainline sm8550.dtsi opp-peak-kBps + intermediate steps (kBps -> 14-bit BCM vote_x & vote_y) */
+        static const ULONG kBwKbps[10] = {
+            0u, 2136718u, 3000000u, 6074218u, 6671875u,
+            8171875u, 10687500u, 12449218u, 14398437u, 16500000u
         };
+        CMD_DB_BCM bcmSh0, bcmMc0, bcmAcv;
+        ULONG sh0Addr = 327684u, mc0Addr = 327680u, acvAddr = 327784u;
+        ULONG sh0Unit = 1050000u, mc0Unit = 1050000u;
+        USHORT sh0Width = 16u, mc0Width = 4u;
+        UCHAR sh0Vcd = 0u, mc0Vcd = 1u, acvVcd = 2u;
+        ULONG ddrWaitMask = 0u;
+        BOOLEAN acdEnabled = FALSE;
+
+        if (CmdDbLookupBcm("SH0", &bcmSh0) && bcmSh0.Addr != 0u &&
+            bcmSh0.Unit >= 1000u && bcmSh0.Width >= 1u && bcmSh0.Width <= 64u) {
+            sh0Addr = bcmSh0.Addr; sh0Unit = bcmSh0.Unit; sh0Width = bcmSh0.Width; sh0Vcd = bcmSh0.Vcd;
+        }
+        if (CmdDbLookupBcm("MC0", &bcmMc0) && bcmMc0.Addr != 0u &&
+            bcmMc0.Unit >= 1000u && bcmMc0.Width >= 1u && bcmMc0.Width <= 64u) {
+            mc0Addr = bcmMc0.Addr; mc0Unit = bcmMc0.Unit; mc0Width = bcmMc0.Width; mc0Vcd = bcmMc0.Vcd;
+        }
+        if (CmdDbLookupBcm("ACV", &bcmAcv) && bcmAcv.Addr != 0u) {
+            acvAddr = bcmAcv.Addr; acvVcd = bcmAcv.Vcd;
+        }
+        if (sh0Vcd != mc0Vcd) ddrWaitMask |= (1u << 0);
+        if (mc0Vcd != acvVcd) ddrWaitMask |= (1u << 1);
+        ddrWaitMask |= (1u << 2);
+
         RtlZeroMemory(hfiMsg, sizeof(hfiMsg));
         hfiMsg[0] = 10u; hfiMsg[1] = 3u;
         for (ULONG i = 0; i < 10u; i++) {
@@ -1873,37 +2005,65 @@ static BOOLEAN BootPowerAndGmuLocked(PUCHAR fwBuf)
         if (!HfiSendWait(hfiVa, 1u, 4u, hfiMsg, 58u, "PERF_TBL")) return FALSE;
 
         RtlZeroMemory(hfiMsg, sizeof(hfiMsg));
-        hfiMsg[0] = 10u; hfiMsg[1] = 1u; hfiMsg[2] = 3u; hfiMsg[3] = 1u; hfiMsg[4] = 7u;
+        hfiMsg[0] = 10u; hfiMsg[1] = 1u; hfiMsg[2] = 3u; hfiMsg[3] = 1u; hfiMsg[4] = ddrWaitMask;
         hfiMsg[5] = 327736u; hfiMsg[11] = 1073741824u; hfiMsg[17] = 1610612737u;
-        hfiMsg[23] = 327684u; hfiMsg[24] = 327680u; hfiMsg[25] = 327784u;
+        hfiMsg[23] = sh0Addr; hfiMsg[24] = mc0Addr; hfiMsg[25] = acvAddr;
         for (ULONG i = 0; i < 10u; i++) {
-            hfiMsg[31u + 8u * i + 0u] = kDdr[i][0];
-            hfiMsg[31u + 8u * i + 1u] = kDdr[i][1];
-            hfiMsg[31u + 8u * i + 2u] = kDdr[i][2];
+            uint32_t ddrCmds[3];
+            A740BuildDdrBwEntry(kBwKbps[i],
+                                sh0Unit, sh0Width, sh0Vcd,
+                                mc0Unit, mc0Width, mc0Vcd,
+                                acvVcd, ddrCmds);
+            hfiMsg[31u + 8u * i + 0u] = ddrCmds[0];
+            hfiMsg[31u + 8u * i + 1u] = ddrCmds[1];
+            hfiMsg[31u + 8u * i + 2u] = ddrCmds[2];
         }
         if (!HfiSendWait(hfiVa, 2u, 3u, hfiMsg, 159u, "BW_TBL")) return FALSE;
+
+        /* Mainline a6xx_hfi.c:866-889 a6xx_hfi_enable_acd():
+         * 1. HFI_H2F_FEATURE_CTRL (msg 11) with HFI_FEATURE_ACD (12), enable=1, data=0
+         * 2. HFI_H2F_MSG_ACD (msg 7) with 36-word a6xx_hfi_acd_table payload (sm8550.dtsi OPPs 2..9)
+         * Non-fatal fallback if GMU firmware declines ACD on a host without AOSS QMP notification. */
+        hfiMsg[0] = A740_HFI_FEATURE_ACD; hfiMsg[1] = 1u; hfiMsg[2] = 0u;
+        if (HfiSendWait(hfiVa, 3u, A740_HFI_H2F_MSG_FEATURE_CTRL, hfiMsg, 3u, "FEATURE_ACD")) {
+            uint32_t acdPay[A740_HFI_ACD_PAYLOAD_DWORDS];
+            A740BuildSm8550AcdPayload(acdPay);
+            for (ULONG i = 0u; i < A740_HFI_ACD_PAYLOAD_DWORDS; i++) {
+                hfiMsg[i] = acdPay[i];
+            }
+            if (HfiSendWait(hfiVa, 4u, A740_HFI_H2F_MSG_ACD, hfiMsg, A740_HFI_ACD_PAYLOAD_DWORDS, "ACD_TBL")) {
+                acdEnabled = TRUE;
+            } else {
+                LogPrint("hw: HFI ACD_TBL declined by GMU, continuing without ACD\n");
+            }
+        } else {
+            LogPrint("hw: HFI FEATURE_ACD declined by GMU, continuing without ACD\n");
+        }
+
         hfiMsg[0] = 0u;
-        if (!HfiSendWait(hfiVa, 3u, 14u, hfiMsg, 1u, "CORE_START")) return FALSE;
-        if (!HfiSendWait(hfiVa, 4u, 10u, hfiMsg, 0u, "START")) return FALSE;
+        if (!HfiSendWait(hfiVa, 5u, 14u, hfiMsg, 1u, "CORE_START")) return FALSE;
+        if (!HfiSendWait(hfiVa, 6u, 10u, hfiMsg, 0u, "START")) return FALSE;
         hfiMsg[0] = 1u; hfiMsg[1] = 1u; hfiMsg[2] = 1u;
-        if (!HfiSendWait(hfiVa, 5u, 30u, hfiMsg, 3u, "DCVS_VOTE")) return FALSE;
+        if (!HfiSendWait(hfiVa, 7u, 30u, hfiMsg, 3u, "DCVS_VOTE")) return FALSE;
         hfiMsg[0] = 1u; hfiMsg[1] = 9u; hfiMsg[2] = 9u;
-        if (!HfiSendWait(hfiVa, 6u, 30u, hfiMsg, 3u, "DCVS_VOTE_TURBO")) {
+        if (!HfiSendWait(hfiVa, 8u, 30u, hfiMsg, 3u, "DCVS_VOTE_TURBO")) {
             LogPrint("hw: DCVS_VOTE_TURBO(9,9) failed, keeping initial vote\n");
         }
         /* Mainline Linux a7xx_catalog.c (0x43050a01 Adreno 740): ADRENO_QUIRK_IFPC is NOT set.
          * Power savings use HWCG (a740_hwcg) + devfreq simple_ondemand (220..680 MHz) +
-         * 66 ms inactive idle drop (124.8 MHz / bw=1, ACV perfmode=0) + S0ix F2. */
+         * inactive idle drop (124.8 MHz / bw=1, ACV perfmode=0) + S0ix F2. */
         g_IfpcEnabled = FALSE;
         g_HfiVa = hfiVa;
-        g_HfiSeq = 8u;
+        g_HfiSeq = 10u;
         InterlockedExchange(&g_CurrentFState, 0);
         InterlockedExchange64(&g_CurrentFreqHz, (LONGLONG)A740_MAX_FREQ_HZ);
-        LogPrint("hw: GMU PLL0 mode=0x%08x L=0x%08x alpha=0x%08x ifpc=%u hyst=0x%x\n",
+        LogPrint("hw: GMU PLL0 mode=0x%08x L=0x%08x alpha=0x%08x ifpc=%u acd=%u bcm(SH0=%u/%u/%u MC0=%u/%u/%u)\n",
                  R32(g_Gpucc, GPUCC_PLL0_BASE + 0x00u),
                  R32(g_Gpucc, GPUCC_PLL0_BASE + 0x04u),
                  R32(g_Gpucc, GPUCC_PLL0_BASE + 0x08u),
-                 g_IfpcEnabled ? 1u : 0u, A740_GMU_IFPC_HYST_1MS_TICKS);
+                 g_IfpcEnabled ? 1u : 0u, acdEnabled ? 1u : 0u,
+                 sh0Unit, (ULONG)sh0Width, (ULONG)sh0Vcd,
+                 mc0Unit, (ULONG)mc0Width, (ULONG)mc0Vcd);
     }
 #endif
 
@@ -1969,6 +2129,99 @@ static const ULONG kA740Preempt[16] = {
     0x0E17u,0x0E01u,0x8E08u,0x8E28u,0x8E50u,0x0E3Au,0x0E19u,0xB604u,
 };
 
+static uint32_t LlccRd0(void *ctx, uint32_t off)   { (void)ctx; return R32(g_Llcc0, off); }
+static uint32_t LlccRdBc(void *ctx, uint32_t off)  { (void)ctx; return R32(g_LlccBcast, off); }
+static void     LlccWrBc(void *ctx, uint32_t off, uint32_t v) { (void)ctx; W32(g_LlccBcast, off, v); }
+static uint32_t LlccRdAnd(void *ctx, uint32_t off) { (void)ctx; return R32(g_LlccBcastAnd, off); }
+static void     LlccStall(void *ctx, uint32_t us)  { (void)ctx; StallUs(us); }
+#ifdef ADRENO_TARGET_UKE
+static uint32_t LlccRdBank(void *ctx, uint32_t bank, uint32_t off)
+{
+    (void)ctx;
+    if (bank >= SM7675_LLCC_MAX_BANKS || g_LlccBanks[bank] == NULL) {
+        return 0u;
+    }
+    return R32(g_LlccBanks[bank], off);
+}
+#endif
+
+static VOID HwLlcActivateLocked(VOID)
+{
+    A740_LLCC_OPS ops;
+    A740_LLCC_STATE st;
+    ULONG sc0 = 0u, sc1 = 0u;
+
+    if (g_Llcc0 == NULL)        g_Llcc0        = MapIo(A740_PA_LLCC0, A740_SZ_LLCC_MMIO);
+    if (g_LlccBcast == NULL)    g_LlccBcast    = MapIo(A740_PA_LLCC_BCAST, A740_SZ_LLCC_MMIO);
+#ifdef ADRENO_TARGET_UKE
+    g_LlccBanks[0] = g_Llcc0;
+    if (g_Llcc0 == NULL || g_LlccBcast == NULL) {
+        LogPrint("hw: SM7675 LLCC MMIO map failed (llcc0=%p bcast=%p)\n", g_Llcc0, g_LlccBcast);
+        return;
+    }
+    {
+        ULONG nb = (R32(g_Llcc0, LLCC_COMMON_STATUS0) >> LLCC_LB_CNT_SHIFT) & LLCC_LB_CNT_MASK;
+        if (nb > SM7675_LLCC_MAX_BANKS) nb = SM7675_LLCC_MAX_BANKS;
+        for (ULONG b = 1u; b < nb; b++) {
+            if (g_LlccBanks[b] == NULL) {
+                g_LlccBanks[b] = MapIo(A740_PA_LLCC0 + (ULONGLONG)b * SM7675_PA_LLCC_BANK_STRIDE,
+                                       A740_SZ_LLCC_MMIO);
+            }
+            if (g_LlccBanks[b] == NULL) {
+                LogPrint("hw: SM7675 LLCC bank%u MMIO map failed\n", b);
+                return;
+            }
+        }
+    }
+#else
+    if (g_LlccBcastAnd == NULL) g_LlccBcastAnd = MapIo(A740_PA_LLCC_BCAST_AND, A740_SZ_LLCC_MMIO);
+    if (g_Llcc0 == NULL || g_LlccBcast == NULL) {
+        LogPrint("hw: SM8550 LLCC MMIO map failed (llcc0=%p bcast=%p)\n", g_Llcc0, g_LlccBcast);
+        return;
+    }
+#endif
+
+    ops.Ctx          = NULL;
+    ops.ReadLlcc0    = LlccRd0;
+    ops.ReadBcast    = LlccRdBc;
+    ops.WriteBcast   = LlccWrBc;
+    ops.ReadBcastAnd = (g_LlccBcastAnd != NULL) ? LlccRdAnd : NULL;
+    ops.StallUs      = LlccStall;
+#ifdef ADRENO_TARGET_UKE
+    ops.ReadBank     = LlccRdBank;
+#else
+    ops.ReadBank     = NULL;
+#endif
+    RtlZeroMemory(&st, sizeof(st));
+
+    if (A740LlcInitAndActivate(&ops, &st)) {
+        KgslW32(A740_REG_GBIF_SCACHE_CNTL1, A740LlcGbifCntl1(A740_LLCC_SLICE_GPU));
+        KgslW32(A740_REG_GBIF_SCACHE_CNTL0, A740LlcGbifCntl0(A740_LLCC_SLICE_GPU));
+        DsbSy();
+        sc0 = KgslR32(A740_REG_GBIF_SCACHE_CNTL0);
+        sc1 = KgslR32(A740_REG_GBIF_SCACHE_CNTL1);
+        g_LlccGpuActive = TRUE;
+        g_LlccHtwActive = (st.HtwActive != 0) ? TRUE : FALSE;
+    } else {
+        g_LlccGpuActive = FALSE;
+        g_LlccHtwActive = FALSE;
+    }
+
+    LogPrint("hw: %s LLCC ver=0x%08x banks=%u gpu(a0=%x a1=%x a2=%x prog=%d st=%x->%x act=%d) "
+             "htw(a1=%x prog=%d st=%x->%x act=%d) scache=0x%08x/0x%08x\n",
+#ifdef ADRENO_TARGET_UKE
+             "SM7675",
+#else
+             "SM8550",
+#endif
+             st.Version, st.NumBanks,
+             st.GpuAttr0, st.GpuAttr1, st.GpuAttr2, st.GpuProgrammed,
+             st.GpuStatusBefore, st.GpuStatusAfter, st.GpuActive,
+             st.HtwAttr1, st.HtwProgrammed,
+             st.HtwStatusBefore, st.HtwStatusAfter, st.HtwActive,
+             sc0, sc1);
+}
+
 static BOOLEAN ProgramA740AndStartCpLocked(PUCHAR fwBuf)
 {
     ULONG zapLen = 0;
@@ -1983,6 +2236,7 @@ static BOOLEAN ProgramA740AndStartCpLocked(PUCHAR fwBuf)
         KgslW32(0x00AEu, 0x8AA8AA82u);
     }
     for (ULONG i = 0; i < 5u; i++) KgslW32(kA740Gbif[i][0], kA740Gbif[i][1]);
+    HwLlcActivateLocked();
 
     KgslW32(0x0E3Au, 0x010240E0u); KgslW32(0x050Bu, 0xFFFFFFFFu);
     KgslW32(0x0E09u, 0xFFFFF000u); KgslW32(0x0E0Au, 0x0001FFFFu);
@@ -2410,7 +2664,17 @@ static BOOLEAN ProgramA740AndStartCpLocked(PUCHAR fwBuf)
         g_PreemptRecVa[1]->rptr = r1Wptr;
         g_PreemptRecVa[1]->wptr = r1Wptr;
 
-        /* Switch back RING[1] -> RING[2] cleanly so default medium ring 2 is active */
+        /* Switch back RING[1] -> RING[2] and re-arm RING[2] pseudo-reg + YIELD before testing 2 -> 0!
+         * Restoring an already-empty ring (rptr==wptr) without re-executing CP_SET_PSEUDO_REG left
+         * SQE's NON_SECURE_SAVE_ADDR uninitialized on the very next switch out of RING[2]. */
+        pseudo2Dw = A740EmitSetPseudoReg(pseudoPkt, 24u, rec2Iova, postIova, g_PostambleLen);
+        r2va[r2Wptr++] = Pm4Type7(0x17u, 1u); r2va[r2Wptr++] = A740_CP_THREAD_BR;
+        for (uint32_t k = 0u; k < pseudo2Dw; k++) {
+            r2va[r2Wptr++] = pseudoPkt[k];
+        }
+        r2va[r2Wptr++] = Pm4Type7(0x17u, 1u); r2va[r2Wptr++] = A740_CP_THREAD_BOTH;
+        r2va[r2Wptr++] = Pm4Type7(A740_CP_CONTEXT_SWITCH_YIELD, 4u);
+        r2va[r2Wptr++] = 0u; r2va[r2Wptr++] = 0u; r2va[r2Wptr++] = 1u; r2va[r2Wptr++] = 0u;
         g_PreemptRecVa[2]->wptr = r2Wptr;
         DmbSy();
         KgslW32(0x0037u, 0xFFFFFFFFu);
@@ -2439,10 +2703,61 @@ static BOOLEAN ProgramA740AndStartCpLocked(PUCHAR fwBuf)
             g_PreemptSelfTestFailed = TRUE;
             return FALSE;
         }
-        LogPrint("hw: 4-ring HW preemption SELF-TEST PASSED (0->2->1+IB1->2 in %uus, cntl=0x%x, int0=0x%x, r0=%u r1=%u r2=%u)\n",
+        g_RingWptr[2] = r2Wptr;
+        g_MemptrsVa[MEMPTRS_RING(2u) + MEMPTRS_OFF_RPTR] = r2Wptr;
+        g_PreemptRecVa[2]->rptr = r2Wptr;
+        g_PreemptRecVa[2]->wptr = r2Wptr;
+
+        /* Step 3: Live test RING[2] -> RING[0] and re-arm RING[0] pseudo-reg + YIELD so
+         * DWM's first REALTIME ring 0 submission executes immediately with zero boot fault! */
+        ULONGLONG smmu0Iova = g_KernVaBase + A740_OFF_PREEMPT_SMMU;
+        uint32_t pseudo0Dw = A740EmitSetPseudoReg(pseudoPkt, 24u, rec0Iova, postIova, g_PostambleLen);
+        r0va[r0Wptr++] = Pm4Type7(0x17u, 1u); r0va[r0Wptr++] = A740_CP_THREAD_BR;
+        for (uint32_t k = 0u; k < pseudo0Dw; k++) {
+            r0va[r0Wptr++] = pseudoPkt[k];
+        }
+        r0va[r0Wptr++] = Pm4Type7(0x17u, 1u); r0va[r0Wptr++] = A740_CP_THREAD_BOTH;
+        r0va[r0Wptr++] = Pm4Type7(A740_CP_CONTEXT_SWITCH_YIELD, 4u);
+        r0va[r0Wptr++] = 0u; r0va[r0Wptr++] = 0u; r0va[r0Wptr++] = 1u; r0va[r0Wptr++] = 0u;
+        A740_CP_SMMU_INFO *sinfo0 = (A740_CP_SMMU_INFO *)g_PreemptSmmuVa;
+        sinfo0->ttbr0 = initDefTtbr0;
+        sinfo0->context_idr = 0u;
+        g_PreemptRecVa[0]->wptr = r0Wptr;
+        DmbSy();
+        KgslW32(0x0037u, 0xFFFFFFFFu);
+        DsbSy();
+        KgslW32(REG_A7XX_CP_CONTEXT_SWITCH_SMMU_INFO_LO, (ULONG)smmu0Iova);
+        KgslW32(REG_A7XX_CP_CONTEXT_SWITCH_SMMU_INFO_HI, (ULONG)(smmu0Iova >> 32));
+        KgslW32(REG_A7XX_CP_CONTEXT_SWITCH_PRIV_NON_SECURE_RESTORE_LO, (ULONG)rec0Iova);
+        KgslW32(REG_A7XX_CP_CONTEXT_SWITCH_PRIV_NON_SECURE_RESTORE_HI, (ULONG)(rec0Iova >> 32));
+        DmbSy();
+        KgslW32(REG_A7XX_CP_CONTEXT_SWITCH_CNTL, testCntl);
+        DmbSy();
+        BOOLEAN sw0Ok = FALSE;
+        for (ULONG i = 0; i < 200u; i++) {
+            DmbSy();
+            if ((KgslR32(REG_A7XX_CP_CONTEXT_SWITCH_CNTL) & A7XX_CP_CTX_SW_CNTL_STOP) == 0u &&
+                (KgslR32(0x0806u) & KGSL_RING_MASK) == r0Wptr) {
+                sw0Ok = TRUE;
+                break;
+            }
+            StallUs(100u);
+        }
+        if (!sw0Ok || KgslR32(0x0823u) != 0u) {
+            LogPrint("hw: 4-ring HW preemption SELF-TEST(2->0) FAILED (cntl=0x%x cpInt=0x%x rptr=0x%x) -> single-ring fallback!\n",
+                     KgslR32(REG_A7XX_CP_CONTEXT_SWITCH_CNTL), KgslR32(0x0823u), KgslR32(0x0806u));
+            KgslW32(REG_A7XX_CP_CONTEXT_SWITCH_CNTL, 0u);
+            g_PreemptSelfTestFailed = TRUE;
+            return FALSE;
+        }
+        g_RingWptr[0] = r0Wptr;
+        g_MemptrsVa[MEMPTRS_RING(0u) + MEMPTRS_OFF_RPTR] = r0Wptr;
+        g_PreemptRecVa[0]->rptr = r0Wptr;
+        g_PreemptRecVa[0]->wptr = r0Wptr;
+        LogPrint("hw: 4-ring HW preemption SELF-TEST PASSED (0->2->1+IB1->2->0 in %uus, cntl=0x%x, int0=0x%x, r0=%u r1=%u r2=%u)\n",
                  waitUs, KgslR32(REG_A7XX_CP_CONTEXT_SWITCH_CNTL), KgslR32(0x0201u),
                  r0Wptr, r1Wptr, r2Wptr);
-        g_CurRing = 2u;
+        g_CurRing = 0u;
         baseFence = 4u;
     } else {
         /* Single-ring mode: disable ringbuffer protected mode ONCE at boot (mainline a7xx_preempt_start
@@ -2550,7 +2865,9 @@ static VOID HwStopLockedEx(BOOLEAN PreserveUserAs)
     BOOLEAN safeFreeCb0 = TRUE, safeFreeGmu = TRUE;
 
     HaltCpLocked();
+    KeWaitForSingleObject(&g_DcvsLock, Executive, KernelMode, FALSE, NULL);
     g_HwReady = FALSE;
+    g_HfiVa = NULL;
     safeFreeCb0 = DisableCb0Locked();
 
     if (g_ZapLoaded) {
@@ -2639,7 +2956,17 @@ static VOID HwStopLockedEx(BOOLEAN PreserveUserAs)
     UnmapIo(&g_Gpucc, SZ_GPUCC);   UnmapIo(&g_Gcc, SZ_GCC);
     UnmapIo(&g_Rsc, SZ_APPS_RSC_DRV2); UnmapIo(&g_CmdDb, SZ_CMD_DB);
     UnmapIo(&g_Tsens2, SZ_TSENS2);     UnmapIo(&g_Gicd, SZ_GICD);
+    UnmapIo(&g_Llcc0, A740_SZ_LLCC_MMIO);
+    g_LlccBanks[0] = NULL;
+    for (ULONG b = 1u; b < SM7675_LLCC_MAX_BANKS; b++) {
+        UnmapIo(&g_LlccBanks[b], A740_SZ_LLCC_MMIO);
+    }
+    UnmapIo(&g_LlccBcast, A740_SZ_LLCC_MMIO);
+    UnmapIo(&g_LlccBcastAnd, A740_SZ_LLCC_MMIO);
+    g_LlccGpuActive = FALSE;
+    g_LlccHtwActive = FALSE;
     g_HwWedged = FALSE;
+    KeReleaseMutex(&g_DcvsLock, FALSE);
 }
 
 static VOID HwStopLocked(VOID)
@@ -2705,9 +3032,10 @@ static BOOLEAN ProgramCb0Locked(BOOLEAN SplitMode)
     ULONGLONG ttbr1 = SplitMode ? (g_Cb0KernL1Pa | ((ULONGLONG)A740_ASID_KERNEL_CB0 << 48))
                                 : ((ULONGLONG)A740_ASID_KERNEL_CB0 << 48);
 #ifdef ADRENO_TARGET_UKE
-    ULONG actlr = 0x0000032Bu;
+    ULONG actlr = 0x0000032Bu; /* Includes PREFETCH_DEEP (0x300) | CPRE (0x2) | CMTLB (0x1) */
 #else
-    ULONG actlr = 0x00000301u;
+    /* Mainline arm-smmu-qcom.c: PREFETCH_DEEP (3<<8) | CPRE (1<<1) | CMTLB (1<<0) = 0x303 */
+    ULONG actlr = 0x00000303u;
 #endif
 
     g_PrrHwActive = FALSE;
@@ -2794,7 +3122,7 @@ static BOOLEAN HwStartLocked(VOID)
     g_SqePoolVa     = AllocContig36(SQE_POOL_PAGES * PAGE_SIZE, &g_SqePoolPa);
     g_SysPoolVa     = (volatile ULONG *)AllocContig36(SYS_POOL_PAGES * PAGE_SIZE, &g_SysPoolPa);
     g_PreemptSmmuVa = (A740_CP_SMMU_INFO *)AllocContig36(PREEMPT_SMMU_PAGES * PAGE_SIZE, &g_PreemptSmmuPa);
-    g_Cb0KernL1Va   = (volatile ULONGLONG *)AllocContig36(PAGE_SIZE, &g_Cb0KernL1Pa);
+    g_Cb0KernL1Va   = (volatile ULONGLONG *)AllocContig36Cached(PAGE_SIZE, &g_Cb0KernL1Pa);
     if (g_PrrPageVa == NULL) {
         g_PrrPageVa = AllocContig36(PAGE_SIZE, &g_PrrPagePa);
         if (g_PrrPageVa != NULL) {
@@ -2918,6 +3246,7 @@ static BOOLEAN HwStartLocked(VOID)
         }
     }
 
+    KeWaitForSingleObject(&g_DcvsLock, Executive, KernelMode, FALSE, NULL);
     g_HwReady = TRUE;
     g_HwWedged = FALSE;
     InterlockedExchange(&g_FenceIrqArmed, 0);
@@ -2934,16 +3263,18 @@ static BOOLEAN HwStartLocked(VOID)
     DsbSy();
     (void)KgslR32(0x0038u);
     HwDcvsResetStateLocked();
+    KeReleaseMutex(&g_DcvsLock, FALSE);
     ok = TRUE;
     {
         ULONG g300En = 0, g300P = 0, g300A = 0, gCtlr = 0, gGrp = 0, gPrio = 0, gCfg = 0;
         ULONGLONG gRouter = 0ULL;
         HwReadGicSpiState(A740_GIC_INTID_GPU, &g300En, &g300P, &g300A);
         HwReadGicSpiDetail(A740_GIC_INTID_GPU, &gCtlr, &gGrp, &gPrio, &gCfg, &gRouter);
-        LogPrint("hw: Adreno %llu READY (CHIP_ID=%llx CB0(%s)+CB2+GMU+SQE+ZAP hw_rings=%u preempt=%s prr=%u ifpc=%u gic300=%u/%u/%u ctlr=0x%x grp=%u prio=0x%02x cfg=%u router=0x%llx)\n",
+        LogPrint("hw: Adreno %llu READY (CHIP_ID=%llx CB0(%s)+CB2+GMU+SQE+ZAP hw_rings=%u preempt=%s prr=%u ifpc=%u llcc=%u/%u gic300=%u/%u/%u ctlr=0x%x grp=%u prio=0x%02x cfg=%u router=0x%llx)\n",
                  A740_GPU_ID, A740_CHIP_ID, g_SplitPagetables ? "split-TTBR0/TTBR1" : "legacy-TTBR0",
                  g_ActiveRings, (g_ActiveRings > 1u) ? "on" : "off",
                  g_PrrHwActive ? 1u : 0u, g_IfpcEnabled ? 1u : 0u,
+                 g_LlccGpuActive ? 1u : 0u, g_LlccHtwActive ? 1u : 0u,
                  g300En, g300P, g300A, gCtlr, gGrp, gPrio, gCfg, gRouter);
     }
 
@@ -3010,6 +3341,7 @@ static VOID HwDcvsThreadStop(VOID);
 VOID HwInit(VOID)
 {
     KeInitializeMutex(&g_HwLock, 0);
+    KeInitializeMutex(&g_DcvsLock, 0);
     KeInitializeMutex(&g_TlbLock, 0);
     KeInitializeSpinLock(&g_HwAsidLock);
     A740AsidPoolInit(&g_HwAsidPool);
@@ -3021,6 +3353,8 @@ VOID HwInit(VOID)
     g_FenceEventInit = TRUE;
     g_LastCheckedIrqCount = 0u;
     KeInitializeEvent(&g_DcvsStopEvent, NotificationEvent, FALSE);
+    KeInitializeEvent(&g_DcvsWakeEvent, SynchronizationEvent, FALSE);
+    g_DcvsWakeBoostPending = 0;
     g_DcvsStopInit = TRUE;
     g_DcvsThread = NULL;
     g_HwReady = FALSE; g_HwWedged = FALSE; g_FaultCount = 0;
@@ -3085,12 +3419,14 @@ static volatile LONG g_LastTimeoutCpInt = 0;
 #define A740_RBBM_INT_BASE_MASK   (A740_RBBM_INT_CP_SW | A740_RBBM_INT_ERROR_BITS)
 #define A740_RBBM_INT_ACTIVE_MASK (A740_RBBM_INT_FENCE_BITS | A740_RBBM_INT_BASE_MASK)
 
-/* DIRQL-serialized one-shot arming of BIT(20) CP_CACHE_FLUSH_TS for sleeping fence waiters */
-static BOOLEAN HwArmFenceIrqSyncCb(PVOID Context)
+static VOID HwPreemptTriggerDirql(VOID);
+static BOOLEAN HwAnyOtherRingPendingDirql(VOID);
+
+/* DIRQL-only one-shot arming of BIT(20) CP_CACHE_FLUSH_TS */
+static VOID HwArmFenceIrqDirql(VOID)
 {
-    UNREFERENCED_PARAMETER(Context);
     if (!g_HwReady || g_HwWedged || g_Kgsl == NULL) {
-        return TRUE;
+        return;
     }
     if (InterlockedCompareExchange(&g_FenceIrqArmed, 0, 0) == 0) {
         KgslW32(0x0037u, A740_RBBM_INT_FENCE_BITS);
@@ -3102,22 +3438,36 @@ static BOOLEAN HwArmFenceIrqSyncCb(PVOID Context)
         InterlockedExchange(&g_FenceIrqArmed, 1);
         InterlockedIncrement(&g_FenceIrqArmCount);
     }
+}
+
+/* DIRQL-serialized one-shot arming of BIT(20) CP_CACHE_FLUSH_TS for sleeping fence waiters
+ * and stranded secondary rings (prevents 4-ring preemption + one-shot IRQ starvation). */
+static BOOLEAN HwArmFenceIrqSyncCb(PVOID Context)
+{
+    UNREFERENCED_PARAMETER(Context);
+    if (!g_HwReady || g_HwWedged || g_Kgsl == NULL) {
+        return TRUE;
+    }
+    if (HwAnyOtherRingPendingDirql()) {
+        HwPreemptTriggerDirql();
+    }
+    HwArmFenceIrqDirql();
     return TRUE;
 }
 
 static VOID HwArmFenceIrq(VOID)
 {
-    if (!g_HwReady || g_HwWedged || g_Kgsl == NULL || KeGetCurrentIrql() != PASSIVE_LEVEL) {
+    if (!g_HwReady || g_HwWedged || g_Kgsl == NULL || KeGetCurrentIrql() > DISPATCH_LEVEL) {
         return;
     }
     if (g_DxgkSyncValid && g_DxgkSync.DxgkCbSynchronizeExecution != NULL) {
         BOOLEAN syncRet = FALSE;
         NTSTATUS st = g_DxgkSync.DxgkCbSynchronizeExecution(
             g_DxgkSync.DeviceHandle, HwArmFenceIrqSyncCb, NULL, 0u, &syncRet);
-        if (!NT_SUCCESS(st)) {
+        if (!NT_SUCCESS(st) && KeGetCurrentIrql() == PASSIVE_LEVEL) {
             (void)HwArmFenceIrqSyncCb(NULL);
         }
-    } else {
+    } else if (KeGetCurrentIrql() == PASSIVE_LEVEL) {
         (void)HwArmFenceIrqSyncCb(NULL);
     }
 }
@@ -3127,7 +3477,7 @@ static VOID HwFencedWriteDirql(ULONG RegDw, ULONG Val, ULONG Mask)
 {
     KgslW32(RegDw, Val);
     DmbSy();
-    if (g_Gmu == NULL) return;
+    if (g_Gmu == NULL || !g_IfpcEnabled) return;
     for (ULONG i = 0; i < 64u; i++) {
         if ((GmuDwR32(0x23B13u) & Mask) == 0u) return;
         KeStallExecutionProcessor(5u);
@@ -3141,6 +3491,14 @@ static VOID HwPreemptKeepaliveDirql(BOOLEAN On)
     if (g_Gmu != NULL && g_IfpcEnabled) {
         GmuDwW32(REG_A6XX_GMU_PWR_COL_PREEMPT_KEEPALIVE, On ? 1u : 0u);
         DmbSy();
+        if (On) {
+            for (ULONG t = 0; t < 200u; t++) {
+                if (GmuDwR32(0x23B10u) == 0u) {
+                    break;
+                }
+                KeStallExecutionProcessor(1u);
+            }
+        }
     }
 }
 
@@ -3166,15 +3524,139 @@ static ULONG HwPickNextRingDirql(VOID)
 
 static VOID HwPreemptIrqDirql(VOID);
 
-/* Reconcile completed HW preemption switch if CP_SW IRQ was raced or delayed */
+/* Reconcile completed HW preemption switch if CP_SW IRQ was raced/delayed,
+ * and recover if CP_CONTEXT_SWITCH_CNTL.STOP=1 deadlocked on an already-idle (rptr==wptr) ring. */
 static VOID HwPreemptReconcileDirql(VOID)
 {
     if (g_ActiveRings > 1u &&
         InterlockedCompareExchange(&g_PreemptState, 0, 0) == A740_PREEMPT_TRIGGERED) {
-        if ((KgslR32(REG_A7XX_CP_CONTEXT_SWITCH_CNTL) & A7XX_CP_CTX_SW_CNTL_STOP) == 0u) {
+        ULONG cntl = KgslR32(REG_A7XX_CP_CONTEXT_SWITCH_CNTL);
+        if ((cntl & A7XX_CP_CTX_SW_CNTL_STOP) == 0u) {
+            /* Clear the latched CP_SW IRQ bit BEFORE completing/retriggering so a stale
+             * CP_SW from this finished switch can never fire into the NEXT in-flight switch! */
+            KgslW32(0x0037u, A740_RBBM_INT_CP_SW);
+            DsbSy();
+            (void)KgslR32(0x0201u);
             HwPreemptIrqDirql();
+            return;
+        }
+        /* Detect idle-ring preemption stall: CP already passed CP_CONTEXT_SWITCH_YIELD and parked
+         * at rptr==wptr with RBBM_STATUS==0x1 (idle) before STOP=1 was latched. */
+        ULONG hwRptr = KgslR32(0x0806u) & KGSL_RING_MASK;
+        ULONG hwWptr = KgslR32(0x0807u) & KGSL_RING_MASK;
+        ULONG rbbmSt = KgslR32(0x0210u);
+        if (hwRptr == hwWptr && (rbbmSt & ~1u) == 0u) {
+            LARGE_INTEGER freq = { 0 };
+            LONGLONG now = KeQueryPerformanceCounter(&freq).QuadPart;
+            LONGLONG t0  = InterlockedCompareExchange64(&g_PreemptTriggerQpc, 0, 0);
+            ULONGLONG elapsedMs = (freq.QuadPart > 0 && now > t0 && t0 > 0)
+                                  ? (((ULONGLONG)(now - t0) * 1000ULL) / (ULONGLONG)freq.QuadPart)
+                                  : 0ULL;
+            if (elapsedMs >= 4ULL && g_CurRing < A740_NR_RINGS && g_RingRestoreWptr[g_CurRing]) {
+                /* Flush queued submit on g_CurRing (ends in CP_CONTEXT_SWITCH_YIELD) to wake SQE */
+                HwFencedWriteDirql(0x0807u, g_RingWptr[g_CurRing], 1u);
+                g_RingRestoreWptr[g_CurRing] = FALSE;
+                InterlockedExchange64(&g_PreemptTriggerQpc, now);
+            }
         }
     }
+}
+
+typedef struct _A740_KICK_YIELD_CTX {
+    ULONG Ring;
+    ULONG NewWptr;
+} A740_KICK_YIELD_CTX;
+
+static BOOLEAN HwKickYieldSyncCb(PVOID Context)
+{
+    const A740_KICK_YIELD_CTX *kc = (const A740_KICK_YIELD_CTX *)Context;
+    if (!g_HwReady || g_HwWedged || g_CurRing != kc->Ring) {
+        return TRUE;
+    }
+    if (InterlockedCompareExchange(&g_PreemptState, 0, 0) != A740_PREEMPT_TRIGGERED) {
+        return TRUE;
+    }
+    g_RingWptr[kc->Ring] = kc->NewWptr;
+    if (g_PreemptRecVa[kc->Ring] != NULL) {
+        g_PreemptRecVa[kc->Ring]->wptr = kc->NewWptr;
+    }
+    DmbSy();
+    /* Re-arm STOP with a fresh 0->1 edge before bumping RB_WPTR so SQE wakes into
+     * SYNC|BOTH + IB1LIST_END(0x0E) + CP_CONTEXT_SWITCH_YIELD cleanly. */
+    HwFencedWriteDirql(REG_A7XX_CP_CONTEXT_SWITCH_CNTL, 0u, 2u);
+    HwFencedWriteDirql(REG_A7XX_CP_CONTEXT_SWITCH_CNTL,
+                       A7XX_CP_CTX_SW_CNTL_LEVEL_RING | A7XX_CP_CTX_SW_CNTL_STOP, 2u);
+    HwFencedWriteDirql(0x0807u, kc->NewWptr, 1u);
+    g_RingRestoreWptr[kc->Ring] = FALSE;
+    InterlockedExchange64(&g_PreemptTriggerQpc, KeQueryPerformanceCounter(NULL).QuadPart);
+    return TRUE;
+}
+
+/* PASSIVE_LEVEL helper called from HwWaitFenceEx: if CP_CONTEXT_SWITCH_CNTL.STOP=1 has stalled
+ * >= 8 ms on an already-idle empty ring (hwRptr == hwWptr, RBBM_STATUS == 0x1), acquire g_HwLock
+ * without blocking submitters, emit SYNC|BOTH + IB1LIST_END + CP_CONTEXT_SWITCH_YIELD onto
+ * g_CurRing, and bump RB_WPTR so SQE wakes up and completes the preemption switch in < 50 us. */
+static VOID HwKickStuckIdlePreempt(VOID)
+{
+    if (g_ActiveRings <= 1u || !g_HwReady || g_HwWedged || g_Kgsl == NULL ||
+        KeGetCurrentIrql() != PASSIVE_LEVEL) {
+        return;
+    }
+    if (InterlockedCompareExchange(&g_PreemptState, 0, 0) != A740_PREEMPT_TRIGGERED) {
+        return;
+    }
+    LARGE_INTEGER freq = { 0 };
+    LONGLONG now = KeQueryPerformanceCounter(&freq).QuadPart;
+    LONGLONG t0  = InterlockedCompareExchange64(&g_PreemptTriggerQpc, 0, 0);
+    if (freq.QuadPart <= 0 || t0 <= 0 || now <= t0) {
+        return;
+    }
+    ULONGLONG elapsedMs = ((ULONGLONG)(now - t0) * 1000ULL) / (ULONGLONG)freq.QuadPart;
+    if (elapsedMs < 8ULL) {
+        return;
+    }
+    LARGE_INTEGER zeroTo;
+    zeroTo.QuadPart = 0LL;
+    if (KeWaitForSingleObject(&g_HwLock, Executive, KernelMode, FALSE, &zeroTo) != STATUS_SUCCESS) {
+        return;
+    }
+    ULONG r = g_CurRing;
+    if (r < A740_NR_RINGS && g_RingVa[r] != NULL &&
+        InterlockedCompareExchange(&g_PreemptState, 0, 0) == A740_PREEMPT_TRIGGERED &&
+        !g_RingRestoreWptr[r]) {
+        ULONG cntl   = KgslR32(REG_A7XX_CP_CONTEXT_SWITCH_CNTL);
+        ULONG hwRptr = KgslR32(0x0806u) & KGSL_RING_MASK;
+        ULONG hwWptr = KgslR32(0x0807u) & KGSL_RING_MASK;
+        ULONG rbbmSt = KgslR32(0x0210u);
+        if ((cntl & A7XX_CP_CTX_SW_CNTL_STOP) != 0u &&
+            hwRptr == hwWptr && (rbbmSt & ~1u) == 0u &&
+            g_RingWptr[r] == hwWptr &&
+            ((hwRptr - hwWptr - 1u) & KGSL_RING_MASK) >= 16u) {
+            volatile ULONG *rva = g_RingVa[r];
+            ULONG w = hwWptr;
+            rva[(w + 0u) & KGSL_RING_MASK] = Pm4Type7(0x17u, 1u);
+            rva[(w + 1u) & KGSL_RING_MASK] = A740_CP_THREAD_SYNC | A740_CP_THREAD_BOTH;
+            rva[(w + 2u) & KGSL_RING_MASK] = Pm4Type7(0x65u, 1u);
+            rva[(w + 3u) & KGSL_RING_MASK] = 0x0000000Eu; /* IB1LIST end */
+            rva[(w + 4u) & KGSL_RING_MASK] = Pm4Type7(A740_CP_CONTEXT_SWITCH_YIELD, 4u);
+            rva[(w + 5u) & KGSL_RING_MASK] = 0u;
+            rva[(w + 6u) & KGSL_RING_MASK] = 0u;
+            rva[(w + 7u) & KGSL_RING_MASK] = 1u;
+            rva[(w + 8u) & KGSL_RING_MASK] = 0u;
+            DmbSy();
+            A740_KICK_YIELD_CTX kc;
+            kc.Ring    = r;
+            kc.NewWptr = (w + 9u) & KGSL_RING_MASK;
+            if (g_DxgkSyncValid && g_DxgkSync.DxgkCbSynchronizeExecution != NULL) {
+                BOOLEAN syncRet = FALSE;
+                (void)g_DxgkSync.DxgkCbSynchronizeExecution(
+                    g_DxgkSync.DeviceHandle, HwKickYieldSyncCb, &kc, 0u, &syncRet);
+            } else {
+                (void)HwKickYieldSyncCb(&kc);
+            }
+        }
+    }
+    KeReleaseMutex(&g_HwLock, FALSE);
 }
 
 /* Exact mainline a6xx_preempt.c: a6xx_preempt_trigger() (called at DIRQL or under SynchronizeExecution) */
@@ -3237,7 +3719,14 @@ static VOID HwPreemptTriggerDirql(VOID)
     HwFencedWriteDirql(REG_A7XX_CP_CONTEXT_SWITCH_PRIV_NON_SECURE_RESTORE_HI, (ULONG)(recIova >> 32), 2u);
 
     g_NextRing = next;
+    InterlockedExchange64(&g_PreemptTriggerQpc, KeQueryPerformanceCounter(NULL).QuadPart);
     InterlockedExchange(&g_PreemptState, A740_PREEMPT_TRIGGERED);
+
+    /* Clear any stale CP_SW IRQ status before arming CP_CONTEXT_SWITCH_CNTL so an older
+     * completed switch can never race HwPreemptIrqDirql() against this new switch. */
+    KgslW32(0x0037u, A740_RBBM_INT_CP_SW);
+    DsbSy();
+    (void)KgslR32(0x0201u);
 
     /* Clean ring-level preemption (LEVEL_RING | STOP): switches cleanly at CP_CONTEXT_SWITCH_YIELD
      * boundaries without corrupting mid-bin GMEM/BV state (no NON_PRIV_SAVE_ADDR needed). */
@@ -3254,6 +3743,20 @@ static VOID HwPreemptIrqDirql(VOID)
     }
     st = KgslR32(REG_A7XX_CP_CONTEXT_SWITCH_CNTL);
     if ((st & A7XX_CP_CTX_SW_CNTL_STOP) != 0u) {
+        ULONG recErr = 0u;
+        if (g_CurRing < A740_NR_RINGS && g_PreemptRecVa[g_CurRing] != NULL) {
+            recErr |= g_PreemptRecVa[g_CurRing]->err_no;
+        }
+        if (g_NextRing < A740_NR_RINGS && g_PreemptRecVa[g_NextRing] != NULL) {
+            recErr |= g_PreemptRecVa[g_NextRing]->err_no;
+        }
+        if ((st & 0x2u) == 0u && recErr == 0u) {
+            /* Spurious/raced CP_SW while hardware is still cleanly switching with zero error:
+             * restore TRIGGERED so the genuine completion CP_SW finishes the switch without
+             * poisoning g_PreemptState to FAULTED. */
+            InterlockedExchange(&g_PreemptState, A740_PREEMPT_TRIGGERED);
+            return;
+        }
         InterlockedExchange(&g_PreemptState, A740_PREEMPT_FAULTED);
         InterlockedIncrement(&g_PreemptFaults);
         g_PendingErrStatus |= A740_RBBM_INT_CP_SW;
@@ -3421,6 +3924,7 @@ static BOOLEAN HwIsFenceDone(ULONG Fence)
 static VOID HwWakeFenceWaiters(BOOLEAN WakeAll)
 {
     KLOCK_QUEUE_HANDLE lq;
+    BOOLEAN hasPending = FALSE;
 
     if (!g_FenceEventInit) {
         return;
@@ -3430,17 +3934,34 @@ static VOID HwWakeFenceWaiters(BOOLEAN WakeAll)
         A740_FENCE_WAITER *w = CONTAINING_RECORD(e, A740_FENCE_WAITER, Link);
         if (WakeAll || HwIsFenceDone(w->TargetFence)) {
             KeSetEvent(&w->Event, IO_VIDEO_INCREMENT, FALSE);
+        } else {
+            hasPending = TRUE;
         }
     }
     KeReleaseInStackQueuedSpinLock(&lq);
+
+    if (!WakeAll && (hasPending || (g_ActiveRings > 1u && HwAnyOtherRingPendingDirql()))) {
+        HwArmFenceIrq();
+        /* Close the narrow window where a waiter's fence retired right before HwArmFenceIrq()
+         * cleared stale BIT(20): re-scan satisfied waiters once after arming BIT(20). */
+        if (hasPending) {
+            KeAcquireInStackQueuedSpinLock(&g_FenceWaiterLock, &lq);
+            for (PLIST_ENTRY e = g_FenceWaiterList.Flink; e != &g_FenceWaiterList; e = e->Flink) {
+                A740_FENCE_WAITER *w = CONTAINING_RECORD(e, A740_FENCE_WAITER, Link);
+                if (HwIsFenceDone(w->TargetFence)) {
+                    KeSetEvent(&w->Event, IO_VIDEO_INCREMENT, FALSE);
+                }
+            }
+            KeReleaseInStackQueuedSpinLock(&lq);
+        }
+    }
 }
 
 VOID HwDpc(VOID)
 {
-    /* Wake all sleeping waiters: because BIT(20) is one-shot disarmed in HwIsr,
-     * satisfied waiters return immediately and any still-pending waiter re-arms BIT(20)
-     * cleanly at PASSIVE_LEVEL with zero lost-wakeup window. */
-    HwWakeFenceWaiters(TRUE);
+    /* Wake ONLY satisfied waiters (eliminating thundering-herd WakeAll storms); if unsatisfied
+     * waiters or another pending ring remain, HwWakeFenceWaiters re-arms BIT(20) once cleanly. */
+    HwWakeFenceWaiters(FALSE);
 }
 
 ULONG HwIrqCount(VOID)
@@ -3843,36 +4364,20 @@ ULONG HwLastSubmittedFence(VOID)
     return (ULONG)InterlockedCompareExchange(&g_LastSubmittedFence, 0, 0);
 }
 
+ULONG HwRingLastSubmittedFence(ULONG Ring)
+{
+    ULONG r = (g_ActiveRings > 1u) ? A740SchedClampPrio(Ring) : 0u;
+    return (ULONG)InterlockedCompareExchange((volatile LONG *)&g_RingSubmittedFence[r], 0, 0);
+}
+
 BOOLEAN HwIsFenceDonePublic(ULONG Fence)
 {
     return HwIsFenceDone(Fence);
 }
 
-ULONG HwConsumeGpuBusyUs(ULONG MaxUs)
-{
-    for (;;) {
-        LONG cur = InterlockedCompareExchange(&g_PendingGpuBusyUs, 0, 0);
-        LONG take;
-        if (cur <= 0) return 0;
-        take = (cur > (LONG)MaxUs) ? (LONG)MaxUs : cur;
-        if (InterlockedCompareExchange(&g_PendingGpuBusyUs, cur - take, cur) == cur) {
-            return (ULONG)take;
-        }
-    }
-}
-
-VOID HwRefundGpuBusyUs(ULONG Us)
-{
-    if (Us == 0) return;
-    if (InterlockedAdd(&g_PendingGpuBusyUs, (LONG)Us) > 80000) {
-        InterlockedExchange(&g_PendingGpuBusyUs, 80000);
-    }
-}
-
 BOOLEAN HwWaitFenceEx(ULONG Fence, ULONG TimeoutMs, BOOLEAN WedgeOnTimeout)
 {
     LARGE_INTEGER freq = { 0 }, t0, now;
-    ULONGLONG busyBefore = HwReadGpuBusyCycles();
 
     if (Fence == 0 || HwIsFenceDone(Fence)) return TRUE;
     if (TimeoutMs == 0u) {
@@ -3892,13 +4397,6 @@ BOOLEAN HwWaitFenceEx(ULONG Fence, ULONG TimeoutMs, BOOLEAN WedgeOnTimeout)
         while ((ULONGLONG)(KeQueryPerformanceCounter(NULL).QuadPart - t0.QuadPart) < spinLimit) {
             YieldProcessor();
             if (HwIsFenceDone(Fence)) {
-                ULONGLONG busyDelta = HwReadGpuBusyCycles() - busyBefore;
-                ULONG busyUs = (ULONG)((busyDelta * 1000ULL) / 19200ULL);
-                if (busyUs > 0u) {
-                    if (InterlockedAdd(&g_PendingGpuBusyUs, (LONG)busyUs) > 80000) {
-                        InterlockedExchange(&g_PendingGpuBusyUs, 80000);
-                    }
-                }
                 return TRUE;
             }
         }
@@ -3923,13 +4421,6 @@ BOOLEAN HwWaitFenceEx(ULONG Fence, ULONG TimeoutMs, BOOLEAN WedgeOnTimeout)
         KeReleaseInStackQueuedSpinLock(&lq);
 
         if (done) {
-            ULONGLONG busyDelta = HwReadGpuBusyCycles() - busyBefore;
-            ULONG busyUs = (ULONG)((busyDelta * 1000ULL) / 19200ULL);
-            if (busyUs > 0u) {
-                if (InterlockedAdd(&g_PendingGpuBusyUs, (LONG)busyUs) > 80000) {
-                    InterlockedExchange(&g_PendingGpuBusyUs, 80000);
-                }
-            }
             return TRUE;
         }
 
@@ -3950,6 +4441,7 @@ BOOLEAN HwWaitFenceEx(ULONG Fence, ULONG TimeoutMs, BOOLEAN WedgeOnTimeout)
              * 3. Re-check HwIsFenceDone(Fence) BEFORE sleeping -> zero lost-wakeup window! */
             KeResetEvent(&waiter.Event);
             HwArmFenceIrq();
+            HwKickStuckIdlePreempt();
             if (HwIsFenceDone(Fence)) {
                 done = TRUE;
                 break;
@@ -3965,13 +4457,6 @@ BOOLEAN HwWaitFenceEx(ULONG Fence, ULONG TimeoutMs, BOOLEAN WedgeOnTimeout)
         KeReleaseInStackQueuedSpinLock(&lq);
 
         if (done || HwIsFenceDone(Fence)) {
-            ULONGLONG busyDelta = HwReadGpuBusyCycles() - busyBefore;
-            ULONG busyUs = (ULONG)((busyDelta * 1000ULL) / 19200ULL);
-            if (busyUs > 0u) {
-                if (InterlockedAdd(&g_PendingGpuBusyUs, (LONG)busyUs) > 80000) {
-                    InterlockedExchange(&g_PendingGpuBusyUs, 80000);
-                }
-            }
             return TRUE;
         }
     } else {
@@ -4022,17 +4507,13 @@ BOOLEAN HwWaitFence(ULONG Fence, ULONG TimeoutMs)
  *   - BW levels strictly match sm8550.dtsi opp-peak-kBps:
  *       2136718 -> kDdr[1], 6074218 -> kDdr[3], 10687500 -> kDdr[6],
  *       12449218 -> kDdr[7], 16500000 -> kDdr[9] (ACV perfmode BIT(3) ONLY on kDdr[9])
- *   - Devfreq simple_ondemand: polling_ms = 50 (mainline window avoids sub-frame aliasing),
- *     upthreshold = 35, downdifferential = 10 (fast ramp-up for 120 Hz UI/3D)
- *   - Inactive idle: 250 ms -> drop to 124.8 MHz / bw=1 (ACV=0)
+ *   - Responsive 120 Hz devfreq simple_ondemand (constants in a740_sched.h):
+ *       polling_ms = 20, upthreshold = 28%, downdifferential = 10%,
+ *       wake-boost floor = OPP4 (475 MHz) for 120 ms,
+ *       inactive idle drop = 600 ms -> 124.8 MHz / bw=1 (ACV=0)
  *   - Thermal cooling: 8 independent gpuss-0..7-thermal zones (TSENS2 1..8),
  *     trip0 = 85000 mC (passive, hyst = 1000 mC), polling-delay-passive = 10 ms,
  *     exact Linux gov_step_wise.c state machine. */
-#define A740_DEVFREQ_POLL_MS          50u
-#define A740_THERMAL_PASSIVE_POLL_MS  10u
-#define A740_INACTIVE_PERIOD_MS       250u
-#define A740_DFSO_UPTHRESHOLD         35ULL
-#define A740_DFSO_DOWNDIFFERENTIAL    10ULL
 #define A740_GPU_TRIP0_MC             85000
 #define A740_GPU_TRIP0_HYST_MC        1000
 #define A740_THERMAL_NO_TARGET        (-1)
@@ -4066,30 +4547,29 @@ typedef struct _A740_GPU_TZ {
     LONG    Target; /* -1 = THERMAL_NO_TARGET, 0..max = cooling state */
 } A740_GPU_TZ;
 
-static ULONG       g_DcvsOppIdx = (A740_ACTIVE_OPP_COUNT - 1u); /* initial_freq = gpu->fast_rate */
-static ULONG       g_IdleSavedOppIdx = 0u;
-static BOOLEAN     g_GpuInactive = FALSE;
-static ULONGLONG   g_DcvsLastBusy = 0;
-static LONGLONG    g_DcvsLastQpc = 0;
-static LONGLONG    g_LastSubmitQpc = 0;
-static LONGLONG    g_IdleStartQpc = 0;
-static ULONGLONG   g_BoostMinHz = 0;
-static LONGLONG    g_BoostEndQpc = 0;
-static ULONG       g_DcvsVotes = 0;
-static ULONG       g_IdleDrops = 0;
-static ULONG       g_GpuCoolState = 0; /* aggregated max across gpuss thermal zones */
-static A740_GPU_TZ g_GpuTz[8];
+static volatile LONG     g_DcvsOppIdx = (LONG)(A740_ACTIVE_OPP_COUNT - 1u); /* initial_freq = gpu->fast_rate */
+static ULONG             g_IdleSavedOppIdx = 0u;
+static volatile LONG     g_GpuInactive = 0;
+static ULONGLONG         g_DcvsLastBusy = 0;
+static LONGLONG          g_DcvsLastQpc = 0;
+static volatile LONGLONG g_LastSubmitQpc = 0;
+static ULONGLONG         g_BoostMinHz = 0;
+static LONGLONG          g_BoostEndQpc = 0;
+static ULONG             g_DcvsVotes = 0;
+static ULONG             g_IdleDrops = 0;
+static ULONG             g_GpuCoolState = 0; /* aggregated max across gpuss thermal zones */
+static A740_GPU_TZ       g_GpuTz[8];
 
 static VOID HwDcvsResetStateLocked(VOID)
 {
     LARGE_INTEGER now = KeQueryPerformanceCounter(NULL);
-    g_DcvsOppIdx = (A740_ACTIVE_OPP_COUNT - 1u);
+    InterlockedExchange(&g_DcvsOppIdx, (LONG)(A740_ACTIVE_OPP_COUNT - 1u));
     g_IdleSavedOppIdx = 0u;
-    g_GpuInactive = FALSE;
+    InterlockedExchange(&g_GpuInactive, 0);
+    InterlockedExchange(&g_DcvsWakeBoostPending, 0);
     g_DcvsLastBusy = HwReadGpuBusyCycles();
     g_DcvsLastQpc = now.QuadPart;
-    g_LastSubmitQpc = now.QuadPart;
-    g_IdleStartQpc = 0;
+    InterlockedExchange64(&g_LastSubmitQpc, now.QuadPart);
     g_BoostMinHz = 0;
     g_BoostEndQpc = 0;
     g_GpuCoolState = 0;
@@ -4203,37 +4683,62 @@ static BOOLEAN HwUpdateGpuThermalLocked(PLONG OutPeakMc)
     return passiveActive;
 }
 
-/* Mainline msm_devfreq_active() + msm_devfreq_boost(gpu, 2) on wake from idle */
-static VOID HwDcvsOnSubmitLocked(VOID)
+/* Lock-free submit hook (mainline msm_devfreq_active() + msm_devfreq_boost(gpu, 2)):
+ * Never acquires g_DcvsLock or blocks HwSubmitPrioEx on GMU HFI polling; signals HwDcvsThread
+ * immediately whenever waking from deep idle OR after an idle gap >= 50 ms at low OPP. */
+static VOID HwDcvsOnSubmitFast(VOID)
 {
     LARGE_INTEGER freq = { 0 }, now = KeQueryPerformanceCounter(&freq);
-    g_LastSubmitQpc = now.QuadPart;
-    if (!g_GpuInactive || !g_HwReady || g_HwWedged || g_HfiVa == NULL || g_Sched.active_fstate != 0u) {
+    LONGLONG prevQpc = InterlockedExchange64(&g_LastSubmitQpc, now.QuadPart);
+    LONG inactive = InterlockedCompareExchange(&g_GpuInactive, 0, 0);
+    ULONG curOpp = (ULONG)InterlockedCompareExchange(&g_DcvsOppIdx, 0, 0);
+    ULONGLONG idleGapMs = 0ULL;
+
+    if (prevQpc > 0 && now.QuadPart > prevQpc && freq.QuadPart > 0) {
+        idleGapMs = ((ULONGLONG)(now.QuadPart - prevQpc) * 1000ULL) / (ULONGLONG)freq.QuadPart;
+    }
+    if (g_DcvsStopInit &&
+        A740DcvsShouldWakeBoost((int)inactive, curOpp, idleGapMs, A740_DEVFREQ_POLL_MS)) {
+        if (InterlockedExchange(&g_DcvsWakeBoostPending, 1) == 0) {
+            KeSetEvent(&g_DcvsWakeEvent, IO_VIDEO_INCREMENT, FALSE);
+        }
+    }
+}
+
+/* Executes under g_DcvsLock on HwDcvsThread (decoupled from g_HwLock submit mutex!) */
+static VOID HwDcvsApplyWakeBoostLocked(VOID)
+{
+    LARGE_INTEGER freq = { 0 }, now = KeQueryPerformanceCounter(&freq);
+    if (!g_HwReady || g_HwWedged || g_HfiVa == NULL || g_Sched.active_fstate != 0u) {
         return;
     }
-
-    g_GpuInactive = FALSE;
     ULONG maxOpp = A740_ACTIVE_OPP_COUNT - 1u;
     ULONG maxAllowedOpp = (g_GpuCoolState < maxOpp) ? (maxOpp - g_GpuCoolState) : 0u;
-    ULONG targetIdx = (g_IdleSavedOppIdx <= maxAllowedOpp) ? g_IdleSavedOppIdx : maxAllowedOpp;
-    /* Always apply 60 ms wake boost (>= opp 2) when waking from idle so
-     * 120 Hz UI touch/scroll animations never drop their first 1-3 frames waiting for devfreq. */
-    g_BoostMinHz = g_Sm8550GpuOppHz[targetIdx] * 2ULL;
-    if (g_BoostMinHz < g_Sm8550GpuOppHz[2]) {
-        g_BoostMinHz = g_Sm8550GpuOppHz[2];
+    LONG wasInactive = InterlockedExchange(&g_GpuInactive, 0);
+    ULONG curOpp = (ULONG)InterlockedCompareExchange(&g_DcvsOppIdx, 0, 0);
+    ULONG baseIdx = wasInactive ? g_IdleSavedOppIdx : curOpp;
+    if (baseIdx > maxAllowedOpp) {
+        baseIdx = maxAllowedOpp;
     }
-    g_BoostEndQpc = now.QuadPart + ((freq.QuadPart * 60LL) / 1000LL);
-    targetIdx = HwFreqToOppIdx(g_BoostMinHz, maxAllowedOpp);
-
-    if (HwDcvsSendVoteLocked(g_Sm8550GpuOppLvl[targetIdx], g_Sm8550GpuBwLvl[targetIdx],
-                             g_Sm8550GpuOppHz[targetIdx], "DCVS_WAKE")) {
-        g_DcvsOppIdx = targetIdx;
+    /* Mainline msm_devfreq_boost(gpu, 2) tuned for 120 Hz UI */
+    g_BoostMinHz = A740DcvsWakeBoostMinHz(g_Sm8550GpuOppHz[baseIdx],
+                                          g_Sm8550GpuOppHz[A740_DCVS_WAKE_BOOST_OPP_IDX]);
+    if (freq.QuadPart > 0) {
+        g_BoostEndQpc = now.QuadPart + ((freq.QuadPart * (LONGLONG)A740_DCVS_WAKE_BOOST_MS) / 1000LL);
+    }
+    ULONG targetIdx = HwFreqToOppIdx(g_BoostMinHz, maxAllowedOpp);
+    if (wasInactive || targetIdx > curOpp) {
+        if (HwDcvsSendVoteLocked(g_Sm8550GpuOppLvl[targetIdx], g_Sm8550GpuBwLvl[targetIdx],
+                                 g_Sm8550GpuOppHz[targetIdx], "DCVS_WAKE")) {
+            InterlockedExchange(&g_DcvsOppIdx, (LONG)targetIdx);
+        }
     }
     g_DcvsLastQpc = now.QuadPart;
     g_DcvsLastBusy = HwReadGpuBusyCycles();
 }
 
-/* Periodic mainline devfreq simple_ondemand (50 ms) + gpuss thermal (10 ms passive) + inactive drop */
+/* Periodic mainline devfreq simple_ondemand (20 ms) + gpuss thermal (10 ms passive) + idle drop.
+ * Guarded strictly by g_DcvsLock (mainline df->lock) — NEVER blocks g_HwLock ring submissions! */
 static BOOLEAN HwDcvsTickLocked(VOID)
 {
     LARGE_INTEGER freq = { 0 }, now;
@@ -4242,6 +4747,10 @@ static BOOLEAN HwDcvsTickLocked(VOID)
 
     if (!g_HwReady || g_HwWedged || g_HfiVa == NULL || g_Gmu == NULL) {
         return FALSE;
+    }
+
+    if (InterlockedExchange(&g_DcvsWakeBoostPending, 0) != 0) {
+        HwDcvsApplyWakeBoostLocked();
     }
 
     passiveActive = HwUpdateGpuThermalLocked(&peakMc);
@@ -4256,21 +4765,22 @@ static BOOLEAN HwDcvsTickLocked(VOID)
 
     ULONG maxOpp = A740_ACTIVE_OPP_COUNT - 1u;
     ULONG maxAllowedOpp = (g_GpuCoolState < maxOpp) ? (maxOpp - g_GpuCoolState) : 0u;
+    ULONG curOpp = (ULONG)InterlockedCompareExchange(&g_DcvsOppIdx, 0, 0);
 
-    /* Idle drop to minimum frequency / bw=1 (ACV=0) when GPU idle */
-    if (!g_GpuInactive) {
+    /* Inactive idle drop -> min OPP / bw=1 (ACV=0) when GPU idle >= A740_INACTIVE_PERIOD_MS */
+    if (InterlockedCompareExchange(&g_GpuInactive, 0, 0) == 0) {
         ULONG lastF = HwLastSubmittedFence();
-        if (HwIsFenceDone(lastF) && g_LastSubmitQpc > 0 && now.QuadPart > g_LastSubmitQpc) {
-            ULONGLONG idleUs = ((ULONGLONG)(now.QuadPart - g_LastSubmitQpc) * 1000000ULL) / (ULONGLONG)freq.QuadPart;
+        LONGLONG lastSubQpc = InterlockedCompareExchange64(&g_LastSubmitQpc, 0, 0);
+        if (HwIsFenceDone(lastF) && lastSubQpc > 0 && now.QuadPart > lastSubQpc) {
+            ULONGLONG idleUs = ((ULONGLONG)(now.QuadPart - lastSubQpc) * 1000000ULL) / (ULONGLONG)freq.QuadPart;
             if (idleUs >= ((ULONGLONG)A740_INACTIVE_PERIOD_MS * 1000ULL)) {
-                g_IdleSavedOppIdx = g_DcvsOppIdx;
-                g_IdleStartQpc = now.QuadPart;
+                g_IdleSavedOppIdx = curOpp;
 #ifdef ADRENO_TARGET_UKE
                 if (HwDcvsSendVoteLocked(1u, 1u, 255000000ULL, "DCVS_IDLE")) {
 #else
                 if (HwDcvsSendVoteLocked(1u, 1u, 124800000ULL, "DCVS_IDLE")) {
 #endif
-                    g_GpuInactive = TRUE;
+                    InterlockedExchange(&g_GpuInactive, 1);
                     g_IdleDrops++;
                     if (g_IdleDrops <= 8u || (g_IdleDrops % 64u) == 0u) {
                         LogPrint("hw: GPU inactive (%llums) -> idle bw=1 Tgpu=%dC cool=%u drops=%u\n",
@@ -4285,10 +4795,11 @@ static BOOLEAN HwDcvsTickLocked(VOID)
     }
 
     /* Immediate thermal ceiling enforcement even on 10 ms passive ticks */
-    if (g_DcvsOppIdx > maxAllowedOpp) {
+    if (curOpp > maxAllowedOpp) {
         if (HwDcvsSendVoteLocked(g_Sm8550GpuOppLvl[maxAllowedOpp], g_Sm8550GpuBwLvl[maxAllowedOpp],
                                  g_Sm8550GpuOppHz[maxAllowedOpp], "DCVS_THERM")) {
-            g_DcvsOppIdx = maxAllowedOpp;
+            InterlockedExchange(&g_DcvsOppIdx, (LONG)maxAllowedOpp);
+            curOpp = maxAllowedOpp;
             g_DcvsVotes++;
             LogPrint("hw: thermal throttle Tgpu=%dC cool=%u -> opp=%u (%lluMHz)\n",
                      (int)(peakMc / 1000), g_GpuCoolState, maxAllowedOpp,
@@ -4313,10 +4824,10 @@ static BOOLEAN HwDcvsTickLocked(VOID)
 
     ULONGLONG busyUs = (dBusy * 1000ULL) / 19200ULL; /* 19.2 MHz XO clock -> us */
     if (busyUs > elapsedUs) busyUs = elapsedUs;
-    ULONGLONG curHz = g_Sm8550GpuOppHz[g_DcvsOppIdx];
+    ULONGLONG curHz = g_Sm8550GpuOppHz[curOpp];
     ULONGLONG desiredHz;
 
-    /* Exact mainline drivers/devfreq/governor_simpleondemand.c:57-83 (upthreshold=50, downdiff=10) */
+    /* Exact mainline drivers/devfreq/governor_simpleondemand.c:57-83 */
     if (busyUs * 100ULL > elapsedUs * A740_DFSO_UPTHRESHOLD) {
         desiredHz = g_Sm8550GpuOppHz[maxOpp];
     } else if (busyUs * 100ULL > elapsedUs * (A740_DFSO_UPTHRESHOLD - A740_DFSO_DOWNDIFFERENTIAL)) {
@@ -4335,10 +4846,10 @@ static BOOLEAN HwDcvsTickLocked(VOID)
     }
 
     ULONG targetIdx = HwFreqToOppIdx(desiredHz, maxAllowedOpp);
-    if (targetIdx != g_DcvsOppIdx) {
+    if (targetIdx != curOpp) {
         if (HwDcvsSendVoteLocked(g_Sm8550GpuOppLvl[targetIdx], g_Sm8550GpuBwLvl[targetIdx],
                                  g_Sm8550GpuOppHz[targetIdx], "DCVS_GOV")) {
-            g_DcvsOppIdx = targetIdx;
+            InterlockedExchange(&g_DcvsOppIdx, (LONG)targetIdx);
             g_DcvsVotes++;
             if (g_DcvsVotes <= 16u || (g_DcvsVotes % 64u) == 0u) {
                 ULONGLONG busyPct = (busyUs * 100ULL) / elapsedUs;
@@ -4354,17 +4865,18 @@ static BOOLEAN HwDcvsTickLocked(VOID)
 static KSTART_ROUTINE HwDcvsThread;
 static VOID HwDcvsThread(PVOID Ctx)
 {
+    PVOID waits[2] = { &g_DcvsStopEvent, &g_DcvsWakeEvent };
     UNREFERENCED_PARAMETER(Ctx);
     for (;;) {
         BOOLEAN passive = FALSE;
-        KeWaitForSingleObject(&g_HwLock, Executive, KernelMode, FALSE, NULL);
+        KeWaitForSingleObject(&g_DcvsLock, Executive, KernelMode, FALSE, NULL);
         passive = HwDcvsTickLocked();
-        KeReleaseMutex(&g_HwLock, FALSE);
+        KeReleaseMutex(&g_DcvsLock, FALSE);
 
         LARGE_INTEGER delay;
         delay.QuadPart = -((LONGLONG)(passive ? A740_THERMAL_PASSIVE_POLL_MS : A740_DEVFREQ_POLL_MS) * 10000LL);
-        NTSTATUS wt = KeWaitForSingleObject(&g_DcvsStopEvent, Executive, KernelMode, FALSE, &delay);
-        if (wt == STATUS_SUCCESS) {
+        NTSTATUS wt = KeWaitForMultipleObjects(2, waits, WaitAny, Executive, KernelMode, FALSE, &delay, NULL);
+        if (wt == STATUS_WAIT_0) {
             break;
         }
     }
@@ -4417,16 +4929,24 @@ NTSTATUS HwSetPowerFState(UINT FState)
     uint32_t gpuLvl = 9u, bwLvl = 9u;
     uint64_t freqHz = A740_MAX_FREQ_HZ;
     ULONG clamped = (FState > 2u) ? 2u : FState;
+    BOOLEAN needResumeHw = (clamped == 0u);
+    BOOLEAN transitioned = FALSE;
 
     A740IfpcFStateToOpp(clamped, &gpuLvl, &bwLvl, &freqHz);
     if (KeGetCurrentIrql() != PASSIVE_LEVEL) {
         return STATUS_SUCCESS;
     }
 
-    KeWaitForSingleObject(&g_HwLock, Executive, KernelMode, FALSE, NULL);
+    /* Strict lock hierarchy: g_HwLock -> g_DcvsLock (only F0 resume touches GX/IRQ under g_HwLock) */
+    if (needResumeHw) {
+        KeWaitForSingleObject(&g_HwLock, Executive, KernelMode, FALSE, NULL);
+    }
+    KeWaitForSingleObject(&g_DcvsLock, Executive, KernelMode, FALSE, NULL);
     if (clamped == 0u) {
-        ULONG maxAllowed = (g_GpuCoolState < 7u) ? (7u - g_GpuCoolState) : 0u;
-        ULONG opp = (g_DcvsOppIdx <= maxAllowed) ? g_DcvsOppIdx : maxAllowed;
+        ULONG maxOpp = A740_ACTIVE_OPP_COUNT - 1u;
+        ULONG maxAllowed = (g_GpuCoolState < maxOpp) ? (maxOpp - g_GpuCoolState) : 0u;
+        ULONG curOpp = (ULONG)InterlockedCompareExchange(&g_DcvsOppIdx, 0, 0);
+        ULONG opp = (curOpp <= maxAllowed) ? curOpp : maxAllowed;
         gpuLvl = g_Sm8550GpuOppLvl[opp];
         bwLvl  = g_Sm8550GpuBwLvl[opp];
         freqHz = g_Sm8550GpuOppHz[opp];
@@ -4436,13 +4956,15 @@ NTSTATUS HwSetPowerFState(UINT FState)
             if (HwDcvsSendVoteLocked(gpuLvl, bwLvl, freqHz, "DCVS_FSTATE")) {
                 g_Sched.active_fstate = clamped;
                 g_Sched.ifpc_transitions++;
+                transitioned = TRUE;
                 if (clamped == 2u) {
                     InterlockedIncrement(&g_SuspendCount);
                 }
                 if (clamped == 0u) {
-                    g_GpuInactive = FALSE;
-                    g_DcvsLastQpc = KeQueryPerformanceCounter(NULL).QuadPart;
-                    g_LastSubmitQpc = g_DcvsLastQpc;
+                    LONGLONG nowQpc = KeQueryPerformanceCounter(NULL).QuadPart;
+                    InterlockedExchange(&g_GpuInactive, 0);
+                    g_DcvsLastQpc = nowQpc;
+                    InterlockedExchange64(&g_LastSubmitQpc, nowQpc);
                     g_DcvsLastBusy = HwReadGpuBusyCycles();
                 }
                 InterlockedExchange(&g_CurrentFState, (LONG)clamped);
@@ -4451,30 +4973,32 @@ NTSTATUS HwSetPowerFState(UINT FState)
                              clamped, gpuLvl, bwLvl, freqHz / 1000000ULL,
                              g_IfpcEnabled ? 1u : 0u, g_Sched.ifpc_transitions);
                 }
-                /* On S0ix resume (F2/F1 -> F0), ensure GX AHB fence is open and base RBBM IRQ mask is armed (DIRQL-synchronized) */
-                if (clamped == 0u) {
-                    if (HwKeepaliveVote(TRUE)) {
-                        (void)GxAxiGateOpen();
-                        if (g_DxgkSyncValid && g_DxgkSync.DxgkCbSynchronizeExecution != NULL) {
-                            BOOLEAN syncRet = FALSE;
-                            NTSTATUS sst = g_DxgkSync.DxgkCbSynchronizeExecution(
-                                g_DxgkSync.DeviceHandle, HwRestoreBaseIrqMaskSyncCb, NULL, 0u, &syncRet);
-                            if (!NT_SUCCESS(sst)) {
-                                (void)HwRestoreBaseIrqMaskSyncCb(NULL);
-                            }
-                        } else {
-                            (void)HwRestoreBaseIrqMaskSyncCb(NULL);
-                        }
-                        (void)HwKeepaliveVote(FALSE);
-                    }
-                }
             }
         }
     } else {
         InterlockedExchange(&g_CurrentFState, (LONG)clamped);
         InterlockedExchange64(&g_CurrentFreqHz, (LONGLONG)freqHz);
     }
-    KeReleaseMutex(&g_HwLock, FALSE);
+    KeReleaseMutex(&g_DcvsLock, FALSE);
+
+    /* On S0ix resume (F2/F1 -> F0), ensure GX AHB fence is open and base RBBM IRQ mask is armed (DIRQL-synchronized) */
+    if (needResumeHw) {
+        if (transitioned && g_HwReady && !g_HwWedged && HwKeepaliveVote(TRUE)) {
+            (void)GxAxiGateOpen();
+            if (g_DxgkSyncValid && g_DxgkSync.DxgkCbSynchronizeExecution != NULL) {
+                BOOLEAN syncRet = FALSE;
+                NTSTATUS sst = g_DxgkSync.DxgkCbSynchronizeExecution(
+                    g_DxgkSync.DeviceHandle, HwRestoreBaseIrqMaskSyncCb, NULL, 0u, &syncRet);
+                if (!NT_SUCCESS(sst)) {
+                    (void)HwRestoreBaseIrqMaskSyncCb(NULL);
+                }
+            } else {
+                (void)HwRestoreBaseIrqMaskSyncCb(NULL);
+            }
+            (void)HwKeepaliveVote(FALSE);
+        }
+        KeReleaseMutex(&g_HwLock, FALSE);
+    }
     return STATUS_SUCCESS;
 }
 
@@ -4555,7 +5079,7 @@ static BOOLEAN HwSubmitFlushSyncCb(PVOID Context)
     }
 
     g_RingWptr[r] = fc->NewWptr;
-    g_RingSubmittedFence[r] = fc->Seq;
+    InterlockedExchange((volatile LONG *)&g_RingSubmittedFence[r], (LONG)fc->Seq);
     g_FenceToRing[fc->Seq & 1023u] = (UCHAR)r;
     if (g_PreemptRecVa[r] != NULL) {
         g_PreemptRecVa[r]->wptr = fc->NewWptr;
@@ -4567,12 +5091,26 @@ static BOOLEAN HwSubmitFlushSyncCb(PVOID Context)
         return TRUE;
     }
     HwPreemptReconcileDirql();
-    if (InterlockedCompareExchange(&g_PreemptState, 0, 0) == A740_PREEMPT_NONE && g_CurRing == r) {
+    LONG pState = InterlockedCompareExchange(&g_PreemptState, 0, 0);
+    if (pState == A740_PREEMPT_NONE && g_CurRing == r) {
+        HwFencedWriteDirql(0x0807u, fc->NewWptr, 1u);
+        g_RingRestoreWptr[r] = FALSE;
+    } else if (pState == A740_PREEMPT_TRIGGERED && g_CurRing == r &&
+               (KgslR32(0x0806u) & KGSL_RING_MASK) == (KgslR32(0x0807u) & KGSL_RING_MASK) &&
+               (KgslR32(0x0210u) & ~1u) == 0u) {
+        /* Current ring is already parked idle at rptr==wptr while STOP=1 waits for a YIELD:
+         * pushing this submit (which ends in CP_CONTEXT_SWITCH_YIELD) immediately breaks the stall! */
         HwFencedWriteDirql(0x0807u, fc->NewWptr, 1u);
         g_RingRestoreWptr[r] = FALSE;
     } else {
         g_RingRestoreWptr[r] = TRUE;
         HwPreemptTriggerDirql();
+    }
+    /* If another ring still has pending work (e.g. Ring 2 waiting behind active Ring 0),
+     * arm one-shot BIT(20) CP_CACHE_FLUSH_TS at DIRQL so the active ring's completion
+     * immediately triggers preemption to the waiting ring instead of starving! */
+    if (HwAnyOtherRingPendingDirql()) {
+        HwArmFenceIrqDirql();
     }
     return TRUE;
 }
@@ -4624,6 +5162,7 @@ NTSTATUS HwSubmitPrioEx(ULONG Prio, A740_AS *As, const ULONGLONG *IbIova, const 
     if (InterlockedCompareExchange(&g_CurrentFState, 0, 0) != 0) {
         (void)HwSetPowerFState(0u);
     }
+    HwDcvsOnSubmitFast();
 
     KeWaitForSingleObject(&g_HwLock, Executive, KernelMode, FALSE, NULL);
     if (!g_HwReady || g_HwWedged) {
@@ -4683,7 +5222,6 @@ NTSTATUS HwSubmitPrioEx(ULONG Prio, A740_AS *As, const ULONGLONG *IbIova, const 
         return STATUS_INVALID_PARAMETER;
     }
 
-    HwDcvsOnSubmitLocked();
     wptr = g_RingWptr[ring];
     if (!HwKeepaliveVote(TRUE)) {
         LogPrint("hw: submit keepalive AHB fence timeout (ctrl=0x%x)\n",
@@ -4710,6 +5248,9 @@ NTSTATUS HwSubmitPrioEx(ULONG Prio, A740_AS *As, const ULONGLONG *IbIova, const 
     if (g_NextFence == 0) g_NextFence = 1;
     if (targetAs != NULL) {
         targetAs->LastSubmitFence = seq;
+        if (targetAs->Asid < A740_ASID_TABLE_SIZE) {
+            InterlockedExchange(&g_AsidLastFence[targetAs->Asid], (LONG)seq);
+        }
     }
     A740SchedOnSubmit(&g_Sched, ring, seq);
     volatile ULONG *rva = g_RingVa[ring];
@@ -4739,7 +5280,9 @@ NTSTATUS HwSubmitPrioEx(ULONG Prio, A740_AS *As, const ULONGLONG *IbIova, const 
     }
     /* Sync BR+BV before entering user IB1 so BV never races BR's CACHE_INVALIDATE/WFI/pseudoReg! */
     RW(Pm4Type7(0x17u, 1u)); RW(A740_CP_THREAD_SYNC | A740_CP_THREAD_BOTH);
-    RW(Pm4Type7(0x65u, 1u)); RW(0x00000101u); /* CP_SET_MARKER: IFPC_DISABLE */
+    if (g_IfpcEnabled) {
+        RW(Pm4Type7(0x65u, 1u)); RW(0x00000101u); /* CP_SET_MARKER: IFPC_DISABLE */
+    }
     if (g_ActiveRings > 1u) {
         RW(Pm4Type7(0x65u, 1u)); RW(0x0000000Du); /* IB1LIST start */
     }
@@ -4754,6 +5297,10 @@ NTSTATUS HwSubmitPrioEx(ULONG Prio, A740_AS *As, const ULONGLONG *IbIova, const 
         totalDwords += IbDwords[i];
     }
     if (g_ActiveRings > 1u) {
+        /* CRITICAL: restore SYNC | BOTH BEFORE IB1LIST_END (0x0E)! If a user IB1
+         * exited in BR-only thread mode, BV would skip 0x0E and stay trapped inside
+         * IB1LIST_START (0x0D), causing SQE to ignore CP_CONTEXT_SWITCH_YIELD forever! */
+        RW(Pm4Type7(0x17u, 1u)); RW(A740_CP_THREAD_SYNC | A740_CP_THREAD_BOTH);
         RW(Pm4Type7(0x65u, 1u)); RW(0x0000000Eu); /* IB1LIST end */
     }
     RW(Pm4Type7(0x17u, 1u)); RW(A740_CP_THREAD_BR);
@@ -4768,10 +5315,14 @@ NTSTATUS HwSubmitPrioEx(ULONG Prio, A740_AS *As, const ULONGLONG *IbIova, const 
     RW((ULONG)vaFenceBv); RW((ULONG)(vaFenceBv >> 32)); RW(seq);
     RW(Pm4Type7(0x46u, 4u)); RW(0x88000031u);
     RW((ULONG)vaFenceBr); RW((ULONG)(vaFenceBr >> 32)); RW(seq);
-    RW(Pm4Type7(0x17u, 1u)); RW(A740_CP_THREAD_BOTH);
-    RW(Pm4Type7(0x65u, 1u)); RW(0x00000100u); /* IFPC_ENABLE */
+    RW(Pm4Type7(0x17u, 1u)); RW(A740_CP_THREAD_SYNC | A740_CP_THREAD_BOTH);
+    if (g_IfpcEnabled) {
+        RW(Pm4Type7(0x65u, 1u)); RW(0x00000100u); /* IFPC_ENABLE */
+    }
     if (g_ActiveRings > 1u) {
-        /* Mainline a6xx_flush_yield(): CP_CONTEXT_SWITCH_YIELD so higher-prio rings preempt cleanly */
+        /* CP_CONTEXT_SWITCH_YIELD MUST be the absolute last packet in the ring:
+         * emitting CP_SET_MARKER(IFPC_ENABLE) after YIELD leaves SQE parked outside
+         * the yield point (causing preempts=0 STOP=1 hangs & RBBM 0x800000 faults). */
         RW(Pm4Type7(A740_CP_CONTEXT_SWITCH_YIELD, 4u));
         RW(0u); RW(0u); RW(1u); RW(0u);
     }
@@ -4797,13 +5348,7 @@ NTSTATUS HwSubmitPrioEx(ULONG Prio, A740_AS *As, const ULONGLONG *IbIova, const 
     }
     (void)HwKeepaliveVote(FALSE);
     InterlockedExchange(&g_LastSubmittedFence, (LONG)seq);
-    {
-        LONG estUs = (LONG)(150u + (totalDwords / 6u));
-        if (estUs > 700) estUs = 700;
-        if (InterlockedAdd(&g_PendingGpuBusyUs, estUs) > 80000) {
-            InterlockedExchange(&g_PendingGpuBusyUs, 80000);
-        }
-    }
+    (void)totalDwords;
     *Fence = seq;
     BOOLEAN doLog = (seq <= 8u || (seq % 4096u) == 0u);
     ULONG logIrqs = doLog ? HwIrqCount() : 0u;
@@ -4843,9 +5388,10 @@ NTSTATUS HwSubmitPrioEx(ULONG Prio, A740_AS *As, const ULONGLONG *IbIova, const 
     if (doLog) {
         ULONG gEn = 0, gP = 0, gA = 0;
         HwReadGicSpiState(A740_GIC_INTID_GPU, &gEn, &gP, &gA);
-        LogPrint("hw: submit seq=%u ring=%u asid=%u hwIrqs=%u arms=%ld gic300=%u/%u/%u intSt=0x%x busyCycles=%llu fstate=F%u\n",
+        LogPrint("hw: submit seq=%u ring=%u asid=%u hwIrqs=%u arms=%ld preempts=%ld gic300=%u/%u/%u intSt=0x%x busyCycles=%llu fstate=F%u\n",
                  seq, ring, (ULONG)logAsid, logIrqs,
                  InterlockedCompareExchange(&g_FenceIrqArmCount, 0, 0),
+                 InterlockedCompareExchange(&g_PreemptCount, 0, 0),
                  gEn, gP, gA, logIntSt, logBusy, logFState);
     }
     return STATUS_SUCCESS;
@@ -4920,8 +5466,8 @@ BOOLEAN HwPrrHwActive(VOID)
     return g_PrrHwActive;
 }
 
-NTSTATUS HwAsMapMdlSubrange(A740_AS *As, ULONGLONG Va, PMDL Mdl, SIZE_T SrcOffsetBytes,
-                            SIZE_T Size, BOOLEAN ReadOnly, BOOLEAN Coherent)
+NTSTATUS HwAsMapMdlSubrangeNoFlush(A740_AS *As, ULONGLONG Va, PMDL Mdl, SIZE_T SrcOffsetBytes,
+                                   SIZE_T Size, BOOLEAN ReadOnly, BOOLEAN Coherent, PBOOLEAN OutNeedFlush)
 {
     BOOLEAN ok;
     ULONGLONG attr;
@@ -4948,12 +5494,24 @@ NTSTATUS HwAsMapMdlSubrange(A740_AS *As, ULONGLONG Va, PMDL Mdl, SIZE_T SrcOffse
     }
     pfns = MmGetMdlPfnArray(Mdl);
     KeWaitForSingleObject(&target->Lock, Executive, KernelMode, FALSE, NULL);
-    ok = AsMapRangeLocked(target, Va, pfns + (SrcOffsetBytes >> PAGE_SHIFT), 0ULL, Size >> PAGE_SHIFT, attr);
+    ok = AsMapRangeLockedEx(target, Va, pfns + (SrcOffsetBytes >> PAGE_SHIFT), 0ULL,
+                            Size >> PAGE_SHIFT, attr, FALSE, OutNeedFlush);
     KeReleaseMutex(&target->Lock, FALSE);
     return ok ? STATUS_SUCCESS : STATUS_NO_MEMORY;
 }
 
-NTSTATUS HwAsMapNull(A740_AS *As, ULONGLONG Va, SIZE_T Size)
+NTSTATUS HwAsMapMdlSubrange(A740_AS *As, ULONGLONG Va, PMDL Mdl, SIZE_T SrcOffsetBytes,
+                            SIZE_T Size, BOOLEAN ReadOnly, BOOLEAN Coherent)
+{
+    BOOLEAN needFlush = FALSE;
+    NTSTATUS st = HwAsMapMdlSubrangeNoFlush(As, Va, Mdl, SrcOffsetBytes, Size, ReadOnly, Coherent, &needFlush);
+    if (NT_SUCCESS(st) && needFlush) {
+        HwAsFlushTlb(As);
+    }
+    return st;
+}
+
+NTSTATUS HwAsMapNullNoFlush(A740_AS *As, ULONGLONG Va, SIZE_T Size, PBOOLEAN OutNeedFlush)
 {
     BOOLEAN ok;
     ULONGLONG attr;
@@ -4971,9 +5529,37 @@ NTSTATUS HwAsMapNull(A740_AS *As, ULONGLONG Va, SIZE_T Size)
      * .rck instructions report non-resident; if PRR HW were inactive, map RO to protect the zero page. */
     attr = g_PrrHwActive ? K_ATTR_GPU_RW_WB : K_ATTR_GPU_RO_WB;
     KeWaitForSingleObject(&target->Lock, Executive, KernelMode, FALSE, NULL);
-    ok = AsMapRepeatPageLocked(target, Va, g_PrrPagePa, Size >> PAGE_SHIFT, attr);
+    ok = AsMapRepeatPageLockedEx(target, Va, g_PrrPagePa, Size >> PAGE_SHIFT, attr, FALSE, OutNeedFlush);
     KeReleaseMutex(&target->Lock, FALSE);
     return ok ? STATUS_SUCCESS : STATUS_NO_MEMORY;
+}
+
+NTSTATUS HwAsMapNull(A740_AS *As, ULONGLONG Va, SIZE_T Size)
+{
+    BOOLEAN needFlush = FALSE;
+    NTSTATUS st = HwAsMapNullNoFlush(As, Va, Size, &needFlush);
+    if (NT_SUCCESS(st) && needFlush) {
+        HwAsFlushTlb(As);
+    }
+    return st;
+}
+
+BOOLEAN HwAsUnmapNoFlush(A740_AS *As, ULONGLONG Va, SIZE_T Size)
+{
+    BOOLEAN unmapped = FALSE;
+    A740_AS *target = (As != NULL) ? As : g_DefaultAs;
+    if (target == NULL || Va == 0ULL || Size == 0) return FALSE;
+    KeWaitForSingleObject(&target->Lock, Executive, KernelMode, FALSE, NULL);
+    unmapped = AsUnmapRangeLocked(target, Va, Size / PAGE_SIZE, FALSE);
+    KeReleaseMutex(&target->Lock, FALSE);
+    return unmapped;
+}
+
+VOID HwAsFlushTlb(A740_AS *As)
+{
+    A740_AS *target = (As != NULL) ? As : g_DefaultAs;
+    if (target == NULL) return;
+    Cb0TlbInvalidateAsid(target->Asid);
 }
 
 VOID HwAsUnmap(A740_AS *As, ULONGLONG Va, SIZE_T Size)
@@ -4981,7 +5567,7 @@ VOID HwAsUnmap(A740_AS *As, ULONGLONG Va, SIZE_T Size)
     A740_AS *target = (As != NULL) ? As : g_DefaultAs;
     if (target == NULL || Va == 0ULL || Size == 0) return;
     KeWaitForSingleObject(&target->Lock, Executive, KernelMode, FALSE, NULL);
-    AsUnmapRangeLocked(target, Va, Size / PAGE_SIZE, TRUE);
+    (void)AsUnmapRangeLocked(target, Va, Size / PAGE_SIZE, TRUE);
     KeReleaseMutex(&target->Lock, FALSE);
 }
 

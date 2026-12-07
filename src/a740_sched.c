@@ -719,3 +719,120 @@ const char *A740DecodeFaultBlock(uint32_t fsynr1_mid, uint32_t uche_client_pf)
     if (mid == 1u) return "UCHE";
     return "UNKNOWN";
 }
+
+/* Exact mainline drivers/gpu/drm/msm/msm_gpu_devfreq.c:335 msm_devfreq_active() heuristic:
+ * boost 2x when waking from deep idle OR when returning from an idle gap >= polling_ms
+ * while clocked below mid-high OPP (< 4, i.e. < 475 MHz) so first 120 Hz UI frames never
+ * crawl at 220 MHz waiting for the next 50 ms devfreq polling window. */
+int A740DcvsShouldWakeBoost(int gpu_inactive, uint32_t cur_opp_idx,
+                            uint64_t idle_gap_ms, uint32_t poll_ms)
+{
+    if (gpu_inactive != 0) {
+        return 1;
+    }
+    if (cur_opp_idx < A740_DCVS_WAKE_BOOST_OPP_IDX && poll_ms > 0u && idle_gap_ms >= (uint64_t)poll_ms) {
+        return 1;
+    }
+    return 0;
+}
+
+uint64_t A740DcvsWakeBoostMinHz(uint64_t base_opp_hz, uint64_t min_floor_hz)
+{
+    uint64_t boosted = base_opp_hz * 2ULL;
+    return (boosted >= min_floor_hz) ? boosted : min_floor_hz;
+}
+
+uint32_t A740MapHashBucket(uint64_t proc_key, uint64_t user_va, uint32_t bucket_mask)
+{
+    uint64_t h = (user_va >> 12) ^ ((proc_key >> 4) * 0x9E3779B97F4A7C15ULL);
+    h ^= h >> 30;
+    h *= 0xBF58476D1CE4E5B9ULL;
+    h ^= h >> 27;
+    h *= 0x94D049BB133111EBULL;
+    h ^= h >> 31;
+    return (uint32_t)h & bucket_mask;
+}
+
+/* Exact mainline include/soc/qcom/tcs.h BCM_TCS_CMD(commit, valid, vote_x, vote_y) */
+uint32_t A740BcmTcsCmd(int commit, int valid, uint32_t vote_x, uint32_t vote_y)
+{
+    uint32_t vx = (vote_x > A740_BCM_TCS_VOTE_MASK) ? A740_BCM_TCS_VOTE_MASK : vote_x;
+    uint32_t vy = (vote_y > A740_BCM_TCS_VOTE_MASK) ? A740_BCM_TCS_VOTE_MASK : vote_y;
+    return (commit ? A740_BCM_TCS_COMMIT_BIT : 0u) |
+           (valid  ? A740_BCM_TCS_VALID_BIT  : 0u) |
+           (vx << A740_BCM_TCS_VOTE_X_SHIFT) | vy;
+}
+
+/* Exact mainline a6xx_gmu.c:1700-1707 peak bandwidth -> 14-bit BCM vote conversion */
+uint32_t A740BcmComputeVote(uint32_t bw_kbps, uint32_t buswidth,
+                            uint32_t bcm_unit, uint16_t bcm_width)
+{
+    uint64_t peak;
+    if (bw_kbps == 0u || buswidth == 0u || bcm_unit == 0u || bcm_width == 0u) {
+        return 0u;
+    }
+    peak = ((uint64_t)bw_kbps * (uint64_t)bcm_width) / (uint64_t)buswidth;
+    peak = (peak * 1000ULL) / (uint64_t)bcm_unit;
+    if (peak < 1ULL) {
+        peak = 1ULL;
+    } else if (peak > (uint64_t)A740_BCM_TCS_VOTE_MASK) {
+        peak = (uint64_t)A740_BCM_TCS_VOTE_MASK;
+    }
+    return (uint32_t)peak;
+}
+
+/* Exact mainline a6xx_gmu.c:1667-1714 + a7xx_catalog.c A740 BCMs (SH0=16, MC0=4, ACV fixed):
+ * On A7xx GMU, SH0 and MC0 MUST vote on BOTH vote_x (AB, [27:14]) and vote_y (IB, [13:0]);
+ * ACV is fixed and votes perfmode=BIT(3) ONLY when bw_kbps >= 16500000. */
+void A740BuildDdrBwEntry(uint32_t bw_kbps,
+                         uint32_t sh0_unit, uint16_t sh0_width, uint8_t sh0_vcd,
+                         uint32_t mc0_unit, uint16_t mc0_width, uint8_t mc0_vcd,
+                         uint8_t acv_vcd,
+                         uint32_t out_cmds[3])
+{
+    int commit0 = (sh0_vcd != mc0_vcd) ? 1 : 0;
+    int commit1 = (mc0_vcd != acv_vcd) ? 1 : 0;
+    int commit2 = 1; /* last BCM always commits */
+
+    if (bw_kbps == 0u) {
+        out_cmds[0] = A740BcmTcsCmd(commit0, 0, 0u, 0u);
+        out_cmds[1] = A740BcmTcsCmd(commit1, 0, 0u, 0u);
+        out_cmds[2] = A740BcmTcsCmd(commit2, 0, 0u, 0u);
+        return;
+    }
+    {
+        uint32_t v_sh0 = A740BcmComputeVote(bw_kbps, 16u, sh0_unit, sh0_width);
+        uint32_t v_mc0 = A740BcmComputeVote(bw_kbps,  4u, mc0_unit, mc0_width);
+        uint32_t perf  = (bw_kbps >= A740_SM8550_ACV_PERFMODE_BW_KBPS) ? A740_SM8550_ACV_PERFMODE_BIT : 0u;
+        out_cmds[0] = A740BcmTcsCmd(commit0, 1, v_sh0, v_sh0);
+        out_cmds[1] = A740BcmTcsCmd(commit1, 1, v_mc0, v_mc0);
+        out_cmds[2] = A740BcmTcsCmd(commit2, 1, 0u, perf);
+    }
+}
+
+/* Exact mainline arch/arm64/boot/dts/qcom/sm8550.dtsi gpu_opp_table qcom,opp-acd-level words
+ * ordered ascending to match PERF_TBL levels 2..9 (220..680 MHz); level 0 (0 kHz) and level 1
+ * (124.8 MHz idle) have ACD disabled, so enable_by_level = 0x000003FC (bits 2..9). */
+void A740BuildSm8550AcdPayload(uint32_t out_pay[A740_HFI_ACD_PAYLOAD_DWORDS])
+{
+    static const uint32_t kSm8550AcdLevels[8] = {
+        0xC02F5FFDu, /* PERF_TBL[2] = 220 MHz */
+        0xE02D5FFDu, /* PERF_TBL[3] = 295 MHz */
+        0xE02B5FFDu, /* PERF_TBL[4] = 348 MHz */
+        0xC02A5FFDu, /* PERF_TBL[5] = 401 MHz */
+        0xE0285FFDu, /* PERF_TBL[6] = 475 MHz */
+        0xE0285FFDu, /* PERF_TBL[7] = 550 MHz */
+        0xA82F5FFDu, /* PERF_TBL[8] = 615 MHz */
+        0x882E5FFDu, /* PERF_TBL[9] = 680 MHz */
+    };
+    for (uint32_t i = 0u; i < A740_HFI_ACD_PAYLOAD_DWORDS; i++) {
+        out_pay[i] = 0u;
+    }
+    out_pay[0] = 1u;          /* version = 1 */
+    out_pay[1] = 0x000003FCu; /* enable_by_level: bits 2..9 (220..680 MHz) */
+    out_pay[2] = 1u;          /* stride = 1 */
+    out_pay[3] = 8u;          /* num_levels = 8 */
+    for (uint32_t i = 0u; i < 8u; i++) {
+        out_pay[4u + i] = kSm8550AcdLevels[i];
+    }
+}

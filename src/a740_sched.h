@@ -33,12 +33,13 @@
 #define A740_VA_LIMIT            (1ULL << A740_VA_BITS)  /* 512 GiB per-process VA */
 #define A740_PA_LIMIT            (1ULL << A740_OAS_BITS) /* 64 GiB SM8550 SMMU OAS */
 
-/* ASID space: 0=invalid/global, 1=kernel CB0, 2=GMU CB2, 16..255=per-process isolated GpuMmu */
+/* ASID space: 0=invalid/global, 1=kernel CB0, 2=GMU CB2, 16..255=primary pool, 256..1279=extended pool */
 #define A740_ASID_KERNEL_CB0     1u
 #define A740_ASID_GMU_CB2        2u
 #define A740_ASID_MIN            16u
 #define A740_ASID_MAX            255u
 #define A740_ASID_SLOTS          (A740_ASID_MAX - A740_ASID_MIN + 1u)
+#define A740_ASID_TABLE_SIZE     1280u /* Covers primary (0..255) + extended (256..1279) without aliasing */
 
 /* ARMv8 64-bit SMMU descriptor bits (matching hw.c CB0 MAIR0=0xF404FF44 / TCR=39-bit 4KB) */
 #define A740_PTE_VALID_TABLE     0x0000000000000003ULL /* L1/L2 table descriptor */
@@ -134,9 +135,33 @@
 #define A740_GMU_IFPC_HYST_1MS_TICKS        0x00004B00u /* ~1.0 ms @ 19.2 MHz XO */
 #define A740_GMU_SPTPRAC_HYST_TICKS         0x00001000u
 
-/* HFI Feature Control message (mainline a6xx_hfi.h) */
+/* HFI Feature Control & ACD messages (exact mainline drivers/gpu/drm/msm/adreno/a6xx_hfi.h) */
+#define A740_HFI_H2F_MSG_ACD                7u
 #define A740_HFI_H2F_MSG_FEATURE_CTRL       11u
-#define A740_HFI_FEATURE_IFPC               1u
+#define A740_HFI_FEATURE_IFPC               9u
+#define A740_HFI_FEATURE_ACD                12u
+#define A740_HFI_ACD_PAYLOAD_DWORDS         36u /* version, enable_by_level, stride, num_levels, data[32] */
+
+/* Responsive 120 Hz DCVS tuning constants (shared between hw.c & host unit tests) */
+#define A740_DEVFREQ_POLL_MS                20u
+#define A740_THERMAL_PASSIVE_POLL_MS        10u
+#define A740_INACTIVE_PERIOD_MS             600u
+#define A740_DFSO_UPTHRESHOLD               28ULL
+#define A740_DFSO_DOWNDIFFERENTIAL          10ULL
+#ifdef ADRENO_TARGET_UKE
+#define A740_DCVS_WAKE_BOOST_OPP_IDX        3u   /* OPP3 = 633 MHz floor (~67% of 950 MHz) */
+#else
+#define A740_DCVS_WAKE_BOOST_OPP_IDX        4u   /* OPP4 = 475 MHz floor */
+#endif
+#define A740_DCVS_WAKE_BOOST_MS             120u /* 120 ms interactive gesture boost */
+
+/* Mainline include/soc/qcom/tcs.h BCM_TCS_CMD bitfields */
+#define A740_BCM_TCS_COMMIT_BIT             (1u << 30)
+#define A740_BCM_TCS_VALID_BIT              (1u << 29)
+#define A740_BCM_TCS_VOTE_MASK              0x3FFFu
+#define A740_BCM_TCS_VOTE_X_SHIFT           14u
+#define A740_SM8550_ACV_PERFMODE_BIT        (1u << 3)
+#define A740_SM8550_ACV_PERFMODE_BW_KBPS    16500000u
 
 /* Exact Linux mainline struct a6xx_preempt_record (drivers/gpu/drm/msm/adreno/a6xx_gpu.h:199) */
 typedef struct _A740_PREEMPT_RECORD {
@@ -317,3 +342,24 @@ uint32_t A740BuildSplitSmmuTcr(uint32_t ias_bits, int coherent_walk);
 
 /* Mainline A740 fault block decoder (a6xx_gpu.c: a6xx_fault_block / a6xx_uche_fault_block) */
 const char *A740DecodeFaultBlock(uint32_t fsynr1_mid, uint32_t uche_client_pf);
+
+/* Mainline msm_gpu_devfreq.c: msm_devfreq_active() wake-boost decision & 2x boost frequency */
+int      A740DcvsShouldWakeBoost(int gpu_inactive, uint32_t cur_opp_idx,
+                                 uint64_t idle_gap_ms, uint32_t poll_ms);
+uint64_t A740DcvsWakeBoostMinHz(uint64_t base_opp_hz, uint64_t min_floor_hz);
+
+/* O(1) Munmap hash bucket combiner (power-of-two mask, e.g. 1023) */
+uint32_t A740MapHashBucket(uint64_t proc_key, uint64_t user_va, uint32_t bucket_mask);
+
+/* Mainline Linux a6xx_gmu.c:1667-1714 A7xx BCM_TCS_CMD & SM8550 DDR BW table encoder */
+uint32_t A740BcmTcsCmd(int commit, int valid, uint32_t vote_x, uint32_t vote_y);
+uint32_t A740BcmComputeVote(uint32_t bw_kbps, uint32_t buswidth,
+                            uint32_t bcm_unit, uint16_t bcm_width);
+void     A740BuildDdrBwEntry(uint32_t bw_kbps,
+                             uint32_t sh0_unit, uint16_t sh0_width, uint8_t sh0_vcd,
+                             uint32_t mc0_unit, uint16_t mc0_width, uint8_t mc0_vcd,
+                             uint8_t acv_vcd,
+                             uint32_t out_cmds[3]);
+
+/* Mainline Linux sm8550.dtsi + a6xx_gmu.c a6xx_gmu_acd_probe() HFI_H2F_MSG_ACD (msg 7) payload builder */
+void     A740BuildSm8550AcdPayload(uint32_t out_pay[A740_HFI_ACD_PAYLOAD_DWORDS]);
