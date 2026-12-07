@@ -249,6 +249,38 @@ int  A740SchedMarkPending(A740_SCHED_STATE *s);
 int  A740SchedCompletePreempt(A740_SCHED_STATE *s);
 void A740SchedFaultPreempt(A740_SCHED_STATE *s);
 
+/* Guard against back-to-back A->B->A preemption before freshly restored ring B has
+ * executed CP_SET_PSEUDO_REG (which arms SQE's NON_SECURE_SAVE_ADDR for ring B). */
+#define A740_PREEMPT_MIN_DW_PLAIN 20u /* SYNC|BR (2) + CP_SET_PSEUDO_REG (13) + CP_SET_AMBLE (4) + 1 */
+#define A740_PREEMPT_MIN_DW_SMMU  54u /* SYNC|BR (2) + CP_SMMU_TABLE_UPDATE (33) + pseudo/amble (17) + 2 */
+int  A740PreemptCanSwitchCurRing(int need_progress,
+                                 uint32_t entry_rptr,
+                                 uint32_t entry_done,
+                                 uint32_t cur_rptr,
+                                 uint32_t cur_wptr,
+                                 uint32_t cur_done,
+                                 uint32_t min_dwords,
+                                 uint32_t ring_mask);
+
+/* Detect A740 SQE quirk where RB_BASE already switched to next_ring and next_ring
+ * executed past rec[next]->rptr (or has been idle on next_ring >= 2 ms) while
+ * CP_CONTEXT_SWITCH_CNTL.STOP remained latched at 1 with zero error. */
+int  A740PreemptIsHwAlreadyOnNextRing(uint64_t hw_rbase,
+                                      uint64_t next_rbase,
+                                      uint32_t ctx_cntl,
+                                      uint32_t rec_err,
+                                      uint32_t hw_rptr,
+                                      uint32_t hw_wptr,
+                                      uint32_t rec_next_rptr,
+                                      uint32_t rbbm_status,
+                                      uint64_t elapsed_ms,
+                                      uint32_t ring_mask);
+
+/* Pick target GICD_IROUTER affinity when self-healing a wedged SM8550 GIC-600 SPI:
+ * route back to boot CPU0 (0) if currently non-zero, or bounce to current live PE MPIDR
+ * (Aff3..Aff0) if already routed to CPU0 and still wedged. */
+uint64_t A740GicPickHealRouter(uint64_t cur_router, uint64_t cur_mpidr);
+
 /* Map PoFx F-State (0..2) to GMU DCVS OPP level (9=680MHz, 5=401MHz, 1=124.8MHz) */
 void A740IfpcFStateToOpp(uint32_t fstate, uint32_t *out_gpu_lvl, uint32_t *out_bw_lvl, uint64_t *out_freq_hz);
 

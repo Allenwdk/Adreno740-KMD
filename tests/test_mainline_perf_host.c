@@ -519,6 +519,76 @@ static void test_dpu9_sspp_unpack_pattern(void) {
     printf("[PASS] test_dpu9_sspp_unpack_pattern\n");
 }
 
+static void test_preempt_entry_progress_guard(void) {
+    const uint32_t mask = 8191u; /* 8192-dword ring */
+
+    /* 1. When need_progress == 0, switching is always allowed */
+    assert(A740PreemptCanSwitchCurRing(0, 0x0b44u, 61468u, 0x0b44u, 0x0baau, 61468u,
+                                       A740_PREEMPT_MIN_DW_SMMU, mask) == 1);
+
+    /* 2. Exact Crash #3 scenario (0->2->0 at 0 dwords executed on RING[2]): MUST defer! */
+    assert(A740PreemptCanSwitchCurRing(1, 0x0b44u, 61468u, 0x0b44u, 0x0baau, 61468u,
+                                       A740_PREEMPT_MIN_DW_SMMU, mask) == 0);
+    /* Still inside CP_SMMU_TABLE_UPDATE + CP_SET_PSEUDO_REG (< 54 dw): MUST defer! */
+    assert(A740PreemptCanSwitchCurRing(1, 0x0b44u, 61468u, 0x0b44u + 35u, 0x0baau, 61468u,
+                                       A740_PREEMPT_MIN_DW_SMMU, mask) == 0);
+    assert(A740PreemptCanSwitchCurRing(1, 0x0b44u, 61468u, 0x0b44u + 53u, 0x0baau, 61468u,
+                                       A740_PREEMPT_MIN_DW_SMMU, mask) == 0);
+    /* Past CP_SET_PSEUDO_REG (inside IB1 at +60 dw): ALLOWED! */
+    assert(A740PreemptCanSwitchCurRing(1, 0x0b44u, 61468u, 0x0b44u + 54u, 0x0baau, 61468u,
+                                       A740_PREEMPT_MIN_DW_SMMU, mask) == 1);
+    assert(A740PreemptCanSwitchCurRing(1, 0x0b44u, 61468u, 0x0b44u + 60u, 0x0baau, 61468u,
+                                       A740_PREEMPT_MIN_DW_SMMU, mask) == 1);
+
+    /* 3. Plain submit without CP_SMMU_TABLE_UPDATE (IB1 starts at +27 dw >= 20 dw) */
+    assert(A740PreemptCanSwitchCurRing(1, 0x137du, 61470u, 0x137du, 0x13beu, 61470u,
+                                       A740_PREEMPT_MIN_DW_PLAIN, mask) == 0);
+    assert(A740PreemptCanSwitchCurRing(1, 0x137du, 61470u, 0x137du + 19u, 0x13beu, 61470u,
+                                       A740_PREEMPT_MIN_DW_PLAIN, mask) == 0);
+    assert(A740PreemptCanSwitchCurRing(1, 0x137du, 61470u, 0x137du + 20u, 0x13beu, 61470u,
+                                       A740_PREEMPT_MIN_DW_PLAIN, mask) == 1);
+
+    /* 4. Ring wrap-around across 8192-dword boundary */
+    assert(A740PreemptCanSwitchCurRing(1, 8180u, 100u, 8185u, 40u, 100u,
+                                       A740_PREEMPT_MIN_DW_PLAIN, mask) == 0);
+    assert(A740PreemptCanSwitchCurRing(1, 8180u, 100u, 8u, 40u, 100u,
+                                       A740_PREEMPT_MIN_DW_PLAIN, mask) == 1); /* 12 + 8 = 20 dw */
+
+    /* 5. Fence completed (cur_done != entry_done) OR ring drained (cur_rptr == cur_wptr) -> ALLOWED */
+    assert(A740PreemptCanSwitchCurRing(1, 0x0b44u, 61468u, 0x0b44u, 0x0baau, 61471u,
+                                       A740_PREEMPT_MIN_DW_SMMU, mask) == 1);
+    assert(A740PreemptCanSwitchCurRing(1, 0x0b44u, 61468u, 0x0b44u, 0x0b44u, 61468u,
+                                       A740_PREEMPT_MIN_DW_SMMU, mask) == 1);
+
+    /* 6. A740 stuck STOP=1 detector: exact Crash #4 (hwRbBase==Ring0, rptr=0x37a != rec.r=0x318, cntl=1) */
+    {
+        const uint64_t r0 = 0x0001ff8000200000ULL;
+        const uint64_t r2 = 0x0001ff8000210000ULL;
+        /* Still on outgoing Ring 2 -> must NOT clear STOP */
+        assert(A740PreemptIsHwAlreadyOnNextRing(r2, r0, 0x1u, 0u, 0x1191u, 0x11f7u, 0x318u, 0x800005u, 10ULL, mask) == 0);
+        /* Mid-switch on Ring 0 at t=0ms (even if SQE prefetched 2 dw past rec.r while GPU is busy!) -> MUST NOT clear STOP */
+        assert(A740PreemptIsHwAlreadyOnNextRing(r0, r0, 0x1u, 0u, 0x318u, 0x37au, 0x318u, 0x800005u, 0ULL, mask) == 0);
+        assert(A740PreemptIsHwAlreadyOnNextRing(r0, r0, 0x1u, 0u, 0x1ac1u, 0x1b21u, 0x1abfu, 0x800005u, 0ULL, mask) == 0);
+        assert(A740PreemptIsHwAlreadyOnNextRing(r0, r0, 0x1u, 0u, 0x1ac1u, 0x1b21u, 0x1abfu, 0x800005u, 5ULL, mask) == 0);
+        assert(A740PreemptIsHwAlreadyOnNextRing(r0, r0, 0x1u, 0u, 0x37au, 0x37au, 0x318u, 0x1u, 0ULL, mask) == 0);
+        /* Exact Crash #4: Ring 0 already executed 0x318->0x37a and parked IDLE for >= 2ms -> MUST clear STOP */
+        assert(A740PreemptIsHwAlreadyOnNextRing(r0, r0, 0x1u, 0u, 0x37au, 0x37au, 0x318u, 0x1u, 2ULL, mask) == 1);
+        /* Ring 0 idle at rptr==wptr for >= 2ms -> MUST clear STOP */
+        assert(A740PreemptIsHwAlreadyOnNextRing(r0, r0, 0x1u, 0u, 0x318u, 0x318u, 0x318u, 0x1u, 2ULL, mask) == 1);
+        /* Fault bit (0x2) or rec_err != 0 -> must NOT clear STOP */
+        assert(A740PreemptIsHwAlreadyOnNextRing(r0, r0, 0x3u, 0u, 0x37au, 0x37au, 0x318u, 0x1u, 10ULL, mask) == 0);
+        assert(A740PreemptIsHwAlreadyOnNextRing(r0, r0, 0x1u, 1u, 0x37au, 0x37au, 0x318u, 0x1u, 10ULL, mask) == 0);
+    }
+
+    /* 7. SM8550 GIC-600 SPI 300 self-heal router bounce policy */
+    assert(A740GicPickHealRouter(0ULL, 0x81000400ULL) == 0x00000400ULL); /* CPU0 wedged -> live CPU4 */
+    assert(A740GicPickHealRouter(0ULL, 0x81000000ULL) == 0ULL);          /* Running on CPU0 -> stay 0 */
+    assert(A740GicPickHealRouter(0x00000400ULL, 0x81000600ULL) == 0ULL); /* Non-zero wedged -> boot CPU0 */
+    assert(A740GicPickHealRouter(0ULL, 0x000000AB81000700ULL) == 0x000000AB00000700ULL); /* Preserves Aff3 */
+
+    printf("[PASS] test_preempt_entry_progress_guard\n");
+}
+
 int main(void) {
     test_dcvs_wake_boost_policy();
     test_map_hash_bucket_distribution();
@@ -527,6 +597,7 @@ int main(void) {
     test_sm8550_llcc_activation();
     test_gmu_bw_tbl_vote_x_and_acd();
     test_dpu9_sspp_unpack_pattern();
-    printf("ALL 7 mainline_perf + LLCC + GMU BW/ACD + SSPP HOST SUITES PASSED!\n");
+    test_preempt_entry_progress_guard();
+    printf("ALL 8 mainline_perf + LLCC + GMU BW/ACD + SSPP + PREEMPT HOST SUITES PASSED!\n");
     return 0;
 }

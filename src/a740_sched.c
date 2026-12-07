@@ -196,6 +196,66 @@ void A740SchedFaultPreempt(A740_SCHED_STATE *s)
     s->preempt_faults++;
 }
 
+int A740PreemptCanSwitchCurRing(int need_progress,
+                                uint32_t entry_rptr,
+                                uint32_t entry_done,
+                                uint32_t cur_rptr,
+                                uint32_t cur_wptr,
+                                uint32_t cur_done,
+                                uint32_t min_dwords,
+                                uint32_t ring_mask)
+{
+    uint32_t cur_r, cur_w, advanced;
+
+    if (!need_progress) {
+        return 1;
+    }
+    if (cur_done != entry_done) {
+        return 1;
+    }
+    cur_r = cur_rptr & ring_mask;
+    cur_w = cur_wptr & ring_mask;
+    if (cur_r == cur_w) {
+        return 1;
+    }
+    advanced = (cur_r - (entry_rptr & ring_mask)) & ring_mask;
+    return (advanced >= min_dwords) ? 1 : 0;
+}
+
+int A740PreemptIsHwAlreadyOnNextRing(uint64_t hw_rbase,
+                                     uint64_t next_rbase,
+                                     uint32_t ctx_cntl,
+                                     uint32_t rec_err,
+                                     uint32_t hw_rptr,
+                                     uint32_t hw_wptr,
+                                     uint32_t rec_next_rptr,
+                                     uint32_t rbbm_status,
+                                     uint64_t elapsed_ms,
+                                     uint32_t ring_mask)
+{
+    uint32_t r, w, rec_r;
+
+    if (hw_rbase == 0ULL || hw_rbase != next_rbase) {
+        return 0;
+    }
+    if ((ctx_cntl & A7XX_CP_CTX_SW_CNTL_STOP) == 0u ||
+        (ctx_cntl & 0x2u) != 0u || rec_err != 0u) {
+        return 0;
+    }
+    r = hw_rptr & ring_mask;
+    w = hw_wptr & ring_mask;
+    rec_r = rec_next_rptr & ring_mask;
+    /* NEVER clear STOP=0 while GPU is still busy or within the first 2 ms of a switch:
+     * A740 SQE prefetches 1-2 dwords on next_ring (advancing CP_RB_RPTR past rec[next]->rptr)
+     * BEFORE SMMU_INFO (TTBR0) and BV restore finish. Clearing STOP mid-switch aborts TTBR0/BV
+     * restore and triggers CP_OPCODE_ERROR. Require BOTH elapsed_ms >= 2 ms (100x normal 20 us
+     * switch) AND GPU completely idle ((rbbm_status & ~1u) == 0u) on next_ring. */
+    if (elapsed_ms >= 2ULL && (rbbm_status & ~1u) == 0u && (r != rec_r || r == w)) {
+        return 1;
+    }
+    return 0;
+}
+
 void A740IfpcFStateToOpp(uint32_t fstate, uint32_t *out_gpu_lvl, uint32_t *out_bw_lvl, uint64_t *out_freq_hz)
 {
     uint32_t gl = 9u, bl = 9u;
@@ -923,4 +983,13 @@ int A740GpuThermalStep(A740_GPU_THERMAL_STATE *st, int32_t peak_mc,
     st->cool_state = c;
     if (out_cool_state) *out_cool_state = c;
     return (st->trip0_active || st->cool_state > 0u) ? 1 : 0;
+}
+
+uint64_t A740GicPickHealRouter(uint64_t cur_router, uint64_t cur_mpidr)
+{
+    uint64_t aff = cur_mpidr & 0x000000FF00FFFFFFULL;
+    if (cur_router == 0ULL) {
+        return aff;
+    }
+    return 0ULL;
 }
