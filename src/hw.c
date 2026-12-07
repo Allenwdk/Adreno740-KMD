@@ -4940,9 +4940,9 @@ static BOOLEAN HwSubmitFlushSyncCb(PVOID Context)
 
     /* DIRQL-serialized RBBM_INT_0 health check (never races HwIsr on 0x0037/0x0038!).
      * Under on-demand one-shot fence IRQs, BIT(20) is intentionally masked when g_FenceIrqArmed==0;
-     * only ensure CP_SW stays unmasked and flag stuck BIT(20) if it remained armed across 64 submits
-     * without an ISR firing. */
-    if ((fc->Seq & 63u) == 0u) {
+     * only ensure CP_SW stays unmasked and flag stuck BIT(20) if it remained armed across 16 submits
+     * without an ISR firing (4x faster recovery from rare SM8550 GIC-600 SPI 300 hiccups). */
+    if ((fc->Seq & 15u) == 0u) {
         ULONG mask = KgslR32(0x0038u);
         ULONG curIrqs = (ULONG)InterlockedCompareExchange(&g_IrqCount, 0, 0);
         LONG armed = InterlockedCompareExchange(&g_FenceIrqArmed, 0, 0);
