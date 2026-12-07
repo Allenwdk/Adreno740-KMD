@@ -1300,6 +1300,8 @@ static NTSTATUS GemNew(struct drm_msm_gem_new *A, PVOID Owner)
     bo->PrimaryAs = NULL;
     bo->Contiguous = contig;
     bo->OwnerAsid = ownerAsid;
+    bo->LastFence = 0u;
+    bo->LastRing = 0xFFFFFFFFu;
 
     /* Brief lock to register handle & owner, transferring pending reservation into live accounting */
     KeWaitForSingleObject(&g_BoLock, Executive, KernelMode, FALSE, NULL);
@@ -2328,6 +2330,8 @@ static NTSTATUS Submit(struct drm_msm_gem_submit *A, PVOID Owner)
     HwAsAddRef(submitAs);
 
     /* Phase 1 (under g_BoLock): validate handles, pin temporary BO refs, resolve per-AS VMAs */
+    ULONG targetRing = 2u;
+    ULONG crossRingWaitFence = 0u;
     KeWaitForSingleObject(&g_BoLock, Executive, KernelMode, FALSE, NULL);
     if (snapshot.queueid >= 1u && snapshot.queueid <= A740_MAX_SUBMITQUEUES &&
         g_SubmitQueues[snapshot.queueid].Active) {
@@ -2335,6 +2339,7 @@ static NTSTATUS Submit(struct drm_msm_gem_submit *A, PVOID Owner)
     } else if (dev != NULL && dev->Process != NULL && (dev->Process->Flags & 0x1u) != 0u) {
         submitPrio = 0u; /* Compositor / system high-priority ring 0 */
     }
+    targetRing = A740SchedClampPrio(submitPrio);
     for (i = 0; i < snapshot.nr_bos; i++) {
         if (MsmValidateSubmitBo(&bos[i]) != 0) {
             st = STATUS_INVALID_PARAMETER;
@@ -2352,6 +2357,13 @@ static NTSTATUS Submit(struct drm_msm_gem_submit *A, PVOID Owner)
         bo->Refs++;
         bo->SubmitPins++;
         pinnedBos[pinnedCount++] = bo;
+        if (bo->LastFence != 0u && bo->LastRing != 0xFFFFFFFFu &&
+            bo->LastRing != targetRing &&
+            !HwIsFenceDonePublic(bo->LastFence)) {
+            if (crossRingWaitFence == 0u || (LONG)(bo->LastFence - crossRingWaitFence) > 0) {
+                crossRingWaitFence = bo->LastFence;
+            }
+        }
         st = BoEnsureVmaLocked(bo, submitAs, &boIovas[i]);
         if (!NT_SUCCESS(st)) {
             break;
@@ -2425,6 +2437,13 @@ static NTSTATUS Submit(struct drm_msm_gem_submit *A, PVOID Owner)
         g_LastSubmitOwner = NULL;
     }
 
+    /* Phase 1.5 (OUTSIDE g_BoLock & g_HwLock): mainline drm_sched cross-ring BO dependency sync.
+     * Wait on any shared BO's in-flight fence from another hardware ring BEFORE submitting to
+     * targetRing, preventing both cross-ring tearing and GPU-side priority-inversion deadlocks. */
+    if (crossRingWaitFence != 0u) {
+        (void)HwWaitFence(crossRingWaitFence, 500u);
+    }
+
     st = HwSubmitPrioEx(submitPrio, submitAs, ib, dw, ibCtxRestore, n_ib, &fence);
 
     if (snapshot.nr_in_syncobjs > 0u || snapshot.nr_out_syncobjs > 0u ||
@@ -2464,6 +2483,7 @@ static NTSTATUS Submit(struct drm_msm_gem_submit *A, PVOID Owner)
             A740_BO *bo = pinnedBos[i];
             if (bo->LastFence == 0u || (LONG)(fence - bo->LastFence) > 0) {
                 bo->LastFence = fence;
+                bo->LastRing = targetRing;
             }
             if (bo->SubmitPins > 0u) {
                 bo->SubmitPins--;
@@ -3011,6 +3031,13 @@ NTSTATUS MsmEscape(struct topazgpu_escape *E, PVOID Owner)
         g_SubmitQueues[slot].LastFence = 0u;
         g_SubmitQueues[slot].Owner = Owner;
         sq->id = slot;
+        if (g_SubmitQueues[slot].Prio != 2u) {
+            static ULONG s_PrioSqLogs = 0;
+            if (InterlockedIncrement((volatile LONG *)&s_PrioSqLogs) <= 12u) {
+                LogPrint("msm: SUBMITQUEUE_NEW id=%u prio=%u (req=%u)\n",
+                         slot, g_SubmitQueues[slot].Prio, sq->prio);
+            }
+        }
         break;
     }
     case DRM_COMMAND_BASE + DRM_MSM_SUBMITQUEUE_CLOSE: {

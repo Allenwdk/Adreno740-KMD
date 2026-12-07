@@ -112,6 +112,7 @@ typedef struct _A740_BO {
     BOOLEAN    Contiguous;
     USHORT     OwnerAsid;
     ULONG      LastFence;
+    ULONG      LastRing;   /* Ring (0..3) that stamped LastFence, or 0xFFFFFFFFu if none */
     ULONG      SubmitPins; /* Count of in-flight Submit() calls between Phase 1 and Phase 3 */
     LIST_ENTRY Maps;
     LIST_ENTRY Vmas;

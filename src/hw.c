@@ -4835,9 +4835,10 @@ NTSTATUS HwSubmitPrioEx(ULONG Prio, A740_AS *As, const ULONGLONG *IbIova, const 
     if (doLog) {
         ULONG gEn = 0, gP = 0, gA = 0;
         HwReadGicSpiState(A740_GIC_INTID_GPU, &gEn, &gP, &gA);
-        LogPrint("hw: submit seq=%u ring=%u asid=%u hwIrqs=%u arms=%ld gic300=%u/%u/%u intSt=0x%x busyCycles=%llu fstate=F%u\n",
+        LogPrint("hw: submit seq=%u ring=%u asid=%u hwIrqs=%u arms=%ld preempts=%ld gic300=%u/%u/%u intSt=0x%x busyCycles=%llu fstate=F%u\n",
                  seq, ring, (ULONG)logAsid, logIrqs,
                  InterlockedCompareExchange(&g_FenceIrqArmCount, 0, 0),
+                 InterlockedCompareExchange(&g_PreemptCount, 0, 0),
                  gEn, gP, gA, logIntSt, logBusy, logFState);
     }
     return STATUS_SUCCESS;
