@@ -138,6 +138,39 @@ static VOID LogWriterThread(PVOID Ctx)
     PsTerminateSystemThread(STATUS_SUCCESS);
 }
 
+static VOID LogRotatePrevious(VOID)
+{
+    UNICODE_STRING curName;
+    OBJECT_ATTRIBUTES oa;
+    IO_STATUS_BLOCK iosb;
+    HANDLE hOld = NULL;
+    static const WCHAR kPrevName[] = L"\\??\\C:\\Users\\Public\\adreno740.prev.log";
+    UCHAR buf[sizeof(FILE_RENAME_INFORMATION) + sizeof(kPrevName)];
+    PFILE_RENAME_INFORMATION ri = (PFILE_RENAME_INFORMATION)buf;
+
+    RtlInitUnicodeString(&curName, L"\\??\\C:\\Users\\Public\\adreno740.log");
+    InitializeObjectAttributes(&oa, &curName, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, NULL, NULL);
+    if (!NT_SUCCESS(ZwCreateFile(&hOld,
+                                 DELETE | SYNCHRONIZE,
+                                 &oa, &iosb, NULL,
+                                 FILE_ATTRIBUTE_NORMAL,
+                                 FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                 FILE_OPEN,
+                                 FILE_SYNCHRONOUS_IO_NONALERT | FILE_NON_DIRECTORY_FILE,
+                                 NULL, 0))) {
+        return;
+    }
+    RtlZeroMemory(buf, sizeof(buf));
+    ri->ReplaceIfExists = TRUE;
+    ri->RootDirectory = NULL;
+    ri->FileNameLength = (ULONG)(sizeof(kPrevName) - sizeof(WCHAR));
+    RtlCopyMemory(ri->FileName, kPrevName, ri->FileNameLength);
+    (void)ZwSetInformationFile(hOld, &iosb, ri,
+                               (ULONG)(FIELD_OFFSET(FILE_RENAME_INFORMATION, FileName) + ri->FileNameLength),
+                               FileRenameInformation);
+    ZwClose(hOld);
+}
+
 VOID LogOpen(VOID)
 {
     UNICODE_STRING name;
@@ -156,6 +189,7 @@ VOID LogOpen(VOID)
     g_LogFlushRequested = 0;
 
     g_RingBuf = (PUCHAR)ExAllocatePool2(POOL_FLAG_NON_PAGED, A740_LOG_RING_BYTES, A740_POOL_TAG);
+    LogRotatePrevious();
     RtlInitUnicodeString(&name, L"\\??\\C:\\Users\\Public\\adreno740.log");
     InitializeObjectAttributes(&oa, &name, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, NULL, NULL);
     /* Background LogWriterThread performs all ZwWriteFile calls off the GPU hot path,
