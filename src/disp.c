@@ -3794,7 +3794,8 @@ static VOID FillVideoSignalFromDpTiming(D3DKMDT_VIDEO_SIGNAL_INFO *V, const A740
 static NTSTATUS AddSourceModes(const DXGK_VIDPN_INTERFACE *VidPnIf, D3DKMDT_HVIDPN VidPn,
                                D3DDDI_VIDEO_PRESENT_SOURCE_ID SrcId,
                                UINT TargetMask,
-                               D3DKMDT_VIDPN_PRESENT_PATH_ROTATION PathRot)
+                               D3DKMDT_VIDPN_PRESENT_PATH_ROTATION PathRot,
+                               UINT FilterW, UINT FilterH)
 {
     D3DKMDT_HVIDPNSOURCEMODESET hSet = NULL;
     const DXGK_VIDPNSOURCEMODESET_INTERFACE *setIf = NULL;
@@ -3840,46 +3841,52 @@ static NTSTATUS AddSourceModes(const DXGK_VIDPN_INTERFACE *VidPnIf, D3DKMDT_HVID
         } \
     } while (0)
 
-    if ((TargetMask & 1u) != 0u) {
-        ULONG orientMask = a740_rot_source_mode_mask((uint32_t)PathRot);
-        if ((orientMask & A740_SRC_MODE_LANDSCAPE) != 0u) {
+    if (TargetMask == (1u << 1) && FilterW > 0u && FilterH > 0u) {
+        /* Dedicated DP/HDMI with Identity-only scaling and a pinned Target 1 mode:
+         * expose the exact cofunctional source resolution first. */
+        APPEND_SRC_MODE(FilterW, FilterH, FilterW * 4u);
+    } else {
+        if ((TargetMask & 1u) != 0u) {
+            ULONG orientMask = a740_rot_source_mode_mask((uint32_t)PathRot);
+            if ((orientMask & A740_SRC_MODE_LANDSCAPE) != 0u) {
+                APPEND_SRC_MODE(panelW, panelH, panelStride);
+            }
+            if ((orientMask & A740_SRC_MODE_PORTRAIT) != 0u) {
+                APPEND_SRC_MODE(panelH, panelW, panelH * 4u);
+            }
+        }
+        if ((TargetMask & 2u) != 0u) {
+            dpModeCnt = DpGetSupportedTimings(dpModes, A740_DP_MAX_MODES);
+            for (ULONG di = 0u; di < dpModeCnt; di++) {
+                UINT w = dpModes[di].h_active;
+                UINT h = dpModes[di].v_active;
+                if (w > 0u && h > 0u) {
+                    if (w > maxDpW) maxDpW = w;
+                    if (h > maxDpH) maxDpH = h;
+                    APPEND_SRC_MODE(w, h, w * 4u);
+                }
+            }
+            if (dpModeCnt == 0u) {
+                UINT dpW = 1920u, dpH = 1080u;
+                if (DpGetPreferredTiming(&dpT) && dpT.h_active > 0u && dpT.v_active > 0u) {
+                    dpW = dpT.h_active;
+                    dpH = dpT.v_active;
+                }
+                maxDpW = dpW;
+                maxDpH = dpH;
+                APPEND_SRC_MODE(dpW, dpH, dpW * 4u);
+            }
+        }
+        if (modeCount == 0u) {
             APPEND_SRC_MODE(panelW, panelH, panelStride);
         }
-        if ((orientMask & A740_SRC_MODE_PORTRAIT) != 0u) {
-            APPEND_SRC_MODE(panelH, panelW, panelH * 4u);
-        }
-    }
-    if ((TargetMask & 2u) != 0u) {
-        dpModeCnt = DpGetSupportedTimings(dpModes, A740_DP_MAX_MODES);
-        for (ULONG di = 0u; di < dpModeCnt; di++) {
-            UINT w = dpModes[di].h_active;
-            UINT h = dpModes[di].v_active;
-            if (w > 0u && h > 0u) {
-                if (w > maxDpW) maxDpW = w;
-                if (h > maxDpH) maxDpH = h;
-                APPEND_SRC_MODE(w, h, w * 4u);
+        /* Common standard modes for Clone / scaled selection across mismatched aspect ratios */
+        if ((TargetMask & 2u) != 0u) {
+            if (maxDpW >= 2560u && maxDpH >= 1440u) {
+                APPEND_SRC_MODE(2560u, 1440u, 2560u * 4u);
             }
+            APPEND_SRC_MODE(1920u, 1080u, 1920u * 4u);
         }
-        if (dpModeCnt == 0u) {
-            UINT dpW = 1920u, dpH = 1080u;
-            if (DpGetPreferredTiming(&dpT) && dpT.h_active > 0u && dpT.v_active > 0u) {
-                dpW = dpT.h_active;
-                dpH = dpT.v_active;
-            }
-            maxDpW = dpW;
-            maxDpH = dpH;
-            APPEND_SRC_MODE(dpW, dpH, dpW * 4u);
-        }
-    }
-    if (modeCount == 0u) {
-        APPEND_SRC_MODE(panelW, panelH, panelStride);
-    }
-    /* Common standard modes for Clone / scaled selection across mismatched aspect ratios */
-    if ((TargetMask & 2u) != 0u) {
-        if (maxDpW >= 2560u && maxDpH >= 1440u) {
-            APPEND_SRC_MODE(2560u, 1440u, 2560u * 4u);
-        }
-        APPEND_SRC_MODE(1920u, 1080u, 1920u * 4u);
     }
 #undef APPEND_SRC_MODE
 
@@ -3919,7 +3926,8 @@ static NTSTATUS AddSourceModes(const DXGK_VIDPN_INTERFACE *VidPnIf, D3DKMDT_HVID
 }
 
 static NTSTATUS AddTargetModes(const DXGK_VIDPN_INTERFACE *VidPnIf, D3DKMDT_HVIDPN VidPn,
-                               D3DDDI_VIDEO_PRESENT_TARGET_ID TgtId)
+                               D3DDDI_VIDEO_PRESENT_TARGET_ID TgtId,
+                               UINT FilterW, UINT FilterH)
 {
     D3DKMDT_HVIDPNTARGETMODESET hSet = NULL;
     const DXGK_VIDPNTARGETMODESET_INTERFACE *setIf = NULL;
@@ -3947,27 +3955,41 @@ static NTSTATUS AddTargetModes(const DXGK_VIDPN_INTERFACE *VidPnIf, D3DKMDT_HVID
     if (TgtId == 1u) {
         A740_DP_TIMING modes[A740_DP_MAX_MODES];
         ULONG mCnt;
+        BOOLEAN useFilter = FALSE;
+        ULONG added = 0u;
         RtlZeroMemory(modes, sizeof(modes));
         mCnt = DpGetSupportedTimings(modes, A740_DP_MAX_MODES);
         if (mCnt == 0u) {
             DpGetPreferredTiming(&modes[0]);
             mCnt = 1u;
         }
+        if (FilterW > 0u && FilterH > 0u) {
+            for (i = 0u; i < mCnt; i++) {
+                if (modes[i].h_active == FilterW && modes[i].v_active == FilterH) {
+                    useFilter = TRUE;
+                    break;
+                }
+            }
+        }
         for (i = 0u; i < mCnt; i++) {
             D3DKMDT_VIDPN_TARGET_MODE *m = NULL;
+            if (useFilter && (modes[i].h_active != FilterW || modes[i].v_active != FilterH)) {
+                continue;
+            }
             st = setIf->pfnCreateNewModeInfo(hSet, &m);
             if (!NT_SUCCESS(st) || m == NULL) {
                 VidPnIf->pfnReleaseTargetModeSet(VidPn, hSet);
                 return NT_SUCCESS(st) ? STATUS_NO_MEMORY : st;
             }
             FillVideoSignalFromDpTiming(&m->VideoSignalInfo, &modes[i]);
-            m->Preference = (i == 0u) ? D3DKMDT_MP_PREFERRED : D3DKMDT_MP_NOTPREFERRED;
+            m->Preference = (added == 0u) ? D3DKMDT_MP_PREFERRED : D3DKMDT_MP_NOTPREFERRED;
             st = setIf->pfnAddMode(hSet, m);
             if (!NT_SUCCESS(st) && st != STATUS_GRAPHICS_MODE_ALREADY_IN_MODESET) {
                 setIf->pfnReleaseModeInfo(hSet, m);
                 VidPnIf->pfnReleaseTargetModeSet(VidPn, hSet);
                 return st;
             }
+            added++;
         }
     } else {
         for (i = 0; i < 2; i++) {
@@ -4023,16 +4045,35 @@ NTSTATUS DispEnumCofuncModality(PDXGKRNL_INTERFACE Dxgk, const DXGKARG_ENUMVIDPN
         return st;
     }
 
-    /* Pass 1: collect target bitmask & Target 0 rotation per source so Clone topologies
-     * assign one unified source mode set rather than clobbering Path 1 with Path 2. */
+    /* Pass 1: collect target bitmask, pinned source/target sizes, & Target 0 rotation so
+     * Clone and Extend topologies report strictly WDDM-cofunctional mode sets. */
     D3DKMDT_VIDPN_PRESENT_PATH_ROTATION srcRot[2] = { D3DKMDT_VPPR_UNPINNED, D3DKMDT_VPPR_UNPINNED };
     BOOLEAN hasPinnedSrc[2] = { FALSE, FALSE };
     UINT pinnedSrcW[2] = { 0u, 0u }, pinnedSrcH[2] = { 0u, 0u };
+    BOOLEAN hasPinnedTgt1 = FALSE;
+    UINT pinnedTgt1W = 0u, pinnedTgt1H = 0u;
     while (path != NULL) {
         if (path->VidPnSourceId < 2u && path->VidPnTargetId < 2u) {
             srcTgtMask[path->VidPnSourceId] |= (1u << path->VidPnTargetId);
             if (path->VidPnTargetId == 0u) {
                 srcRot[path->VidPnSourceId] = path->ContentTransformation.Rotation;
+            } else if (path->VidPnTargetId == 1u && !hasPinnedTgt1) {
+                D3DKMDT_HVIDPNTARGETMODESET tSet = NULL;
+                const DXGK_VIDPNTARGETMODESET_INTERFACE *tSetIf = NULL;
+                const D3DKMDT_VIDPN_TARGET_MODE *tPinned = NULL;
+                if (NT_SUCCESS(vidpnIf->pfnAcquireTargetModeSet(A->hConstrainingVidPn, 1u, &tSet, &tSetIf)) &&
+                    tSetIf != NULL) {
+                    if (NT_SUCCESS(tSetIf->pfnAcquirePinnedModeInfo(tSet, &tPinned)) && tPinned != NULL) {
+                        if (tPinned->VideoSignalInfo.ActiveSize.cx > 0u &&
+                            tPinned->VideoSignalInfo.ActiveSize.cy > 0u) {
+                            hasPinnedTgt1 = TRUE;
+                            pinnedTgt1W = tPinned->VideoSignalInfo.ActiveSize.cx;
+                            pinnedTgt1H = tPinned->VideoSignalInfo.ActiveSize.cy;
+                        }
+                        tSetIf->pfnReleaseModeInfo(tSet, tPinned);
+                    }
+                    vidpnIf->pfnReleaseTargetModeSet(A->hConstrainingVidPn, tSet);
+                }
             }
             if (!hasPinnedSrc[path->VidPnSourceId]) {
                 D3DKMDT_HVIDPNSOURCEMODESET sSet = NULL;
@@ -4067,7 +4108,9 @@ NTSTATUS DispEnumCofuncModality(PDXGKRNL_INTERFACE Dxgk, const DXGKARG_ENUMVIDPN
     for (UINT srcId = 0u; srcId < 2u; srcId++) {
         if (srcTgtMask[srcId] != 0u &&
             (A->EnumPivotType != D3DKMDT_EPT_VIDPNSOURCE || A->EnumPivot.VidPnSourceId != srcId)) {
-            st = AddSourceModes(vidpnIf, A->hConstrainingVidPn, srcId, srcTgtMask[srcId], srcRot[srcId]);
+            UINT fW = (srcTgtMask[srcId] == (1u << 1) && hasPinnedTgt1) ? pinnedTgt1W : 0u;
+            UINT fH = (srcTgtMask[srcId] == (1u << 1) && hasPinnedTgt1) ? pinnedTgt1H : 0u;
+            st = AddSourceModes(vidpnIf, A->hConstrainingVidPn, srcId, srcTgtMask[srcId], srcRot[srcId], fW, fH);
             if (!NT_SUCCESS(st)) {
                 return st;
             }
@@ -4084,7 +4127,12 @@ NTSTATUS DispEnumCofuncModality(PDXGKRNL_INTERFACE Dxgk, const DXGKARG_ENUMVIDPN
     }
     while (path != NULL) {
         if (A->EnumPivotType != D3DKMDT_EPT_VIDPNTARGET || A->EnumPivot.VidPnTargetId != path->VidPnTargetId) {
-            st = AddTargetModes(vidpnIf, A->hConstrainingVidPn, path->VidPnTargetId);
+            BOOLEAN isDedicatedDpTgt = (BOOLEAN)(path->VidPnTargetId == 1u &&
+                                                 path->VidPnSourceId < 2u &&
+                                                 srcTgtMask[path->VidPnSourceId] == (1u << 1));
+            UINT fW = (isDedicatedDpTgt && hasPinnedSrc[path->VidPnSourceId]) ? pinnedSrcW[path->VidPnSourceId] : 0u;
+            UINT fH = (isDedicatedDpTgt && hasPinnedSrc[path->VidPnSourceId]) ? pinnedSrcH[path->VidPnSourceId] : 0u;
+            st = AddTargetModes(vidpnIf, A->hConstrainingVidPn, path->VidPnTargetId, fW, fH);
             if (!NT_SUCCESS(st)) {
                 topoIf->pfnReleasePathInfo(topo, path);
                 return st;
@@ -4150,6 +4198,263 @@ NTSTATUS DispEnumCofuncModality(PDXGKRNL_INTERFACE Dxgk, const DXGKARG_ENUMVIDPN
             return st;
         }
         path = nextPath;
+    }
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS DispAddTopologyPath(const DXGK_VIDPNTOPOLOGY_INTERFACE *TopoIf,
+                                    D3DKMDT_HVIDPNTOPOLOGY Topo,
+                                    D3DDDI_VIDEO_PRESENT_SOURCE_ID SrcId,
+                                    D3DDDI_VIDEO_PRESENT_TARGET_ID TgtId,
+                                    D3DKMDT_VIDPN_PRESENT_PATH_IMPORTANCE Imp,
+                                    BOOLEAN PinIdentity)
+{
+    D3DDDI_VIDEO_PRESENT_SOURCE_ID existingSrc = D3DDDI_ID_UNINITIALIZED;
+    D3DKMDT_VIDPN_PRESENT_PATH *path = NULL;
+    NTSTATUS st;
+
+    st = TopoIf->pfnGetPathSourceFromTarget(Topo, TgtId, &existingSrc);
+    if (NT_SUCCESS(st)) {
+        return STATUS_SUCCESS; /* Target already mapped in topology */
+    }
+    st = TopoIf->pfnCreateNewPathInfo(Topo, &path);
+    if (!NT_SUCCESS(st) || path == NULL) {
+        return NT_SUCCESS(st) ? STATUS_NO_MEMORY : st;
+    }
+    path->VidPnSourceId = SrcId;
+    path->VidPnTargetId = TgtId;
+    path->ImportanceOrdinal = Imp;
+    path->ContentTransformation.Scaling = PinIdentity ? D3DKMDT_VPPS_IDENTITY : D3DKMDT_VPPS_UNPINNED;
+    RtlZeroMemory(&path->ContentTransformation.ScalingSupport, sizeof(path->ContentTransformation.ScalingSupport));
+    path->ContentTransformation.ScalingSupport.Identity = 1u;
+    if (TgtId == 0u) {
+        path->ContentTransformation.ScalingSupport.Centered = 1u;
+        path->ContentTransformation.ScalingSupport.Stretched = 1u;
+        path->ContentTransformation.ScalingSupport.AspectRatioCenteredMax = 1u;
+    }
+    path->ContentTransformation.Rotation = PinIdentity ? D3DKMDT_VPPR_IDENTITY : D3DKMDT_VPPR_UNPINNED;
+    RtlZeroMemory(&path->ContentTransformation.RotationSupport, sizeof(path->ContentTransformation.RotationSupport));
+    path->ContentTransformation.RotationSupport.Identity = 1u;
+    path->ContentTransformation.RotationSupport.Offset0  = 1u;
+    if (TgtId == 0u) {
+        path->ContentTransformation.RotationSupport.Rotate90  = 1u;
+        path->ContentTransformation.RotationSupport.Rotate180 = 1u;
+        path->ContentTransformation.RotationSupport.Rotate270 = 1u;
+    }
+    path->Content = D3DKMDT_VPPC_GRAPHICS;
+    path->CopyProtection.CopyProtectionType = D3DKMDT_VPPMT_NOPROTECTION;
+    path->GammaRamp.Type = D3DDDI_GAMMARAMP_DEFAULT;
+
+    st = TopoIf->pfnAddPath(Topo, path);
+    if (!NT_SUCCESS(st)) {
+        TopoIf->pfnReleasePathInfo(Topo, path);
+        if (st == STATUS_GRAPHICS_PATH_ALREADY_IN_TOPOLOGY ||
+            st == STATUS_GRAPHICS_TARGET_ALREADY_IN_SET) {
+            return STATUS_SUCCESS;
+        }
+        return st;
+    }
+    return STATUS_SUCCESS;
+}
+
+/*
+ * Always recommend EXTEND (Src 0 -> Tgt 0, Src 1 -> Tgt 1) for any newly plugged external
+ * DP or HDMI display rather than declining and letting Windows Slate CCD default to Clone.
+ */
+NTSTATUS DispRecommendVidPnTopology(PDXGKRNL_INTERFACE Dxgk, const DXGKARG_RECOMMENDVIDPNTOPOLOGY *A)
+{
+    const DXGK_VIDPN_INTERFACE *vidpnIf = NULL;
+    D3DKMDT_HVIDPNTOPOLOGY topo = NULL;
+    const DXGK_VIDPNTOPOLOGY_INTERFACE *topoIf = NULL;
+    BOOLEAN dpConn = DpIsConnected();
+    NTSTATUS st;
+
+    if (Dxgk == NULL || A == NULL || A->hVidPn == NULL) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    LogPrint("disp: RecommendVidPnTopology src=%u reason=%u dp=%u -> Extend\n",
+             A->VidPnSourceId, (ULONG)A->RequestReason, dpConn ? 1u : 0u);
+
+    st = Dxgk->DxgkCbQueryVidPnInterface(A->hVidPn, DXGK_VIDPN_INTERFACE_VERSION_V1, &vidpnIf);
+    if (!NT_SUCCESS(st) || vidpnIf == NULL) {
+        return st;
+    }
+    st = vidpnIf->pfnGetTopology(A->hVidPn, &topo, &topoIf);
+    if (!NT_SUCCESS(st) || topoIf == NULL) {
+        return st;
+    }
+
+    if (A->VidPnSourceId == 0u) {
+        /* Source 0 ALWAYS drives internal panel Target 0 ONLY (never Clone Target 1 onto Source 0) */
+        return DispAddTopologyPath(topoIf, topo, 0u, 0u, D3DKMDT_VPPI_PRIMARY, FALSE);
+    }
+    if (A->VidPnSourceId == 1u) {
+        if (!dpConn) {
+            return STATUS_GRAPHICS_NO_RECOMMENDED_VIDPN_TOPOLOGY;
+        }
+        return DispAddTopologyPath(topoIf, topo, 1u, 1u, D3DKMDT_VPPI_SECONDARY, FALSE);
+    }
+    if (A->VidPnSourceId == D3DDDI_ID_ALL) {
+        st = DispAddTopologyPath(topoIf, topo, 0u, 0u, D3DKMDT_VPPI_PRIMARY, FALSE);
+        if (!NT_SUCCESS(st)) {
+            return st;
+        }
+        if (dpConn) {
+            st = DispAddTopologyPath(topoIf, topo, 1u, 1u, D3DKMDT_VPPI_SECONDARY, FALSE);
+            if (!NT_SUCCESS(st)) {
+                return st;
+            }
+        }
+        return STATUS_SUCCESS;
+    }
+    return STATUS_GRAPHICS_NO_RECOMMENDED_VIDPN_TOPOLOGY;
+}
+
+static NTSTATUS DispCreateAndPinSourceMode(const DXGK_VIDPN_INTERFACE *VidPnIf, D3DKMDT_HVIDPN VidPn,
+                                           D3DDDI_VIDEO_PRESENT_SOURCE_ID SrcId,
+                                           UINT W, UINT H, UINT Stride)
+{
+    D3DKMDT_HVIDPNSOURCEMODESET hSet = NULL;
+    const DXGK_VIDPNSOURCEMODESET_INTERFACE *setIf = NULL;
+    D3DKMDT_VIDPN_SOURCE_MODE *m = NULL;
+    D3DKMDT_VIDEO_PRESENT_SOURCE_MODE_ID modeId;
+    NTSTATUS st;
+
+    st = VidPnIf->pfnCreateNewSourceModeSet(VidPn, SrcId, &hSet, &setIf);
+    if (!NT_SUCCESS(st)) return st;
+    st = setIf->pfnCreateNewModeInfo(hSet, &m);
+    if (!NT_SUCCESS(st) || m == NULL) {
+        VidPnIf->pfnReleaseSourceModeSet(VidPn, hSet);
+        return NT_SUCCESS(st) ? STATUS_NO_MEMORY : st;
+    }
+    m->Type = D3DKMDT_RMT_GRAPHICS;
+    m->Format.Graphics.PrimSurfSize.cx = W;
+    m->Format.Graphics.PrimSurfSize.cy = H;
+    m->Format.Graphics.VisibleRegionSize = m->Format.Graphics.PrimSurfSize;
+    m->Format.Graphics.Stride = Stride;
+    m->Format.Graphics.PixelFormat = D3DDDIFMT_A8R8G8B8;
+    m->Format.Graphics.ColorBasis = D3DKMDT_CB_SRGB;
+    m->Format.Graphics.PixelValueAccessMode = D3DKMDT_PVAM_DIRECT;
+    modeId = m->Id;
+    st = setIf->pfnAddMode(hSet, m);
+    if (!NT_SUCCESS(st)) {
+        setIf->pfnReleaseModeInfo(hSet, m);
+        VidPnIf->pfnReleaseSourceModeSet(VidPn, hSet);
+        return st;
+    }
+    st = setIf->pfnPinMode(hSet, modeId);
+    if (!NT_SUCCESS(st)) {
+        VidPnIf->pfnReleaseSourceModeSet(VidPn, hSet);
+        return st;
+    }
+    st = VidPnIf->pfnAssignSourceModeSet(VidPn, SrcId, hSet);
+    if (!NT_SUCCESS(st)) {
+        VidPnIf->pfnReleaseSourceModeSet(VidPn, hSet);
+    }
+    return st;
+}
+
+static NTSTATUS DispCreateAndPinTargetMode(const DXGK_VIDPN_INTERFACE *VidPnIf, D3DKMDT_HVIDPN VidPn,
+                                           D3DDDI_VIDEO_PRESENT_TARGET_ID TgtId,
+                                           const A740_DP_TIMING *DpTiming)
+{
+    D3DKMDT_HVIDPNTARGETMODESET hSet = NULL;
+    const DXGK_VIDPNTARGETMODESET_INTERFACE *setIf = NULL;
+    D3DKMDT_VIDPN_TARGET_MODE *m = NULL;
+    D3DKMDT_VIDEO_PRESENT_TARGET_MODE_ID modeId;
+    NTSTATUS st;
+
+    st = VidPnIf->pfnCreateNewTargetModeSet(VidPn, TgtId, &hSet, &setIf);
+    if (!NT_SUCCESS(st)) return st;
+    st = setIf->pfnCreateNewModeInfo(hSet, &m);
+    if (!NT_SUCCESS(st) || m == NULL) {
+        VidPnIf->pfnReleaseTargetModeSet(VidPn, hSet);
+        return NT_SUCCESS(st) ? STATUS_NO_MEMORY : st;
+    }
+    if (TgtId == 1u && DpTiming != NULL) {
+        FillVideoSignalFromDpTiming(&m->VideoSignalInfo, DpTiming);
+    } else {
+        FillVideoSignal(&m->VideoSignalInfo, 120u);
+    }
+    m->Preference = D3DKMDT_MP_PREFERRED;
+    modeId = m->Id;
+    st = setIf->pfnAddMode(hSet, m);
+    if (!NT_SUCCESS(st)) {
+        setIf->pfnReleaseModeInfo(hSet, m);
+        VidPnIf->pfnReleaseTargetModeSet(VidPn, hSet);
+        return st;
+    }
+    st = setIf->pfnPinMode(hSet, modeId);
+    if (!NT_SUCCESS(st)) {
+        VidPnIf->pfnReleaseTargetModeSet(VidPn, hSet);
+        return st;
+    }
+    st = VidPnIf->pfnAssignTargetModeSet(VidPn, TgtId, hSet);
+    if (!NT_SUCCESS(st)) {
+        VidPnIf->pfnReleaseTargetModeSet(VidPn, hSet);
+    }
+    return st;
+}
+
+NTSTATUS DispRecommendFunctionalVidPn(PDXGKRNL_INTERFACE Dxgk, const DXGKARG_RECOMMENDFUNCTIONALVIDPN *A)
+{
+    const DXGK_VIDPN_INTERFACE *vidpnIf = NULL;
+    D3DKMDT_HVIDPNTOPOLOGY topo = NULL;
+    const DXGK_VIDPNTOPOLOGY_INTERFACE *topoIf = NULL;
+    BOOLEAN dpConn = DpIsConnected();
+    UINT panelW = g_PostInfo.Width ? g_PostInfo.Width : SHENG_FB_WIDTH;
+    UINT panelH = g_PostInfo.Height ? g_PostInfo.Height : SHENG_FB_HEIGHT;
+    UINT panelStride = g_PostInfo.Pitch ? g_PostInfo.Pitch : SHENG_FB_PITCH;
+    NTSTATUS st;
+
+    if (Dxgk == NULL || A == NULL || A->hRecommendedFunctionalVidPn == NULL) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    if (A->RequestReason == DXGK_RFVR_HOTKEY) {
+        return STATUS_GRAPHICS_NO_RECOMMENDED_FUNCTIONAL_VIDPN;
+    }
+    LogPrint("disp: RecommendFunctionalVidPn reason=%u tgts=%u dp=%u -> %s\n",
+             (ULONG)A->RequestReason, A->NumberOfVidPnTargets,
+             dpConn ? 1u : 0u, dpConn ? "Extend" : "InternalOnly");
+
+    st = Dxgk->DxgkCbQueryVidPnInterface(A->hRecommendedFunctionalVidPn, DXGK_VIDPN_INTERFACE_VERSION_V1, &vidpnIf);
+    if (!NT_SUCCESS(st) || vidpnIf == NULL) {
+        return st;
+    }
+    st = vidpnIf->pfnGetTopology(A->hRecommendedFunctionalVidPn, &topo, &topoIf);
+    if (!NT_SUCCESS(st) || topoIf == NULL) {
+        return st;
+    }
+
+    st = DispAddTopologyPath(topoIf, topo, 0u, 0u, D3DKMDT_VPPI_PRIMARY, TRUE);
+    if (!NT_SUCCESS(st)) return st;
+    st = DispCreateAndPinSourceMode(vidpnIf, A->hRecommendedFunctionalVidPn, 0u, panelW, panelH, panelStride);
+    if (!NT_SUCCESS(st)) return st;
+    st = DispCreateAndPinTargetMode(vidpnIf, A->hRecommendedFunctionalVidPn, 0u, NULL);
+    if (!NT_SUCCESS(st)) return st;
+
+    if (dpConn) {
+        A740_DP_TIMING dpModes[A740_DP_MAX_MODES];
+        A740_DP_TIMING pref;
+        RtlZeroMemory(dpModes, sizeof(dpModes));
+        RtlZeroMemory(&pref, sizeof(pref));
+        if (DpGetSupportedTimings(dpModes, A740_DP_MAX_MODES) > 0u) {
+            pref = dpModes[0];
+        } else {
+            DpGetPreferredTiming(&pref);
+        }
+        if (pref.h_active == 0u || pref.v_active == 0u) {
+            pref.h_active = 1920u; pref.h_blank = 280u;
+            pref.v_active = 1080u; pref.v_blank = 45u;
+            pref.pixel_clk_khz = 148500u; pref.refresh_hz = 60u;
+        }
+        st = DispAddTopologyPath(topoIf, topo, 1u, 1u, D3DKMDT_VPPI_SECONDARY, TRUE);
+        if (!NT_SUCCESS(st)) return st;
+        st = DispCreateAndPinSourceMode(vidpnIf, A->hRecommendedFunctionalVidPn, 1u,
+                                        pref.h_active, pref.v_active, pref.h_active * 4u);
+        if (!NT_SUCCESS(st)) return st;
+        st = DispCreateAndPinTargetMode(vidpnIf, A->hRecommendedFunctionalVidPn, 1u, &pref);
+        if (!NT_SUCCESS(st)) return st;
     }
     return STATUS_SUCCESS;
 }

@@ -2181,17 +2181,13 @@ static NTSTATUS APIENTRY TgIsSupportedVidPn(const HANDLE hAdapter, DXGKARG_ISSUP
 static NTSTATUS APIENTRY TgRecommendFunctionalVidPn(const HANDLE hAdapter,
                                                     const DXGKARG_RECOMMENDFUNCTIONALVIDPN *const A)
 {
-    UNREFERENCED_PARAMETER(hAdapter);
-    UNREFERENCED_PARAMETER(A);
-    return STATUS_GRAPHICS_NO_RECOMMENDED_FUNCTIONAL_VIDPN;
+    return DispRecommendFunctionalVidPn(&((A740_ADAPTER *)hAdapter)->Dxgk, A);
 }
 
 static NTSTATUS APIENTRY TgRecommendVidPnTopology(const HANDLE hAdapter,
                                                   const DXGKARG_RECOMMENDVIDPNTOPOLOGY *const A)
 {
-    UNREFERENCED_PARAMETER(hAdapter);
-    UNREFERENCED_PARAMETER(A);
-    return STATUS_GRAPHICS_NO_RECOMMENDED_VIDPN_TOPOLOGY;
+    return DispRecommendVidPnTopology(&((A740_ADAPTER *)hAdapter)->Dxgk, A);
 }
 
 static NTSTATUS APIENTRY TgRecommendMonitorModes(const HANDLE hAdapter,

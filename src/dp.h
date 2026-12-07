@@ -413,7 +413,7 @@ typedef struct _A740_DP_ALTMODE_EVENT {
 /* SM8550 single-pixel DP interface max pixel clock (1350 MHz VCO / 2 = 675 MHz):
  * safely supports 4K@60Hz (594 MHz), 1440p@144Hz (580 MHz), and 1080p@240Hz (594 MHz). */
 #define A740_DP_MAX_PIXEL_CLK_KHZ   675000U
-#define A740_DP_MAX_MODES           12U
+#define A740_DP_MAX_MODES           24U
 
 typedef struct _A740_DP_TIMING {
     uint32_t h_active;

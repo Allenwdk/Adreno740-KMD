@@ -1779,10 +1779,13 @@ static int dp_ctrl_train_eq(const A740_DP_HW_IO *io, A740_DP_STATE *st)
     }
 
     dp_link_wr(io, DP_LINK_STATE_CTRL, 0U);
-    if (st->caps.tps4_supported) {
+    /* Per DP 1.4 spec & Linux msm/dp/dp_ctrl.c: use TPS4 only at HBR3 when supported,
+     * TPS3 at HBR2/HBR3 when supported, and TPS2 otherwise. Active DP-to-HDMI bridges
+     * commonly advertise DPCD rev 1.4 + TPS4 but reject TPS4 during HBR2 fallback. */
+    if (st->active_link_rate == DP_LINK_RATE_HBR3 && st->caps.tps4_supported) {
         pat = DP_TRAINING_PATTERN_4; /* TPS4 does NOT disable scrambler */
         state_bit = 4U;
-    } else if (st->caps.tps3_supported) {
+    } else if (st->active_link_rate >= DP_LINK_RATE_HBR2 && st->caps.tps3_supported) {
         pat = (uint8_t)(DP_TRAINING_PATTERN_3 | DP_LINK_SCRAMBLING_DISABLE);
         state_bit = 3U;
     } else {
@@ -1916,7 +1919,12 @@ fallback:
         dp_link_wr(io, DP_LINK_STATE_CTRL, 0U);
         dp_ctrl_mainlink_disable(io);
         a740_dispcc_disable_dp_clks(io, 0U);
-        a740_qmp_dp_power_off(io);
+        /* Power down only DP mainlink lanes/PLL during rate fallback while keeping
+         * DP_COM in DP/USB3+DP mode and AUX alive (never call a740_qmp_dp_power_off()
+         * here, which switches DP_COM back to USB3-only and breaks all retry rates!). */
+        hw_wr32(io, A740_DP_MMIO_QMP, QMP_V3_DP_PHY_BASE + QSERDES_DP_PHY_PD_CTL,
+                DP_PHY_PD_CTL_PWRDN | DP_PHY_PD_CTL_AUX_PWRDN |
+                DP_PHY_PD_CTL_PLL_PWRDN | DP_PHY_PD_CTL_DP_CLAMP_EN);
         hw_udelay(io, 2000U);
 
         {

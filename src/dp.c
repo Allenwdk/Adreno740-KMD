@@ -276,22 +276,34 @@ uint32_t a740_dp_build_supported_modes(const uint8_t *edid, size_t len,
                                        A740_DP_TIMING *out_modes, uint32_t max_modes)
 {
     static const A740_DP_TIMING kStdModes[] = {
-        /* 4K60 CTA-861 VIC 97 (594.000 MHz) */
-        { 3840U, 560U, 176U, 88U, 2160U, 90U, 8U, 10U, 594000U,  60U, 1U, 1U },
+        /* 4K60 CVT-RB (533.250 MHz -> fits 2-lane HBR3 540 MHz & 4-lane HBR2+) */
+        { 3840U, 160U,  48U, 32U, 2160U, 62U, 3U,  5U, 533250U,  60U, 1U, 0U },
+        /* 4K30 CTA-861 VIC 95 (297.000 MHz -> fits 2-lane HBR2 360 MHz HDMI hubs) */
+        { 3840U, 560U, 176U, 88U, 2160U, 90U, 8U, 10U, 297000U,  30U, 1U, 1U },
         /* 1440p144 CVT-RB (580.080 MHz) */
         { 2560U, 160U,  48U, 32U, 1440U, 41U, 3U,  5U, 580080U, 144U, 1U, 0U },
-        /* 1440p120 CVT-RB (483.400 MHz) */
+        /* 1440p120 CVT-RB (483.400 MHz -> fits 2-lane HBR3 540 MHz) */
         { 2560U, 160U,  48U, 32U, 1440U, 41U, 3U,  5U, 483400U, 120U, 1U, 0U },
-        /* 1440p60 CVT-RB (241.500 MHz) */
+        /* 1440p60 CVT-RB (241.500 MHz -> fits 2-lane HBR2 360 MHz) */
         { 2560U, 160U,  48U, 32U, 1440U, 41U, 3U,  5U, 241500U,  60U, 1U, 0U },
-        /* 1080p240 CTA-861 (594.000 MHz) */
+        /* 1080p240 CTA-861 (594.000 MHz -> fits 4-lane HBR2/HBR3) */
         { 1920U, 280U,  88U, 44U, 1080U, 45U, 4U,  5U, 594000U, 240U, 1U, 1U },
-        /* 1080p144 CVT-RB (332.770 MHz) */
+        /* 1080p200 CVT-RB2 (463.200 MHz -> fits 2-lane HBR3 540 MHz) */
+        { 1920U,  80U,  8U,  32U, 1080U, 78U, 3U,  5U, 463200U, 200U, 1U, 0U },
+        /* 1080p180 CVT-RB (439.200 MHz -> fits 2-lane HBR3 540 MHz) */
+        { 1920U, 160U,  48U, 32U, 1080U, 93U, 3U,  5U, 439200U, 180U, 1U, 0U },
+        /* 1080p165 CVT-RB (401.200 MHz -> fits 2-lane HBR3 540 MHz) */
+        { 1920U, 160U,  48U, 32U, 1080U, 89U, 3U,  5U, 401200U, 165U, 1U, 0U },
+        /* 1080p144 CVT-RB (332.770 MHz -> fits 2-lane HBR2 360 MHz) */
         { 1920U, 160U,  48U, 32U, 1080U, 31U, 3U,  5U, 332770U, 144U, 1U, 0U },
         /* 1080p120 CTA-861 VIC 63 (297.000 MHz) */
         { 1920U, 280U,  88U, 44U, 1080U, 45U, 4U,  5U, 297000U, 120U, 1U, 1U },
         /* 1080p60 CTA-861 VIC 16 (148.500 MHz) */
         { 1920U, 280U,  88U, 44U, 1080U, 45U, 4U,  5U, 148500U,  60U, 1U, 1U },
+        /* 1600x900@60 VESA DMT (108.000 MHz -> ensures selectable resolutions on 1080p monitors) */
+        { 1600U, 200U,  24U, 80U,  900U, 100U, 1U, 3U, 108000U,  60U, 1U, 1U },
+        /* 1280x720@60 CTA-861 VIC 4 (74.250 MHz) */
+        { 1280U, 370U, 110U, 40U,  720U,  30U, 5U, 5U,  74250U,  60U, 1U, 1U },
     };
     uint32_t count = 0U;
     uint32_t max_w = 0U, max_h = 0U, max_vrate = 60U;
@@ -328,19 +340,49 @@ uint32_t a740_dp_build_supported_modes(const uint8_t *edid, size_t len,
                     }
                 }
             }
-            /* Scan CTA-861 Block 1 DTDs if present */
+            /* Scan CTA-861 Block 1 Video Data Block (VICs) & DTDs if present */
             if (len >= 256U && edid[126] >= 1U && edid[128] == A740_DP_EDID_EXT_CTA) {
                 uint8_t csum = 0U;
                 for (unsigned i = 128U; i < 256U; i++) csum = (uint8_t)(csum + edid[i]);
                 uint8_t dtd_off = edid[130];
-                if (csum == 0U && dtd_off >= 4U && dtd_off <= 108U) {
-                    for (unsigned off = 128U + (unsigned)dtd_off; off + 18U <= 255U; off += 18U) {
-                        A740_DP_TIMING t;
-                        if (dp_parse_dtd_18(edid + off, &t) == 0) {
-                            if (t.h_active > max_w) max_w = t.h_active;
-                            if (t.v_active > max_h) max_h = t.v_active;
-                            if (t.refresh_hz > max_vrate) max_vrate = t.refresh_hz;
-                            dp_append_mode_unique(out_modes, &count, max_modes, &t, link_rate_code, lanes);
+                if (csum == 0U && dtd_off >= 4U && dtd_off <= 127U) {
+                    /* Scan CTA-861 Video Data Block (tag 2) so VIC-only HDMI caps raise max_w/h/vrate */
+                    unsigned pos = 132U;
+                    unsigned end = 128U + (unsigned)dtd_off;
+                    while (pos < end) {
+                        uint8_t hdr = edid[pos++];
+                        uint8_t tag = (uint8_t)((hdr >> 5) & 0x07U);
+                        uint8_t db_len = (uint8_t)(hdr & 0x1FU);
+                        if (pos + (unsigned)db_len > end) break;
+                        if (tag == 2U) {
+                            for (unsigned j = 0U; j < (unsigned)db_len; j++) {
+                                uint8_t svd = edid[pos + j];
+                                uint8_t vic = (svd >= 129U && svd <= 192U) ? (uint8_t)(svd & 0x7FU) : svd;
+                                if (vic == 95U || vic == 96U || vic == 97U || vic == 117U || vic == 118U) {
+                                    if (3840U > max_w) max_w = 3840U;
+                                    if (2160U > max_h) max_h = 2160U;
+                                    if ((vic == 117U || vic == 118U) && 120U > max_vrate) max_vrate = 120U;
+                                } else if (vic == 63U || vic == 64U) {
+                                    if (1920U > max_w) max_w = 1920U;
+                                    if (1080U > max_h) max_h = 1080U;
+                                    if (120U > max_vrate) max_vrate = 120U;
+                                } else if (vic == 16U || vic == 31U) {
+                                    if (1920U > max_w) max_w = 1920U;
+                                    if (1080U > max_h) max_h = 1080U;
+                                }
+                            }
+                        }
+                        pos += (unsigned)db_len;
+                    }
+                    if (dtd_off <= 108U) {
+                        for (unsigned off = 128U + (unsigned)dtd_off; off + 18U <= 255U; off += 18U) {
+                            A740_DP_TIMING t;
+                            if (dp_parse_dtd_18(edid + off, &t) == 0) {
+                                if (t.h_active > max_w) max_w = t.h_active;
+                                if (t.v_active > max_h) max_h = t.v_active;
+                                if (t.refresh_hz > max_vrate) max_vrate = t.refresh_hz;
+                                dp_append_mode_unique(out_modes, &count, max_modes, &t, link_rate_code, lanes);
+                            }
                         }
                     }
                 }
@@ -1276,9 +1318,13 @@ static VOID DpProcessAltModeEvent(const A740_DP_ALTMODE_EVENT *ev)
                     g_DpState.connected = 1U;
                     notifyHpd = TRUE;
                     notifyState = TRUE;
-                    LogPrint("dp: LINK TRAINED ver=0x%08x rate=0x%02x lanes=%u edid=%uB modes=%u pref=%ux%u@%uHz(pclk=%ukHz) audio=%u\n",
+                    LogPrint("dp: LINK TRAINED ver=0x%08x rate=0x%02x lanes=%u(pinMax=%u) dpcd=%02x.%02x.%02x.%02x(tps3=%u,tps4=%u) edid=%uB modes=%u pref=%ux%u@%uHz(pclk=%ukHz) audio=%u\n",
                              g_DpState.dp_hw_version,
-                             g_DpState.active_link_rate, g_DpState.active_lanes, g_DpState.edid_len,
+                             g_DpState.active_link_rate, g_DpState.active_lanes, maxPinLanes,
+                             g_DpState.dpcd_raw[0], g_DpState.dpcd_raw[1],
+                             g_DpState.dpcd_raw[2], g_DpState.dpcd_raw[3],
+                             g_DpState.caps.tps3_supported, g_DpState.caps.tps4_supported,
+                             g_DpState.edid_len,
                              g_DpState.supported_mode_count,
                              g_DpState.active_timing.h_active, g_DpState.active_timing.v_active,
                              g_DpState.active_timing.refresh_hz, g_DpState.active_timing.pixel_clk_khz,

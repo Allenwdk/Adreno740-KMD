@@ -1155,6 +1155,94 @@ static void test_dp_high_hz_edid_cap(void)
     printf("[PASS] Test 7: Dual-Mode 1080p320 / 4K160 EDID 675 MHz cap & multi-Hz mode enumeration\n");
 }
 
+static void test_hdmi_2lane_modes_and_fallback_phy(void)
+{
+    /* Real 256-byte HDMI EDID (_98) from HKC G27H7Pro over USB-C HDMI hub:
+     * B0 DTD[0]=3840x2160@60 (537.3MHz CVT-RB), Range=48..160Hz, B1 DTD=2560x1440@120 (497.75MHz) */
+    static const uint8_t kHkcHdmi4kEdid[256] = {
+        0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x00, 0x21, 0x63, 0x23, 0x27, 0x22, 0xA8, 0x94, 0x90,
+        0x1E, 0x22, 0x01, 0x03, 0x80, 0x3B, 0x22, 0x78, 0x2A, 0x38, 0x65, 0xB0, 0x4E, 0x3E, 0xB3, 0x26,
+        0x0E, 0x50, 0x54, 0xA5, 0x4B, 0x00, 0x81, 0x80, 0x95, 0x00, 0xB3, 0x00, 0x01, 0x01, 0x01, 0x01,
+        0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0xE2, 0xD1, 0x00, 0x8C, 0xF0, 0x70, 0x5A, 0x80, 0x68, 0x08,
+        0x8A, 0x00, 0x58, 0x4A, 0x21, 0x00, 0x00, 0x1E, 0x00, 0x00, 0x00, 0xFC, 0x00, 0x47, 0x32, 0x37,
+        0x48, 0x37, 0x50, 0x72, 0x6F, 0x0A, 0x20, 0x20, 0x20, 0x20, 0x00, 0x00, 0x00, 0xFD, 0x00, 0x30,
+        0xA0, 0x6C, 0xFF, 0x9B, 0x00, 0x0A, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20, 0x00, 0x00, 0x00, 0xFF,
+        0x00, 0x30, 0x30, 0x30, 0x30, 0x30, 0x30, 0x30, 0x30, 0x30, 0x30, 0x30, 0x30, 0x31, 0x01, 0x98,
+        0x02, 0x03, 0x3C, 0xF1, 0x4B, 0x01, 0x03, 0x12, 0x13, 0x04, 0x1F, 0x10, 0x61, 0x5F, 0x00, 0x00,
+        0x23, 0x09, 0x07, 0x07, 0x83, 0x01, 0x00, 0x00, 0x67, 0x03, 0x0C, 0x00, 0x20, 0x00, 0x18, 0x78,
+        0x6D, 0xD8, 0x5D, 0xC4, 0x01, 0x78, 0x80, 0x63, 0x0A, 0x00, 0x00, 0xC3, 0x67, 0x3F, 0xE6, 0x06,
+        0x07, 0x01, 0x62, 0x5F, 0x00, 0xE3, 0x05, 0xE3, 0x01, 0xE2, 0x00, 0x7F, 0x6F, 0xC2, 0x00, 0xA0,
+        0xA0, 0xA0, 0x55, 0x50, 0x30, 0x20, 0x35, 0x00, 0x58, 0x4A, 0x21, 0x00, 0x00, 0x1E, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x50
+    };
+    A740_DP_TIMING modes[A740_DP_MAX_MODES];
+    uint32_t cnt, i;
+
+    /* 1. 2-lane HBR3 (540 MHz) unlocks 4K60 (537.3MHz), 1440p120 (497.75MHz), 1080p144, 900p, 720p */
+    cnt = a740_dp_build_supported_modes(kHkcHdmi4kEdid, sizeof(kHkcHdmi4kEdid),
+                                        DP_LINK_RATE_HBR3, 2U, modes, A740_DP_MAX_MODES);
+    {
+        int has4k60 = 0, has1440p120 = 0, has1080p144 = 0, has900p = 0, has720p = 0;
+        for (i = 0U; i < cnt; i++) {
+            assert(a740_dp_timing_fits_hw(&modes[i], DP_LINK_RATE_HBR3, 2U) == 1);
+            if (modes[i].h_active == 3840U && modes[i].v_active == 2160U && modes[i].refresh_hz == 60U) has4k60 = 1;
+            if (modes[i].h_active == 2560U && modes[i].v_active == 1440U && modes[i].refresh_hz == 120U) has1440p120 = 1;
+            if (modes[i].h_active == 1920U && modes[i].v_active == 1080U && modes[i].refresh_hz == 144U) has1080p144 = 1;
+            if (modes[i].h_active == 1600U && modes[i].v_active == 900U) has900p = 1;
+            if (modes[i].h_active == 1280U && modes[i].v_active == 720U) has720p = 1;
+        }
+        assert(has4k60 && has1440p120 && has1080p144 && has900p && has720p);
+    }
+
+    /* 2. 2-lane HBR2 (360 MHz) exposes 4K30 + 1440p60 + 1080p144/120/60 + 900p + 720p */
+    cnt = a740_dp_build_supported_modes(kHkcHdmi4kEdid, sizeof(kHkcHdmi4kEdid),
+                                        DP_LINK_RATE_HBR2, 2U, modes, A740_DP_MAX_MODES);
+    {
+        int has4k30 = 0, has1440p60 = 0, has1080p144 = 0, has900p = 0, has720p = 0;
+        for (i = 0U; i < cnt; i++) {
+            assert(a740_dp_timing_fits_hw(&modes[i], DP_LINK_RATE_HBR2, 2U) == 1);
+            if (modes[i].h_active == 3840U && modes[i].v_active == 2160U && modes[i].refresh_hz == 30U) has4k30 = 1;
+            if (modes[i].h_active == 2560U && modes[i].v_active == 1440U && modes[i].refresh_hz == 60U) has1440p60 = 1;
+            if (modes[i].h_active == 1920U && modes[i].v_active == 1080U && modes[i].refresh_hz == 144U) has1080p144 = 1;
+            if (modes[i].h_active == 1600U && modes[i].v_active == 900U) has900p = 1;
+            if (modes[i].h_active == 1280U && modes[i].v_active == 720U) has720p = 1;
+        }
+        assert(has4k30 && has1440p60 && has1080p144 && has900p && has720p);
+    }
+
+    /* 3. Verify HBR3 -> HBR2 fallback preserves DP_COM_PHY_MODE_CTRL (never clobbered to USB3-only!) */
+    {
+        MOCK_HW hw;
+        A740_DP_HW_IO io;
+        A740_DP_STATE st;
+
+        mock_hw_init(&hw, &io);
+        memset(&st, 0, sizeof(st));
+        st.orientation = A740_DP_ORIENT_NORMAL;
+        st.pin_assign = A740_DP_PIN_D_2LANE;
+        hw.sink.dpcd[DPCD_REV] = 0x14U;
+        hw.sink.dpcd[DPCD_MAX_LINK_RATE] = DP_LINK_RATE_HBR3;
+        hw.sink.dpcd[DPCD_MAX_LANE_COUNT] = 0xC2U; /* 2 lanes + enhanced + TPS3 */
+        hw.sink.dpcd[DPCD_MAX_DOWNSPREAD] = 0x81U; /* TPS4 + downspread */
+        hw.sink.fail_eq_rate_code = DP_LINK_RATE_HBR3; /* Force HBR3 -> HBR2 fallback on 2-lane Pin D */
+
+        assert(a740_dispcc_enable_aux_clk(&io) == 0);
+        assert(a740_qmp_dp_com_init(&io, A740_DP_ORIENT_NORMAL, A740_DP_PIN_D_2LANE) == 0);
+        a740_qmp_v4_dp_aux_init(&io);
+        a740_dp_aux_init_hw(&io);
+        assert(a740_dp_ctrl_train_link(&io, &st, 2U) == 0);
+        assert(st.active_link_rate == DP_LINK_RATE_HBR2);
+        assert(st.active_lanes == 2U);
+        /* HBR3 used TPS4, HBR2 fallback switched to TPS3 (not TPS4), and DP_COM stayed in DP mode! */
+        assert(hw.sink.seen_tps4 == 1U && hw.sink.seen_tps3 == 1U);
+        assert((hw.qmp[(QMP_V3_COM_BASE + QPHY_V3_DP_COM_PHY_MODE_CTRL) / 4U] & QMP_DP_COM_DP_MODE) != 0U);
+    }
+
+    printf("[PASS] Test 8: HDMI 2-lane HBR2/HBR3 modes & fallback QMP DP_COM preservation\n");
+}
+
 int main(void)
 {
     printf("=== SM8550 Adreno740-KMD 1:1 Linux DisplayPort Host Verification ===\n");
@@ -1165,6 +1253,7 @@ int main(void)
     test_dp_sink_training_and_video();
     test_dpu9_intf0_pipeline();
     test_dp_high_hz_edid_cap();
-    printf("=== ALL 7 TEST SUITES PASSED (0 ERRORS) ===\n");
+    test_hdmi_2lane_modes_and_fallback_phy();
+    printf("=== ALL 8 TEST SUITES PASSED (0 ERRORS) ===\n");
     return 0;
 }
