@@ -1247,10 +1247,16 @@ static VOID DpProcessAltModeEvent(const A740_DP_ALTMODE_EVENT *ev)
      * MUST stop DPU9 INTF_0 and wait 1 full frame BEFORE gating DISP_CC DPTX0 clocks,
      * resetting DP controller/PHY, or re-training QMP PHY! Gating PIXEL0/LINK clocks
      * while INTF_0_TIMING_ENGINE_EN==1 hard-hangs the MDSS bus!
-     * Also done OUTSIDE g_DpLock to preserve lock order (g_ScanLock never nested under g_DpLock). */
+     * Also done OUTSIDE g_DpLock to preserve lock order (g_ScanLock never nested under g_DpLock).
+     * Never quiesce or tear down an already-locked link on a redundant hpd=1 re-assert with the
+     * same orientation/pin (e.g. USB-C PD power/VDM status resync from QcomUsb); verify DPCD link
+     * status + EDID non-destructively first so live fullscreen apps don't black-flash or resize! */
     BOOLEAN isShortIrq = (ev->hpd_state != 0U && pin != A740_DP_PIN_NONE &&
                           ev->hpd_irq != 0U && g_DpState.connected != 0U && g_DpState.link_trained != 0U);
-    if (!isShortIrq) {
+    BOOLEAN isSameActiveLink = (ev->hpd_state != 0U && pin != A740_DP_PIN_NONE &&
+                                g_DpState.connected != 0U && g_DpState.link_trained != 0U &&
+                                orient == g_DpState.orientation && pin == g_DpState.pin_assign);
+    if (!isShortIrq && !isSameActiveLink) {
         DispDpQuiescePipelineBeforeClockGate();
     }
 
@@ -1272,13 +1278,17 @@ static VOID DpProcessAltModeEvent(const A740_DP_ALTMODE_EVENT *ev)
         }
         (VOID)DpConfigureFsa4480(orient, A740_DP_PIN_NONE);
         LogPrint("dp: unplugged -> PS5169+FSA4480 USB-only, DP PHY & clocks torn down\n");
-    } else if (ev->hpd_irq != 0U && wasConnected && g_DpState.link_trained) {
-        /* Short HPD IRQ attention: verify link status; if lost, quiesce INTF_0 BEFORE retraining! */
+    } else if ((ev->hpd_irq != 0U || (orient == g_DpState.orientation && pin == g_DpState.pin_assign)) &&
+               wasConnected && g_DpState.link_trained) {
+        /* Short HPD IRQ or redundant hpd=1 re-assert on an already-trained link:
+         * Verify DPCD link status non-destructively first; only quiesce INTF_0 & retrain if link
+         * actually dropped, and only bounce HPD if EDID actually changed! */
         uint8_t lstat[6] = { 0 };
-        if (a740_dp_dpcd_read(&io, DPCD_LANE0_1_STATUS, lstat, 6U) == 0 &&
-            !a740_dp_check_eq_done(lstat, g_DpState.active_lanes)) {
+        int dpcdRc = a740_dp_dpcd_read(&io, DPCD_LANE0_1_STATUS, lstat, 6U);
+        if (dpcdRc != 0 || !a740_dp_check_eq_done(lstat, g_DpState.active_lanes)) {
             uint8_t maxPinLanes = (pin == A740_DP_PIN_C_4LANE) ? 4U : 2U;
-            LogPrint("dp: short HPD IRQ -> link lost, quiescing INTF_0 & retraining...\n");
+            LogPrint("dp: %s -> link lost (rc=%d), quiescing INTF_0 & retraining...\n",
+                     ev->hpd_irq ? "short HPD IRQ" : "re-assert hpd=1", dpcdRc);
             DpKernelIoClose(&kctx);
             KeReleaseMutex(&g_DpLock, FALSE);
 
@@ -1307,9 +1317,10 @@ static VOID DpProcessAltModeEvent(const A740_DP_ALTMODE_EVENT *ev)
             }
         } else {
             /* Link stayed trained, but Dual-Mode monitors (e.g. 4K160 <-> 1080p320) can change EDID
-             * across a short HPD IRQ: re-read EDID and bounce HPD if the EDID changed! */
+             * across an HPD event: re-read EDID and bounce HPD ONLY if the EDID changed! */
             uint8_t newEdid[512];
             uint32_t newLen = 0U;
+            BOOLEAN edidChanged = FALSE;
             RtlZeroMemory(newEdid, sizeof(newEdid));
             if (a740_dp_edid_read(&io, newEdid, sizeof(newEdid), &newLen) == 0 && newLen >= 128U) {
                 if (newLen != g_DpState.edid_len ||
@@ -1324,11 +1335,17 @@ static VOID DpProcessAltModeEvent(const A740_DP_ALTMODE_EVENT *ev)
                     g_DpState.active_timing = g_DpState.supported_modes[0];
                     notifyHpd = TRUE;
                     notifyState = TRUE;
-                    LogPrint("dp: short HPD IRQ -> EDID changed (%uB modes=%u pref=%ux%u@%uHz), bouncing HPD\n",
+                    edidChanged = TRUE;
+                    LogPrint("dp: %s -> EDID changed (%uB modes=%u pref=%ux%u@%uHz), bouncing HPD\n",
+                             ev->hpd_irq ? "short HPD IRQ" : "re-assert hpd=1",
                              newLen, g_DpState.supported_mode_count,
                              g_DpState.active_timing.h_active, g_DpState.active_timing.v_active,
                              g_DpState.active_timing.refresh_hz);
                 }
+            }
+            if (!edidChanged && ev->hpd_irq == 0U) {
+                LogPrint("dp: redundant hpd=1 (orient=%u pin=%u) while link locked & EDID unchanged -> ignored\n",
+                         (ULONG)orient, (ULONG)pin);
             }
         }
     } else {

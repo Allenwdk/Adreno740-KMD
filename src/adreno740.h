@@ -184,6 +184,7 @@ typedef struct _A740_CONTEXT {
     A740_DEVICE            *Device;
     A740_PROCESS           *Process;
     ULONG                   NodeOrdinal;
+    ULONG                   OwnerPid;
     BOOLEAN                 VirtualAddressing;
     D3DGPU_PHYSICAL_ADDRESS RootPageTable;
     UINT                    NumRootEntries;
@@ -196,6 +197,8 @@ typedef struct _A740_CONTEXT {
 #define A740_CMD_BLT       1
 #define A740_CMD_FILL      2
 #define A740_CMD_PG_FILL   3
+#define A740_CMD_TELEM     4
+#define A740_TELEM_MAGIC   0x54454C4Du /* 'TELM' */
 #define A740_CMD_MAX_RECTS 8
 
 typedef struct _A740_CMD {
@@ -258,6 +261,10 @@ BOOLEAN   HwIsr(PBOOLEAN QueueDpc);
 VOID      HwDpc(VOID);
 ULONG     HwIrqCount(VOID);
 ULONGLONG HwReadGpuBusyCycles(VOID);
+VOID      HwAccountBusyCycles(VOID);
+ULONG     HwTakePidBusyUs(ULONG Pid, BOOLEAN SweepOrphans, ULONG MaxUs);
+VOID      HwRefundPidBusyUs(ULONG Pid, ULONG UnspentUs);
+ULONG     HwLastSubmittedFenceForPid(ULONG Pid);
 ULONG     HwReadTsens(VOID);
 
 /* Per-device / per-process TTBR0 SMMU address spaces (fine-grained per-AS lock, targeted TLBIASID) */
@@ -339,6 +346,7 @@ NTSTATUS EngStart(A740_FENCE_DONE Done, PVOID Ctx);
 VOID     EngStop(VOID);
 NTSTATUS EngSubmit(const VOID *Cmds, ULONG Bytes, ULONG Fence, BOOLEAN IsPaging);
 NTSTATUS EngSubmitNodePrio(ULONG NodeOrdinal, const VOID *Cmds, ULONG Bytes, ULONG Fence, BOOLEAN IsPaging, ULONG Prio);
+NTSTATUS EngSubmitNodePrioEx(ULONG NodeOrdinal, const VOID *Cmds, ULONG Bytes, ULONG Fence, BOOLEAN IsPaging, ULONG Prio, ULONG OwnerPid, BOOLEAN IsCritical);
 NTSTATUS EngPreemptNode(ULONG NodeOrdinal, ULONG PreemptFence);
 VOID     EngPurgeNode(ULONG NodeOrdinal);
 VOID     EngKickScanout(VOID);

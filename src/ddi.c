@@ -821,6 +821,7 @@ static NTSTATUS APIENTRY TgCreateContext(const HANDLE hDevice, DXGKARG_CREATECON
     c->Device = dev;
     c->Process = (dev != NULL) ? dev->Process : NULL;
     c->NodeOrdinal = A->NodeOrdinal;
+    c->OwnerPid = (ULONG)(ULONG_PTR)PsGetCurrentProcessId();
     c->VirtualAddressing = (BOOLEAN)(A->Flags.VirtualAddressing != 0u);
     A->hContext = c;
     RtlZeroMemory(&A->ContextInfo, sizeof(A->ContextInfo));
@@ -1348,12 +1349,32 @@ static NTSTATUS APIENTRY TgCloseAllocation(const HANDLE hDevice, const DXGKARG_C
 
 static NTSTATUS APIENTRY TgRender(const HANDLE hContext, DXGKARG_RENDER *A)
 {
-    UNREFERENCED_PARAMETER(hContext);
+    A740_CONTEXT *ctx = (A740_CONTEXT *)hContext;
     if (A == NULL) {
         return STATUS_INVALID_PARAMETER;
     }
     if (A->pDmaBuffer == NULL || A->DmaSize < A->CommandLength) {
         return STATUS_GRAPHICS_INSUFFICIENT_DMA_BUFFER;
+    }
+    if (A->pCommand != NULL && A->CommandLength == 8u &&
+        A->pDmaBufferPrivateData != NULL &&
+        A->DmaBufferPrivateDataSize >= sizeof(A740_CMD)) {
+        ULONG magic = 0u;
+        __try {
+            ProbeForRead((PVOID)A->pCommand, 8u, 4u);
+            magic = ((const ULONG *)A->pCommand)[0];
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            magic = 0u;
+        }
+        if (magic == A740_TELEM_MAGIC) {
+            A740_CMD *tc = (A740_CMD *)A->pDmaBufferPrivateData;
+            RtlZeroMemory(tc, sizeof(*tc));
+            tc->Op = A740_CMD_TELEM;
+            tc->Color = (ctx != NULL && ctx->OwnerPid != 0u)
+                ? ctx->OwnerPid : (ULONG)(ULONG_PTR)PsGetCurrentProcessId();
+            tc->NumRects = (ctx != NULL && ctx->Process != NULL && ctx->Process->IsCritical) ? 1u : 0u;
+            A->pDmaBufferPrivateData = tc + 1;
+        }
     }
     A->pDmaBuffer = (PUCHAR)A->pDmaBuffer + A->CommandLength;
     return STATUS_SUCCESS;
@@ -1466,6 +1487,8 @@ static NTSTATUS APIENTRY TgSubmitCommand(const HANDLE hAdapter, const DXGKARG_SU
     A740_ADAPTER *a = (A740_ADAPTER *)hAdapter;
     const UCHAR *cmds = NULL;
     ULONG bytes = 0;
+    ULONG ownerPid = 0u;
+    BOOLEAN isCrit = FALSE;
     BOOLEAN isPaging = (BOOLEAN)(A->Flags.Paging || A->Flags.ContextSwitch ||
                                  A->Flags.NullRendering || A->Flags.Flip);
 
@@ -1475,13 +1498,20 @@ static NTSTATUS APIENTRY TgSubmitCommand(const HANDLE hAdapter, const DXGKARG_SU
         A->DmaBufferPrivateDataSubmissionEndOffset <= A->DmaBufferPrivateDataSize) {
         cmds = (const UCHAR *)A->pDmaBufferPrivateData + A->DmaBufferPrivateDataSubmissionStartOffset;
         bytes = A->DmaBufferPrivateDataSubmissionEndOffset - A->DmaBufferPrivateDataSubmissionStartOffset;
+        if (bytes == sizeof(A740_CMD) && ((const A740_CMD *)cmds)->Op == A740_CMD_TELEM) {
+            const A740_CMD *tc = (const A740_CMD *)cmds;
+            ownerPid = tc->Color;
+            isCrit = (BOOLEAN)(tc->NumRects != 0u);
+            cmds = NULL;
+            bytes = 0u;
+        }
     }
     ULONG prio = (A->Flags.Paging || A->Flags.ContextSwitch || A->Flags.Flip) ? 0u : 2u;
     ULONG node = (A->NodeOrdinal < A740_NUM_NODES) ? A->NodeOrdinal : 0u;
     if (A->SubmissionFenceId != 0u) {
         a->LastSubmittedFence[node] = A->SubmissionFenceId;
     }
-    if (!NT_SUCCESS(EngSubmitNodePrio(node, cmds, bytes, A->SubmissionFenceId, isPaging, prio))) {
+    if (!NT_SUCCESS(EngSubmitNodePrioEx(node, cmds, bytes, A->SubmissionFenceId, isPaging, prio, ownerPid, isCrit))) {
         CompleteFence(a, node, A->SubmissionFenceId);
     }
     return STATUS_SUCCESS;

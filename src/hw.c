@@ -270,6 +270,7 @@ static volatile LONG     g_FenceWaiters = 0;
 static volatile LONG     g_FenceIrqArmed = 0;
 static volatile LONG     g_FenceIrqArmCount = 0;
 static ULONG             g_LastCheckedIrqCount = 0;
+static ULONG             g_IrqStuckPendingStreak = 0;
 static volatile ULONG    g_LastRbbmFault = 0;
 
 #define GMU_POOL_PAGES     89u
@@ -3126,6 +3127,35 @@ static VOID HwKeepaliveRefUpdate(BOOLEAN On)
 static VOID HwDcvsThreadStart(VOID);
 static VOID HwDcvsThreadStop(VOID);
 
+typedef struct _A740_FENCE_ACCT {
+    ULONG   Fence;
+    ULONG   Pid;
+    ULONG   Weight;
+    BOOLEAN Active;
+} A740_FENCE_ACCT;
+
+typedef struct _A740_PID_BUSY {
+    ULONG    Pid;
+    ULONG    LastFence;
+    LONG     PendingBusyUs;
+    LONGLONG FirstSubmitQpc;
+    LONGLONG LastSubmitQpc;
+    LONGLONG LastDrainQpc;
+} A740_PID_BUSY;
+
+#define A740_FENCE_ACCT_SLOTS 128u
+#define A740_PID_BUSY_SLOTS   32u
+#define A740_PID_MAX_DEBT_US  60000
+
+static KSPIN_LOCK       g_BusyAcctLock;
+static BOOLEAN          g_BusyAcctInit = FALSE;
+static A740_FENCE_ACCT  g_FenceAcct[A740_FENCE_ACCT_SLOTS];
+static ULONG            g_FenceAcctIdx = 0u;
+static A740_PID_BUSY    g_PidBusy[A740_PID_BUSY_SLOTS];
+static ULONGLONG        g_AcctLastBusy = 0ULL;
+static LONGLONG         g_AcctLastQpc = 0LL;
+static ULONG            g_AcctLastSubmitPid = 0u;
+
 VOID HwInit(VOID)
 {
     KeInitializeMutex(&g_HwLock, 0);
@@ -3140,6 +3170,7 @@ VOID HwInit(VOID)
     InitializeListHead(&g_FenceWaiterList);
     g_FenceEventInit = TRUE;
     g_LastCheckedIrqCount = 0u;
+    g_IrqStuckPendingStreak = 0u;
     KeInitializeEvent(&g_DcvsStopEvent, NotificationEvent, FALSE);
     KeInitializeEvent(&g_DcvsWakeEvent, SynchronizationEvent, FALSE);
     g_DcvsWakeBoostPending = 0;
@@ -3155,6 +3186,14 @@ VOID HwInit(VOID)
     g_IrqCount = 0; g_IsrEntries = 0; g_FenceIrqCount = 0; g_FenceWaiters = 0; g_LastRbbmFault = 0;
     g_FenceIrqArmed = 0; g_FenceIrqArmCount = 0;
     g_KeepaliveRef = 0;
+    KeInitializeSpinLock(&g_BusyAcctLock);
+    RtlZeroMemory(g_FenceAcct, sizeof(g_FenceAcct));
+    RtlZeroMemory(g_PidBusy, sizeof(g_PidBusy));
+    g_FenceAcctIdx = 0u;
+    g_AcctLastBusy = 0ULL;
+    g_AcctLastQpc = 0LL;
+    g_AcctLastSubmitPid = 0u;
+    g_BusyAcctInit = TRUE;
 }
 
 /* SM8550 GIC-600 Distributor state reader + self-heal for wedged GPU SPI 300 */
@@ -3914,6 +3953,7 @@ VOID HwDpc(VOID)
     /* Wake ONLY satisfied waiters (eliminating thundering-herd WakeAll storms); if unsatisfied
      * waiters or another pending ring remain, HwWakeFenceWaiters re-arms BIT(20) once cleanly. */
     HwWakeFenceWaiters(FALSE);
+    HwAccountBusyCycles();
 }
 
 ULONG HwIrqCount(VOID)
@@ -3934,6 +3974,255 @@ ULONGLONG HwReadGpuBusyCycles(VOID)
         return ((ULONGLONG)hi0 << 32) | lo;
     }
     return 0ULL;
+}
+
+static A740_PID_BUSY *HwFindOrAllocPidSlotLocked(ULONG Pid, LONGLONG NowQpc)
+{
+    A740_PID_BUSY *freeSlot = NULL;
+    A740_PID_BUSY *lruSlot = &g_PidBusy[0];
+    LONGLONG lruTs = 0x7FFFFFFFFFFFFFFFLL;
+
+    if (Pid == 0u) return NULL;
+    for (ULONG i = 0u; i < A740_PID_BUSY_SLOTS; i++) {
+        if (g_PidBusy[i].Pid == Pid) {
+            return &g_PidBusy[i];
+        }
+        if (g_PidBusy[i].Pid == 0u && freeSlot == NULL) {
+            freeSlot = &g_PidBusy[i];
+        }
+        LONGLONG ts = (g_PidBusy[i].LastSubmitQpc > g_PidBusy[i].LastDrainQpc)
+            ? g_PidBusy[i].LastSubmitQpc : g_PidBusy[i].LastDrainQpc;
+        if (ts < lruTs) {
+            lruTs = ts;
+            lruSlot = &g_PidBusy[i];
+        }
+    }
+    A740_PID_BUSY *s = (freeSlot != NULL) ? freeSlot : lruSlot;
+    RtlZeroMemory(s, sizeof(*s));
+    s->Pid = Pid;
+    s->FirstSubmitQpc = NowQpc;
+    s->LastSubmitQpc = NowQpc;
+    return s;
+}
+
+static VOID HwAddPidBusyLocked(ULONG Pid, LONG AddUs, LONGLONG NowQpc)
+{
+    if (Pid == 0u || AddUs <= 0) return;
+    A740_PID_BUSY *s = HwFindOrAllocPidSlotLocked(Pid, NowQpc);
+    if (s == NULL) return;
+    LONG v = s->PendingBusyUs + AddUs;
+    if (v > A740_PID_MAX_DEBT_US) v = A740_PID_MAX_DEBT_US;
+    s->PendingBusyUs = v;
+}
+
+/* Single-consumer hardware GMU busy-cycle attribution (exact total, per-PID fence split). */
+static VOID HwAccountBusyCyclesLocked(LONGLONG NowQpc, LONGLONG Freq)
+{
+    ULONGLONG curBusy = HwReadGpuBusyCycles();
+    ULONGLONG dUs = 0ULL;
+
+    if (curBusy == 0ULL) return;
+    if (g_AcctLastBusy == 0ULL || curBusy < g_AcctLastBusy) {
+        g_AcctLastBusy = curBusy;
+        g_AcctLastQpc = NowQpc;
+        return;
+    }
+    if (curBusy > g_AcctLastBusy) {
+        ULONGLONG dBusy = curBusy - g_AcctLastBusy;
+        dUs = (dBusy * 1000ULL) / 19200ULL;
+        if (Freq > 0 && g_AcctLastQpc > 0 && NowQpc > g_AcctLastQpc) {
+            ULONGLONG elapsedUs = ((ULONGLONG)(NowQpc - g_AcctLastQpc) * 1000000ULL) / (ULONGLONG)Freq;
+            if (dUs > elapsedUs) dUs = elapsedUs;
+        }
+        if (dUs > 50000ULL) dUs = 50000ULL;
+        g_AcctLastBusy = curBusy;
+        g_AcctLastQpc = NowQpc;
+    }
+
+    ULONG donePids[16];
+    ULONGLONG doneWeights[16];
+    ULONG doneCount = 0u;
+    ULONGLONG doneTotalW = 0ULL;
+
+    ULONG livePids[16];
+    ULONGLONG liveWeights[16];
+    ULONG liveCount = 0u;
+    ULONGLONG liveTotalW = 0ULL;
+
+    for (ULONG i = 0u; i < A740_FENCE_ACCT_SLOTS; i++) {
+        A740_FENCE_ACCT *e = &g_FenceAcct[i];
+        if (!e->Active) continue;
+        BOOLEAN isDone = HwIsFenceDone(e->Fence);
+        if (isDone) {
+            e->Active = FALSE;
+            ULONG idx = doneCount;
+            for (ULONG j = 0u; j < doneCount; j++) {
+                if (donePids[j] == e->Pid) { idx = j; break; }
+            }
+            if (idx == doneCount && doneCount < 16u) {
+                donePids[doneCount] = e->Pid;
+                doneWeights[doneCount] = 0ULL;
+                doneCount++;
+            }
+            if (idx < doneCount) {
+                doneWeights[idx] += (ULONGLONG)e->Weight;
+                doneTotalW += (ULONGLONG)e->Weight;
+            }
+        } else {
+            ULONG idx = liveCount;
+            for (ULONG j = 0u; j < liveCount; j++) {
+                if (livePids[j] == e->Pid) { idx = j; break; }
+            }
+            if (idx == liveCount && liveCount < 16u) {
+                livePids[liveCount] = e->Pid;
+                liveWeights[liveCount] = 0ULL;
+                liveCount++;
+            }
+            if (idx < liveCount) {
+                liveWeights[idx] += (ULONGLONG)e->Weight;
+                liveTotalW += (ULONGLONG)e->Weight;
+            }
+        }
+    }
+
+    if (dUs == 0ULL) return;
+
+    if (doneCount > 0u && doneTotalW > 0ULL) {
+        ULONGLONG distributed = 0ULL;
+        for (ULONG j = 0u; j < doneCount; j++) {
+            ULONGLONG share = (j + 1u == doneCount)
+                ? (dUs - distributed)
+                : ((dUs * doneWeights[j]) / doneTotalW);
+            distributed += share;
+            HwAddPidBusyLocked(donePids[j], (LONG)share, NowQpc);
+        }
+    } else if (liveCount > 0u && liveTotalW > 0ULL) {
+        ULONGLONG distributed = 0ULL;
+        for (ULONG j = 0u; j < liveCount; j++) {
+            ULONGLONG share = (j + 1u == liveCount)
+                ? (dUs - distributed)
+                : ((dUs * liveWeights[j]) / liveTotalW);
+            distributed += share;
+            HwAddPidBusyLocked(livePids[j], (LONG)share, NowQpc);
+        }
+    } else if (g_AcctLastSubmitPid != 0u) {
+        HwAddPidBusyLocked(g_AcctLastSubmitPid, (LONG)dUs, NowQpc);
+    }
+}
+
+VOID HwAccountBusyCycles(VOID)
+{
+    KIRQL irql;
+    LARGE_INTEGER freq = { 0 }, now;
+    if (!g_BusyAcctInit || !g_HwReady) return;
+    now = KeQueryPerformanceCounter(&freq);
+    KeAcquireSpinLock(&g_BusyAcctLock, &irql);
+    HwAccountBusyCyclesLocked(now.QuadPart, freq.QuadPart);
+    KeReleaseSpinLock(&g_BusyAcctLock, irql);
+}
+
+static VOID HwRecordFenceSubmit(ULONG Fence, ULONG Pid, ULONG TotalDwords)
+{
+    KIRQL irql;
+    LARGE_INTEGER freq = { 0 }, now;
+    if (!g_BusyAcctInit || Pid == 0u || Fence == 0u) return;
+    now = KeQueryPerformanceCounter(&freq);
+    KeAcquireSpinLock(&g_BusyAcctLock, &irql);
+    HwAccountBusyCyclesLocked(now.QuadPart, freq.QuadPart);
+    A740_FENCE_ACCT *e = &g_FenceAcct[g_FenceAcctIdx++ & (A740_FENCE_ACCT_SLOTS - 1u)];
+    e->Fence = Fence;
+    e->Pid = Pid;
+    e->Weight = (TotalDwords >= 64u) ? (TotalDwords / 64u) : 1u;
+    e->Active = TRUE;
+    A740_PID_BUSY *s = HwFindOrAllocPidSlotLocked(Pid, now.QuadPart);
+    if (s != NULL) {
+        s->LastFence = Fence;
+        s->LastSubmitQpc = now.QuadPart;
+    }
+    g_AcctLastSubmitPid = Pid;
+    KeReleaseSpinLock(&g_BusyAcctLock, irql);
+}
+
+ULONG HwLastSubmittedFenceForPid(ULONG Pid)
+{
+    KIRQL irql;
+    ULONG f = 0u;
+    if (!g_BusyAcctInit || Pid == 0u) return HwLastSubmittedFence();
+    KeAcquireSpinLock(&g_BusyAcctLock, &irql);
+    for (ULONG i = 0u; i < A740_PID_BUSY_SLOTS; i++) {
+        if (g_PidBusy[i].Pid == Pid) {
+            f = g_PidBusy[i].LastFence;
+            break;
+        }
+    }
+    KeReleaseSpinLock(&g_BusyAcctLock, irql);
+    return f;
+}
+
+ULONG HwTakePidBusyUs(ULONG Pid, BOOLEAN SweepOrphans, ULONG MaxUs)
+{
+    KIRQL irql;
+    LARGE_INTEGER freq = { 0 }, now;
+    ULONG take = 0u;
+    if (!g_BusyAcctInit || !g_HwReady || MaxUs == 0u) return 0u;
+    now = KeQueryPerformanceCounter(&freq);
+    KeAcquireSpinLock(&g_BusyAcctLock, &irql);
+    HwAccountBusyCyclesLocked(now.QuadPart, freq.QuadPart);
+    if (Pid != 0u) {
+        A740_PID_BUSY *s = HwFindOrAllocPidSlotLocked(Pid, now.QuadPart);
+        if (s != NULL) {
+            s->LastDrainQpc = now.QuadPart;
+            if (s->PendingBusyUs > 0) {
+                ULONG avail = (ULONG)s->PendingBusyUs;
+                take = (avail > MaxUs) ? MaxUs : avail;
+                s->PendingBusyUs -= (LONG)take;
+            }
+        }
+    }
+    /* Sweep orphan busy cycles from non-D3D11 processes (native Vulkan / OpenGL / D3D12)
+     * that do not emit their own Node 0 telemetry pings so Task Manager's 3D graph still
+     * reflects full hardware GPU utilization. */
+    if (take < MaxUs && freq.QuadPart > 0) {
+        LONGLONG staleD3dTicks = (freq.QuadPart * 800LL) / 1000LL;
+        LONGLONG orphanAgeTicks = (Pid == 0u)
+            ? 0LL
+            : (SweepOrphans ? ((freq.QuadPart * 100LL) / 1000LL) : ((freq.QuadPart * 250LL) / 1000LL));
+        for (ULONG i = 0u; i < A740_PID_BUSY_SLOTS && take < MaxUs; i++) {
+            A740_PID_BUSY *o = &g_PidBusy[i];
+            if (o->Pid == 0u || o->Pid == Pid || o->PendingBusyUs <= 0) continue;
+            BOOLEAN isOrphan = FALSE;
+            if (Pid == 0u) {
+                isOrphan = TRUE;
+            } else if (o->LastDrainQpc == 0LL) {
+                /* Process has never emitted a D3D11 telemetry ping after >= 100-250 ms (native Vulkan / OpenGL / D3D12) */
+                isOrphan = (BOOLEAN)((now.QuadPart - o->FirstSubmitQpc) >= orphanAgeTicks);
+            } else if ((now.QuadPart - o->LastDrainQpc) >= staleD3dTicks) {
+                /* Process previously drained, then exited or stopped pinging for >= 800 ms */
+                isOrphan = TRUE;
+            }
+            if (isOrphan) {
+                ULONG need = MaxUs - take;
+                ULONG avail = (ULONG)o->PendingBusyUs;
+                ULONG grab = (avail > need) ? need : avail;
+                o->PendingBusyUs -= (LONG)grab;
+                take += grab;
+            }
+        }
+    }
+    KeReleaseSpinLock(&g_BusyAcctLock, irql);
+    return take;
+}
+
+VOID HwRefundPidBusyUs(ULONG Pid, ULONG UnspentUs)
+{
+    KIRQL irql;
+    LARGE_INTEGER now;
+    if (!g_BusyAcctInit || UnspentUs == 0u) return;
+    now = KeQueryPerformanceCounter(NULL);
+    KeAcquireSpinLock(&g_BusyAcctLock, &irql);
+    ULONG targetPid = (Pid != 0u) ? Pid : g_AcctLastSubmitPid;
+    HwAddPidBusyLocked(targetPid, (LONG)UnspentUs, now.QuadPart);
+    KeReleaseSpinLock(&g_BusyAcctLock, irql);
 }
 
 BOOLEAN HwStart(VOID)
@@ -4357,6 +4646,7 @@ BOOLEAN HwWaitFenceEx(ULONG Fence, ULONG TimeoutMs, BOOLEAN WedgeOnTimeout)
         while ((ULONGLONG)(KeQueryPerformanceCounter(NULL).QuadPart - t0.QuadPart) < spinLimit) {
             YieldProcessor();
             if (HwIsFenceDone(Fence)) {
+                HwAccountBusyCycles();
                 return TRUE;
             }
         }
@@ -4417,6 +4707,7 @@ BOOLEAN HwWaitFenceEx(ULONG Fence, ULONG TimeoutMs, BOOLEAN WedgeOnTimeout)
         KeReleaseInStackQueuedSpinLock(&lq);
 
         if (done || HwIsFenceDone(Fence)) {
+            HwAccountBusyCycles();
             return TRUE;
         }
     } else {
@@ -4940,9 +5231,10 @@ static BOOLEAN HwSubmitFlushSyncCb(PVOID Context)
 
     /* DIRQL-serialized RBBM_INT_0 health check (never races HwIsr on 0x0037/0x0038!).
      * Under on-demand one-shot fence IRQs, BIT(20) is intentionally masked when g_FenceIrqArmed==0;
-     * only ensure CP_SW stays unmasked and flag stuck BIT(20) if it remained armed across 64 submits
-     * without an ISR firing. */
-    if ((fc->Seq & 63u) == 0u) {
+     * require TWO consecutive 16-submit checks with unchanged g_IrqCount AND pending (st0 & mask)
+     * before triggering HwHealGicSpiDirql() so a brand-new IRQ arriving right as we enter DIRQL
+     * never causes a false-positive unstuck heal. */
+    if ((fc->Seq & 15u) == 0u) {
         ULONG mask = KgslR32(0x0038u);
         ULONG curIrqs = (ULONG)InterlockedCompareExchange(&g_IrqCount, 0, 0);
         LONG armed = InterlockedCompareExchange(&g_FenceIrqArmed, 0, 0);
@@ -4952,31 +5244,39 @@ static BOOLEAN HwSubmitFlushSyncCb(PVOID Context)
             DsbSy();
             fc->RestoredMask = TRUE;
             fc->PrevMask = mask;
+            g_IrqStuckPendingStreak = 0u;
         } else if (curIrqs == g_LastCheckedIrqCount) {
             ULONG st0 = KgslR32(0x0201u);
             if ((st0 & mask & (A740_RBBM_INT_FENCE_BITS | A740_RBBM_INT_CP_SW)) != 0u) {
-                fc->UnstuckIrq = TRUE;
-                fc->StuckSt = st0;
-                fc->StuckMask = mask;
-                fc->StuckIrqs = curIrqs;
-                fc->StuckIsrEntries = (ULONG)InterlockedCompareExchange(&g_IsrEntries, 0, 0);
-                fc->StuckCpInt = KgslR32(0x0823u);
-                fc->StuckRbbm = KgslR32(0x0210u);
-                fc->StuckCurRing = g_CurRing;
-                fc->StuckPreemptCnt = (ULONG)InterlockedCompareExchange(&g_PreemptCount, 0, 0);
-                HwReadGicSpiState(A740_GIC_INTID_GPU, &fc->BeforeGicEn, &fc->BeforeGicP, &fc->BeforeGicA);
-                HwReadGicSpiDetail(A740_GIC_INTID_GPU, NULL, NULL, NULL, NULL, &fc->BeforeRouter);
-                /* Drop physical SPI 300 wire strictly LOW before self-healing GIC-600 Distributor */
-                KgslW32(0x0038u, 0u);
-                KgslW32(0x0037u, 0xFFFFFFFFu);
-                DsbSy();
-                (void)KgslR32(0x0201u);
-                HwHealGicSpiDirql(A740_GIC_INTID_GPU);
-                KgslW32(0x0038u, A740_RBBM_INT_BASE_MASK);
-                DsbSy();
-                (void)KgslR32(0x0038u);
-                InterlockedExchange(&g_FenceIrqArmed, 0);
+                if (++g_IrqStuckPendingStreak >= 2u) {
+                    g_IrqStuckPendingStreak = 0u;
+                    fc->UnstuckIrq = TRUE;
+                    fc->StuckSt = st0;
+                    fc->StuckMask = mask;
+                    fc->StuckIrqs = curIrqs;
+                    fc->StuckIsrEntries = (ULONG)InterlockedCompareExchange(&g_IsrEntries, 0, 0);
+                    fc->StuckCpInt = KgslR32(0x0823u);
+                    fc->StuckRbbm = KgslR32(0x0210u);
+                    fc->StuckCurRing = g_CurRing;
+                    fc->StuckPreemptCnt = (ULONG)InterlockedCompareExchange(&g_PreemptCount, 0, 0);
+                    HwReadGicSpiState(A740_GIC_INTID_GPU, &fc->BeforeGicEn, &fc->BeforeGicP, &fc->BeforeGicA);
+                    HwReadGicSpiDetail(A740_GIC_INTID_GPU, NULL, NULL, NULL, NULL, &fc->BeforeRouter);
+                    /* Drop physical SPI 300 wire strictly LOW before self-healing GIC-600 Distributor */
+                    KgslW32(0x0038u, 0u);
+                    KgslW32(0x0037u, 0xFFFFFFFFu);
+                    DsbSy();
+                    (void)KgslR32(0x0201u);
+                    HwHealGicSpiDirql(A740_GIC_INTID_GPU);
+                    KgslW32(0x0038u, A740_RBBM_INT_BASE_MASK);
+                    DsbSy();
+                    (void)KgslR32(0x0038u);
+                    InterlockedExchange(&g_FenceIrqArmed, 0);
+                }
+            } else {
+                g_IrqStuckPendingStreak = 0u;
             }
+        } else {
+            g_IrqStuckPendingStreak = 0u;
         }
         g_LastCheckedIrqCount = curIrqs;
     }
@@ -5270,7 +5570,7 @@ NTSTATUS HwSubmitPrioEx(ULONG Prio, A740_AS *As, const ULONGLONG *IbIova, const 
     }
     (void)HwKeepaliveVote(FALSE);
     InterlockedExchange(&g_LastSubmittedFence, (LONG)seq);
-    (void)totalDwords;
+    HwRecordFenceSubmit(seq, (ULONG)(ULONG_PTR)PsGetCurrentProcessId(), totalDwords);
     *Fence = seq;
     BOOLEAN doLog = (seq <= 8u || (seq % 4096u) == 0u);
     ULONG logIrqs = doLog ? HwIrqCount() : 0u;
