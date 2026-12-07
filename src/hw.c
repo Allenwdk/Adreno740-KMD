@@ -5228,17 +5228,15 @@ PMDL TgAllocPhysicalMdl(SIZE_T Size)
     PPFN_NUMBER pfns;
     SIZE_T pages = Size / PAGE_SIZE;
 
-    /* Prefer >4 GiB RAM for scattered GPU BOs so <4 GiB physical memory stays unfragmented
-     * for DPU9 32-bit zero-copy scanout primaries (3K internal + 4K external DP). */
-    lo.QuadPart = 0x100000000LL;
+    /* MUST pass LowAddress == 0 so ntoskrnl MiAllocatePagesForMdl takes its O(1) free/zero-list
+     * pop path (~1-3 ms for 24 MiB) instead of linearly scanning/trimming the PFN database
+     * (which caused 35-880 ms freezes per texture allocation when LowAddress == 4 GiB).
+     * MDSS SMMU Stage-1 uses scattered 4KB pages, so <4 GiB no longer needs to be reserved. */
+    lo.QuadPart = 0;
     hi.QuadPart = A740_SMMU_PA_LIMIT;
     skip.QuadPart = 0;
     mdl = MmAllocatePagesForMdlEx(lo, hi, skip, Size, MmCached, MM_ALLOCATE_FULLY_REQUIRED);
-    if (mdl == NULL) {
-        lo.QuadPart = 0;
-        mdl = MmAllocatePagesForMdlEx(lo, hi, skip, Size, MmCached, MM_ALLOCATE_FULLY_REQUIRED);
-        if (mdl == NULL) return NULL;
-    }
+    if (mdl == NULL) return NULL;
 
     pfns = MmGetMdlPfnArray(mdl);
     for (SIZE_T i = 0; i < pages; i++) {
@@ -5261,18 +5259,13 @@ PMDL TgAllocScatteredWcMdl(SIZE_T Size)
     if (Size == 0 || (Size & (PAGE_SIZE - 1u)) != 0 || Size > (64ULL * 1024ULL * 1024ULL)) {
         return NULL;
     }
-    /* Allocate scattered 4KB MmWriteCombined pages anywhere in 8..16 GB RAM (prefer >4 GiB):
-     * ZERO contiguous physical RAM required -> NEVER fails on hot-plug or fragmented RAM,
-     * and maps coherently into both GPU SMMU (NC) and MDSS SMMU Stage-1 (NC) with 0 cache flushes! */
-    lo.QuadPart = 0x100000000LL;
+    /* Allocate scattered 4KB MmWriteCombined pages anywhere in 36-bit RAM with LowAddress == 0
+     * so ntoskrnl uses the fast page-list path (ZERO <4 GiB contiguous requirement under MDSS Stage-1). */
+    lo.QuadPart = 0;
     hi.QuadPart = A740_SMMU_PA_LIMIT;
     skip.QuadPart = 0;
     mdl = MmAllocatePagesForMdlEx(lo, hi, skip, Size, MmWriteCombined, MM_ALLOCATE_FULLY_REQUIRED);
-    if (mdl == NULL) {
-        lo.QuadPart = 0;
-        mdl = MmAllocatePagesForMdlEx(lo, hi, skip, Size, MmWriteCombined, MM_ALLOCATE_FULLY_REQUIRED);
-        if (mdl == NULL) return NULL;
-    }
+    if (mdl == NULL) return NULL;
     pfns = MmGetMdlPfnArray(mdl);
     for (SIZE_T i = 0; i < pages; i++) {
         if ((ULONGLONG)pfns[i] >= (1ULL << 24)) {
