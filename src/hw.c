@@ -2857,6 +2857,8 @@ static BOOLEAN ProgramCb0Locked(BOOLEAN SplitMode)
     return TRUE;
 }
 
+static ULONG         g_GicGpuSavedPrio = 0x50u;
+static volatile LONG g_GicGpuHealCount = 0;
 static VOID HwReadGicSpiState(ULONG IntId, PULONG En, PULONG Pend, PULONG Act);
 static VOID HwReadGicSpiDetail(ULONG IntId, PULONG Ctlr, PULONG Grp, PULONG Prio, PULONG Cfg, PULONGLONG Router);
 
@@ -3034,6 +3036,9 @@ static BOOLEAN HwStartLocked(VOID)
         ULONGLONG gRouter = 0ULL;
         HwReadGicSpiState(A740_GIC_INTID_GPU, &g300En, &g300P, &g300A);
         HwReadGicSpiDetail(A740_GIC_INTID_GPU, &gCtlr, &gGrp, &gPrio, &gCfg, &gRouter);
+        if (gPrio > 0u && gPrio < 0xF0u) {
+            g_GicGpuSavedPrio = gPrio;
+        }
         LogPrint("hw: Adreno 740 READY (CHIP_ID=%llx CB0(%s)+CB2+GMU+SQE+ZAP hw_rings=%u preempt=4x4192KB prr=%u ifpc=%u llcc=%u/%u gic300=%u/%u/%u ctlr=0x%x grp=%u prio=0x%02x cfg=%u router=0x%llx)\n",
                  A740_CHIP_ID, g_SplitPagetables ? "split-TTBR0/TTBR1" : "legacy-TTBR0",
                  g_ActiveRings, g_PrrHwActive ? 1u : 0u, g_IfpcEnabled ? 1u : 0u,
@@ -3132,7 +3137,7 @@ VOID HwInit(VOID)
     g_KeepaliveRef = 0;
 }
 
-/* Strictly read-only SM8550 GIC-600 Distributor state reader (never writes GICD!) */
+/* SM8550 GIC-600 Distributor state reader + self-heal for wedged GPU SPI 300 */
 static VOID HwReadGicSpiState(ULONG IntId, PULONG En, PULONG Pend, PULONG Act)
 {
     ULONG reg, bit;
@@ -3164,6 +3169,79 @@ static VOID HwReadGicSpiDetail(ULONG IntId, PULONG Ctlr, PULONG Grp, PULONG Prio
         ULONG hi = R32(g_Gicd, 0x6000u + IntId * 8u + 4u);
         *Router = ((ULONGLONG)hi << 32) | (ULONGLONG)lo;
     }
+}
+
+static VOID HwGicWaitRwpDirql(VOID)
+{
+    if (g_Gicd == NULL) return;
+    for (ULONG i = 0u; i < 4096u; i++) {
+        if ((R32(g_Gicd, 0x0000u) & (1u << 31)) == 0u) {
+            break;
+        }
+    }
+}
+
+/* DIRQL-safe SM8550 GIC-600 SPI self-heal (matches SM8550Kit sm8550_gic_spi_heal_stuck).
+ * Caller MUST mask & clear RBBM_INT_0 first so the physical SPI 300 wire is strictly LOW.
+ * Safely disables SPI -> waits RWP -> verifies Group1 NS / Level-High / unmasked prio ->
+ * clears stale latched pending/active bits -> refreshes GICD_IROUTER -> re-enables SPI. */
+static VOID HwHealGicSpiDirql(ULONG IntId)
+{
+    if (g_Gicd == NULL || IntId < 32u || IntId >= 1020u) return;
+    ULONG reg  = (IntId >> 5) * 4u;
+    ULONG mask = 1u << (IntId & 31u);
+
+    /* 1. Disable SPI and wait for GICD_CTLR.RWP to settle */
+    W32(g_Gicd, 0x0180u + reg, mask); /* GICD_ICENABLER */
+    HwGicWaitRwpDirql();
+
+    /* 2. Ensure Group 1 Non-Secure */
+    ULONG grp = R32(g_Gicd, 0x0080u + reg);
+    if ((grp & mask) == 0u) {
+        W32(g_Gicd, 0x0080u + reg, grp | mask);
+    }
+
+    /* 3. Ensure Level-sensitive (0b00) in GICD_ICFGR */
+    ULONG creg = (IntId >> 4) * 4u;
+    ULONG csh  = (IntId & 15u) * 2u;
+    ULONG icfg = R32(g_Gicd, 0x0C00u + creg);
+    if (((icfg >> csh) & 3u) != 0u) {
+        W32(g_Gicd, 0x0C00u + creg, icfg & ~(3u << csh));
+    }
+
+    /* 4. Unmask priority if raised to >= 0xF0 */
+    ULONG preg = (IntId & ~3u);
+    ULONG psh  = (IntId & 3u) * 8u;
+    ULONG prw  = R32(g_Gicd, 0x0400u + preg);
+    ULONG curp = (prw >> psh) & 0xFFu;
+    if (curp >= 0xF0u) {
+        ULONG targetP = (g_GicGpuSavedPrio > 0u && g_GicGpuSavedPrio < 0xF0u) ? g_GicGpuSavedPrio : 0x50u;
+        prw = (prw & ~(0xFFu << psh)) | (targetP << psh);
+        W32(g_Gicd, 0x0400u + preg, prw);
+    }
+
+    /* 5. Clear stale Distributor pending latch (and stuck active bit if any) while line is LOW */
+    W32(g_Gicd, 0x0280u + reg, mask); /* GICD_ICPENDR */
+    if ((R32(g_Gicd, 0x0300u + reg) & mask) != 0u) {
+        W32(g_Gicd, 0x0380u + reg, mask); /* GICD_ICACTIVER */
+    }
+    HwGicWaitRwpDirql();
+
+    /* 6. Refresh GICD_IROUTER[IntId]: bounce wedged CPU0 -> current live PE MPIDR, or back to CPU0 */
+    ULONG roff = 0x6000u + IntId * 8u;
+    ULONGLONG curRt = ((ULONGLONG)R32(g_Gicd, roff + 4u) << 32) | (ULONGLONG)R32(g_Gicd, roff);
+    ULONGLONG curMpidr = 0ULL;
+    __asm__ volatile("mrs %0, mpidr_el1" : "=r"(curMpidr));
+    ULONGLONG targetRt = A740GicPickHealRouter(curRt, curMpidr);
+    W32(g_Gicd, roff,      (ULONG)(targetRt & 0xFFFFFFFFULL));
+    W32(g_Gicd, roff + 4u, (ULONG)(targetRt >> 32));
+    HwGicWaitRwpDirql();
+
+    /* 7. Re-enable SPI */
+    W32(g_Gicd, 0x0100u + reg, mask); /* GICD_ISENABLER */
+    (void)R32(g_Gicd, 0x0100u + reg);
+    DsbSy();
+    InterlockedIncrement(&g_GicGpuHealCount);
 }
 
 static volatile LONG g_LastTimeoutCpInt = 0;
@@ -4815,6 +4893,10 @@ typedef struct _A740_FLUSH_CTX {
     ULONG   StuckRbbm;
     ULONG   StuckCurRing;
     ULONG   StuckPreemptCnt;
+    ULONG   BeforeGicEn;
+    ULONG   BeforeGicP;
+    ULONG   BeforeGicA;
+    ULONGLONG BeforeRouter;
 } A740_FLUSH_CTX;
 
 /* Exact mainline a6xx_flush() + a6xx_preempt_trigger() synchronized with HwIsr() at DIRQL */
@@ -4837,10 +4919,9 @@ static BOOLEAN HwSubmitFlushSyncCb(PVOID Context)
             DsbSy();
             fc->RestoredMask = TRUE;
             fc->PrevMask = mask;
-        } else if (armed != 0 && (mask & A740_RBBM_INT_FENCE_BITS) != 0u &&
-                   curIrqs == g_LastCheckedIrqCount) {
+        } else if (curIrqs == g_LastCheckedIrqCount) {
             ULONG st0 = KgslR32(0x0201u);
-            if ((st0 & A740_RBBM_INT_FENCE_BITS) != 0u) {
+            if ((st0 & mask & (A740_RBBM_INT_FENCE_BITS | A740_RBBM_INT_CP_SW)) != 0u) {
                 fc->UnstuckIrq = TRUE;
                 fc->StuckSt = st0;
                 fc->StuckMask = mask;
@@ -4850,10 +4931,17 @@ static BOOLEAN HwSubmitFlushSyncCb(PVOID Context)
                 fc->StuckRbbm = KgslR32(0x0210u);
                 fc->StuckCurRing = g_CurRing;
                 fc->StuckPreemptCnt = (ULONG)InterlockedCompareExchange(&g_PreemptCount, 0, 0);
-                KgslW32(0x0038u, A740_RBBM_INT_BASE_MASK);
-                KgslW32(0x0037u, st0);
+                HwReadGicSpiState(A740_GIC_INTID_GPU, &fc->BeforeGicEn, &fc->BeforeGicP, &fc->BeforeGicA);
+                HwReadGicSpiDetail(A740_GIC_INTID_GPU, NULL, NULL, NULL, NULL, &fc->BeforeRouter);
+                /* Drop physical SPI 300 wire strictly LOW before self-healing GIC-600 Distributor */
+                KgslW32(0x0038u, 0u);
+                KgslW32(0x0037u, 0xFFFFFFFFu);
                 DsbSy();
                 (void)KgslR32(0x0201u);
+                HwHealGicSpiDirql(A740_GIC_INTID_GPU);
+                KgslW32(0x0038u, A740_RBBM_INT_BASE_MASK);
+                DsbSy();
+                (void)KgslR32(0x0038u);
                 InterlockedExchange(&g_FenceIrqArmed, 0);
             }
         }
@@ -5175,10 +5263,12 @@ NTSTATUS HwSubmitPrioEx(ULONG Prio, A740_AS *As, const ULONGLONG *IbIova, const 
             HwReadGicSpiState(A740_GIC_INTID_GPU, &gEn, &gP, &gA);
             HwReadGicSpiState(A740_GIC_INTID_MDSS, &mEn, &mP, &mA);
             HwReadGicSpiDetail(A740_GIC_INTID_GPU, &gCtlr, &gGrp, &gPrio, &gCfg, &gRouter);
-            LogPrint("hw: unstuck RBBM_INT_0 (st=0x%08x mask=0x%08x irqs=%u isr=%u arms=%ld gic300=%u/%u/%u ctlr=0x%x grp=%u prio=0x%02x cfg=%u router=0x%llx gic83=%u/%u/%u cpInt=0x%x rbbm=0x%x curR=%u pre=%u cnt=%u) at seq=%u\n",
+            LogPrint("hw: unstuck RBBM_INT_0 (st=0x%08x mask=0x%08x irqs=%u isr=%u arms=%ld heals=%ld gic300=%u/%u/%u->%u/%u/%u ctlr=0x%x grp=%u prio=0x%02x cfg=%u router=0x%llx->0x%llx gic83=%u/%u/%u cpInt=0x%x rbbm=0x%x curR=%u pre=%u cnt=%u) at seq=%u\n",
                      fc.StuckSt, fc.StuckMask, fc.StuckIrqs, fc.StuckIsrEntries,
                      InterlockedCompareExchange(&g_FenceIrqArmCount, 0, 0),
-                     gEn, gP, gA, gCtlr, gGrp, gPrio, gCfg, gRouter,
+                     InterlockedCompareExchange(&g_GicGpuHealCount, 0, 0),
+                     fc.BeforeGicEn, fc.BeforeGicP, fc.BeforeGicA,
+                     gEn, gP, gA, gCtlr, gGrp, gPrio, gCfg, fc.BeforeRouter, gRouter,
                      mEn, mP, mA,
                      fc.StuckCpInt, fc.StuckRbbm, fc.StuckCurRing, fc.StuckPreemptCnt, s_UnstuckLogs, seq);
         }
@@ -5190,11 +5280,12 @@ NTSTATUS HwSubmitPrioEx(ULONG Prio, A740_AS *As, const ULONGLONG *IbIova, const 
     if (doLog) {
         ULONG gEn = 0, gP = 0, gA = 0;
         HwReadGicSpiState(A740_GIC_INTID_GPU, &gEn, &gP, &gA);
-        LogPrint("hw: submit seq=%u ring=%u asid=%u hwIrqs=%u arms=%ld preempts=%ld stopFix=%ld gic300=%u/%u/%u intSt=0x%x busyCycles=%llu fstate=F%u\n",
+        LogPrint("hw: submit seq=%u ring=%u asid=%u hwIrqs=%u arms=%ld preempts=%ld stopFix=%ld gicHeals=%ld gic300=%u/%u/%u intSt=0x%x busyCycles=%llu fstate=F%u\n",
                  seq, ring, (ULONG)logAsid, logIrqs,
                  InterlockedCompareExchange(&g_FenceIrqArmCount, 0, 0),
                  InterlockedCompareExchange(&g_PreemptCount, 0, 0),
                  InterlockedCompareExchange(&g_PreemptStopFixups, 0, 0),
+                 InterlockedCompareExchange(&g_GicGpuHealCount, 0, 0),
                  gEn, gP, gA, logIntSt, logBusy, logFState);
     }
     return STATUS_SUCCESS;
