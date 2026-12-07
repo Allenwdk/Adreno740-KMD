@@ -424,9 +424,12 @@ static VOID EngThread(PVOID Ctx)
             if (!isRealWork &&
                 InterlockedCompareExchange(&g_RealWorkPending, 0, 0) == 0 &&
                 InterlockedCompareExchange(&g_ScanKick, 0, 0) == 0) {
-                if (it->HwFence != 0u && !HwIsFenceDonePublic(it->HwFence)) {
-                    (void)HwWaitFenceEx(it->HwFence, 20u, FALSE);
-                }
+                /* Do NOT block EngThread on HwWaitFenceEx() here: heavy Vulkan/OpenGL shader
+                 * frames can take 20-40ms and would stall 120Hz DispScanoutWork() / DWM Flip
+                 * because HwWaitFenceEx does not wake on g_PerfWake. HwTakePidBusyUs() already
+                 * samples live GMU hardware busy cycles directly, and the timed wait below on
+                 * { g_Stop, g_PerfWake } wakes in <5 us on any real display/DWM work and refunds
+                 * unspent microseconds via HwRefundPidBusyUs(). */
                 LARGE_INTEGER freq = { 0 };
                 LARGE_INTEGER now = KeQueryPerformanceCounter(&freq);
                 ULONG budgetUs = HwTakePidBusyUs(it->OwnerPid, it->IsCritical, 15000u);
