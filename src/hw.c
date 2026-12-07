@@ -371,7 +371,8 @@ static __inline VOID W64(volatile UCHAR * base, ULONG off, ULONGLONG v)
 
 static __inline ULONG KgslR32(ULONG dw) { return R32(g_Kgsl, dw * 4u); }
 static __inline VOID  KgslW32(ULONG dw, ULONG v) { W32(g_Kgsl, dw * 4u, v); }
-static __inline ULONG GmuDwR32(ULONG dw) { return R32(g_Gmu, (dw - 0x1A800u) * 4u); }
+static __inline ULONG GmuDwR32Base(volatile UCHAR *gmu, ULONG dw) { return R32(gmu, (dw - 0x1A800u) * 4u); }
+static __inline ULONG GmuDwR32(ULONG dw) { return GmuDwR32Base(g_Gmu, dw); }
 static __inline VOID  GmuDwW32(ULONG dw, ULONG v) { W32(g_Gmu, (dw - 0x1A800u) * 4u, v); }
 
 static VOID SleepMs(ULONG ms)
@@ -2655,6 +2656,25 @@ static BOOLEAN DisableCb0Locked(VOID)
 static DXGKRNL_INTERFACE g_DxgkSync;
 static BOOLEAN           g_DxgkSyncValid = FALSE;
 
+/* Protects lockless PASSIVE_LEVEL and non-DPC DISPATCH_LEVEL readers of
+ * g_MemptrsVa (g_SysPoolVa) and MMIO (g_Gmu) against concurrent teardown in
+ * HwStopLockedEx(). DxgkCbSynchronizeExecution + KeFlushQueuedDpcs() drain ISRs
+ * and DPCs, but cannot wait for threads executing HwIsFenceDone / HwCompletedFence /
+ * HwWakeFenceWaiters / HwTimestamp / HwReadGpuBusyCycles outside DPC context. */
+static EX_RUNDOWN_REF    g_HwMemRundown;
+static BOOLEAN           g_HwMemRundownInit  = FALSE;
+static BOOLEAN           g_HwMemRundownArmed = FALSE;
+
+static __inline BOOLEAN HwAcquireMemRef(VOID)
+{
+    return (g_HwMemRundownInit && ExAcquireRundownProtection(&g_HwMemRundown)) ? TRUE : FALSE;
+}
+
+static __inline VOID HwReleaseMemRef(VOID)
+{
+    ExReleaseRundownProtection(&g_HwMemRundown);
+}
+
 static BOOLEAN HwStopSyncNoopCb(PVOID Context)
 {
     UNREFERENCED_PARAMETER(Context);
@@ -2667,12 +2687,14 @@ static VOID HwStopLockedEx(BOOLEAN PreserveUserAs)
 
     HaltCpLocked();
     KeWaitForSingleObject(&g_DcvsLock, Executive, KernelMode, FALSE, NULL);
-    /* Publish teardown state and clear sub-pointers BEFORE synchronizing ISR/DPCs and freeing
-     * g_SysPoolVa / MMIO so no concurrent HwDpc() at DISPATCH_LEVEL can dereference unmapped
-     * g_MemptrsVa (fixes 0xD1 DRIVER_IRQL_NOT_LESS_OR_EQUAL during HwRecover/HwStop). */
+    /* Publish teardown state and clear sub-pointers BEFORE synchronizing ISR/DPCs,
+     * draining PASSIVE/DISPATCH rundown readers, and freeing g_SysPoolVa / MMIO so
+     * no concurrent ISR, DPC, or non-DPC reader can dereference unmapped memory
+     * (fixes 0xD1 DRIVER_IRQL_NOT_LESS_OR_EQUAL / 0x50 PAGE_FAULT during HwRecover/HwStop). */
     g_HwReady = FALSE;
     g_ActiveRings = 1u;
     g_IfpcEnabled = FALSE;
+    InterlockedExchange(&g_PreemptState, A740_PREEMPT_NONE);
     for (ULONG r = 0; r < A740_NR_RINGS; r++) g_RingVa[r] = NULL;
     g_MemptrsVa = NULL; g_PwrupVa = NULL; g_PostambleVa = NULL; g_HfiVa = NULL;
     DsbSy();
@@ -2682,6 +2704,10 @@ static VOID HwStopLockedEx(BOOLEAN PreserveUserAs)
             g_DxgkSync.DeviceHandle, HwStopSyncNoopCb, NULL, 0u, &syncRet);
     }
     KeFlushQueuedDpcs();
+    if (g_HwMemRundownInit && g_HwMemRundownArmed) {
+        ExWaitForRundownProtectionRelease(&g_HwMemRundown);
+        g_HwMemRundownArmed = FALSE;
+    }
     safeFreeCb0 = DisableCb0Locked();
 
     if (g_ZapLoaded) {
@@ -3037,6 +3063,14 @@ static BOOLEAN HwStartLocked(VOID)
     }
 
     KeWaitForSingleObject(&g_DcvsLock, Executive, KernelMode, FALSE, NULL);
+    if (!g_HwMemRundownInit) {
+        ExInitializeRundownProtection(&g_HwMemRundown);
+        g_HwMemRundownInit = TRUE;
+    } else if (!g_HwMemRundownArmed) {
+        ExReInitializeRundownProtection(&g_HwMemRundown);
+    }
+    g_HwMemRundownArmed = TRUE;
+    DsbSy();
     g_HwReady = TRUE;
     g_HwWedged = FALSE;
     InterlockedExchange(&g_FenceIrqArmed, 0);
@@ -3170,6 +3204,10 @@ VOID HwInit(VOID)
     KeInitializeSpinLock(&g_FenceWaiterLock);
     InitializeListHead(&g_FenceWaiterList);
     g_FenceEventInit = TRUE;
+    ExInitializeRundownProtection(&g_HwMemRundown);
+    ExWaitForRundownProtectionRelease(&g_HwMemRundown);
+    g_HwMemRundownInit = TRUE;
+    g_HwMemRundownArmed = FALSE;
     g_LastCheckedIrqCount = 0u;
     g_IrqStuckPendingStreak = 0u;
     KeInitializeEvent(&g_DcvsStopEvent, NotificationEvent, FALSE);
@@ -3863,7 +3901,11 @@ static VOID HwPreemptIrqDirql(VOID)
 static BOOLEAN HwAnyOtherRingPendingDirql(VOID)
 {
     volatile ULONG *memptrs = g_MemptrsVa;
-    if (!g_HwReady || g_ActiveRings <= 1u || memptrs == NULL) {
+    ULONG activeRings = g_ActiveRings;
+    if (activeRings > A740_NR_RINGS) {
+        activeRings = A740_NR_RINGS;
+    }
+    if (!g_HwReady || activeRings <= 1u || memptrs == NULL) {
         return FALSE;
     }
     if (InterlockedCompareExchange(&g_PreemptState, 0, 0) != A740_PREEMPT_NONE) {
@@ -3872,7 +3914,7 @@ static BOOLEAN HwAnyOtherRingPendingDirql(VOID)
     if (g_RingRestoreWptr[g_CurRing]) {
         return TRUE;
     }
-    for (ULONG r = 0u; r < g_ActiveRings; r++) {
+    for (ULONG r = 0u; r < activeRings; r++) {
         if (r == g_CurRing) {
             continue;
         }
@@ -3980,35 +4022,63 @@ BOOLEAN HwIsr(PBOOLEAN QueueDpc)
     return TRUE;
 }
 
-static BOOLEAN HwIsFenceDone(ULONG Fence)
+static ULONG HwCompletedFenceWithMemptrs(volatile ULONG *memptrs, ULONG activeRings)
 {
-    ULONG r;
-    if (Fence == 0u) return TRUE;
-    if (!g_HwReady || g_MemptrsVa == NULL) return FALSE;
-    DmbSy();
-    if (g_ActiveRings <= 1u) {
-        return (LONG)(g_MemptrsVa[MEMPTRS_RING(0u) + MEMPTRS_OFF_FENCE_BR] - Fence) >= 0;
+    if (activeRings <= 1u) {
+        return memptrs[MEMPTRS_RING(0u) + MEMPTRS_OFF_FENCE_BR];
     }
-    /* Check exact owning ring only when tagged entry matches Fence (prevents 1024-wrap aliasing!) */
-    {
-        ULONG idx = Fence & A740_FENCE_RING_MASK;
-        ULONG tagFence = g_FenceRingTab[idx].Fence;
-        DmbSy();
-        r = g_FenceRingTab[idx].Ring;
-        if (tagFence == Fence && r < g_ActiveRings) {
-            if ((LONG)(g_MemptrsVa[MEMPTRS_RING(r) + MEMPTRS_OFF_FENCE_BR] - Fence) >= 0) {
-                return TRUE;
+    /* Return conservative global watermark: min completed across busy rings, or max across all if idle */
+    BOOLEAN anyBusy = FALSE;
+    ULONG minBusy = 0u;
+    ULONG maxDone = memptrs[MEMPTRS_RING(0u) + MEMPTRS_OFF_FENCE_BR];
+    for (ULONG r = 0; r < activeRings; r++) {
+        ULONG done = memptrs[MEMPTRS_RING(r) + MEMPTRS_OFF_FENCE_BR];
+        ULONG sub  = g_RingSubmittedFence[r];
+        if ((LONG)(done - maxDone) > 0) maxDone = done;
+        if ((LONG)(sub - done) > 0) {
+            if (!anyBusy || (LONG)(done - minBusy) < 0) {
+                minBusy = done;
+                anyBusy = TRUE;
             }
-            return FALSE;
         }
     }
-    return (LONG)(HwCompletedFence() - Fence) >= 0;
+    return anyBusy ? minBusy : maxDone;
+}
+
+static BOOLEAN HwIsFenceDone(ULONG Fence)
+{
+    BOOLEAN done = FALSE;
+    if (Fence == 0u) return TRUE;
+    if (!g_HwReady || !HwAcquireMemRef()) return FALSE;
+    volatile ULONG *memptrs = g_MemptrsVa;
+    ULONG activeRings = g_ActiveRings;
+    if (activeRings > A740_NR_RINGS) activeRings = A740_NR_RINGS;
+    if (g_HwReady && memptrs != NULL) {
+        DmbSy();
+        if (activeRings <= 1u) {
+            done = ((LONG)(memptrs[MEMPTRS_RING(0u) + MEMPTRS_OFF_FENCE_BR] - Fence) >= 0);
+        } else {
+            /* Check exact owning ring only when tagged entry matches Fence (prevents 1024-wrap aliasing!) */
+            ULONG idx = Fence & A740_FENCE_RING_MASK;
+            ULONG tagFence = g_FenceRingTab[idx].Fence;
+            DmbSy();
+            ULONG r = g_FenceRingTab[idx].Ring;
+            if (tagFence == Fence && r < activeRings) {
+                done = ((LONG)(memptrs[MEMPTRS_RING(r) + MEMPTRS_OFF_FENCE_BR] - Fence) >= 0);
+            } else {
+                done = ((LONG)(HwCompletedFenceWithMemptrs(memptrs, activeRings) - Fence) >= 0);
+            }
+        }
+    }
+    HwReleaseMemRef();
+    return done;
 }
 
 static VOID HwWakeFenceWaiters(BOOLEAN WakeAll)
 {
     KLOCK_QUEUE_HANDLE lq;
     BOOLEAN hasPending = FALSE;
+    BOOLEAN needArm = FALSE;
 
     if (!g_FenceEventInit) {
         return;
@@ -4024,7 +4094,15 @@ static VOID HwWakeFenceWaiters(BOOLEAN WakeAll)
     }
     KeReleaseInStackQueuedSpinLock(&lq);
 
-    if (!WakeAll && g_HwReady && (hasPending || (g_ActiveRings > 1u && HwAnyOtherRingPendingDirql()))) {
+    needArm = hasPending;
+    if (!WakeAll && !needArm && g_HwReady && HwAcquireMemRef()) {
+        if (g_HwReady && g_ActiveRings > 1u && HwAnyOtherRingPendingDirql()) {
+            needArm = TRUE;
+        }
+        HwReleaseMemRef();
+    }
+
+    if (!WakeAll && g_HwReady && needArm) {
         HwArmFenceIrq();
         /* Close the narrow window where a waiter's fence retired right before HwArmFenceIrq()
          * cleared stale BIT(20): re-scan satisfied waiters once after arming BIT(20). */
@@ -4057,16 +4135,21 @@ ULONG HwIrqCount(VOID)
 /* Mainline Linux a6xx_gpu_busy() equivalent: GMU_CX_GMU_POWER_COUNTER_XOCLK_0 (19.2 MHz) */
 ULONGLONG HwReadGpuBusyCycles(VOID)
 {
-    if (g_HwReady && g_Gmu != NULL) {
-        ULONG hi0, lo, hi1;
-        do {
-            hi0 = GmuDwR32(0x1F845u);
-            lo  = GmuDwR32(0x1F844u);
-            hi1 = GmuDwR32(0x1F845u);
-        } while (hi0 != hi1);
-        return ((ULONGLONG)hi0 << 32) | lo;
+    ULONGLONG cycles = 0ULL;
+    if (g_HwReady && HwAcquireMemRef()) {
+        volatile UCHAR *gmu = g_Gmu;
+        if (g_HwReady && gmu != NULL) {
+            ULONG hi0, lo, hi1;
+            do {
+                hi0 = GmuDwR32Base(gmu, 0x1F845u);
+                lo  = GmuDwR32Base(gmu, 0x1F844u);
+                hi1 = GmuDwR32Base(gmu, 0x1F845u);
+            } while (hi0 != hi1);
+            cycles = ((ULONGLONG)hi0 << 32) | lo;
+        }
+        HwReleaseMemRef();
     }
-    return 0ULL;
+    return cycles;
 }
 
 static A740_PID_BUSY *HwFindOrAllocPidSlotLocked(ULONG Pid, LONGLONG NowQpc)
@@ -4664,41 +4747,45 @@ BOOLEAN HwRecover(VOID)
 
 ULONGLONG HwTimestamp(VOID)
 {
-    if (g_HwReady && g_Gmu != NULL) {
-        ULONG hi0, lo, hi1;
-        do {
-            hi0 = R32(g_Gmu, GMU_ALWAYS_ON_CNT_H);
-            lo  = R32(g_Gmu, GMU_ALWAYS_ON_CNT_L);
-            hi1 = R32(g_Gmu, GMU_ALWAYS_ON_CNT_H);
-        } while (hi0 != hi1);
-        return ((ULONGLONG)hi0 << 32) | lo;
+    if (g_HwReady) {
+        /* Callers include both DIRQL VSync ISRs (serialized by DxgkCbSynchronizeExecution)
+         * and PASSIVE_LEVEL queries (ddi.c/msm.c, guarded by g_HwMemRundown). */
+        BOOLEAN acquired = FALSE;
+        if (KeGetCurrentIrql() <= DISPATCH_LEVEL) {
+            acquired = HwAcquireMemRef();
+            if (!acquired) {
+                return (ULONGLONG)KeQueryPerformanceCounter(NULL).QuadPart;
+            }
+        }
+        volatile UCHAR *gmu = g_Gmu;
+        if (g_HwReady && gmu != NULL) {
+            ULONG hi0, lo, hi1;
+            do {
+                hi0 = R32(gmu, GMU_ALWAYS_ON_CNT_H);
+                lo  = R32(gmu, GMU_ALWAYS_ON_CNT_L);
+                hi1 = R32(gmu, GMU_ALWAYS_ON_CNT_H);
+            } while (hi0 != hi1);
+            if (acquired) HwReleaseMemRef();
+            return ((ULONGLONG)hi0 << 32) | lo;
+        }
+        if (acquired) HwReleaseMemRef();
     }
     return (ULONGLONG)KeQueryPerformanceCounter(NULL).QuadPart;
 }
 
 ULONG HwCompletedFence(VOID)
 {
-    if (!g_HwReady || g_MemptrsVa == NULL) return 0;
-    DmbSy();
-    if (g_ActiveRings <= 1u) {
-        return g_MemptrsVa[MEMPTRS_RING(0u) + MEMPTRS_OFF_FENCE_BR];
+    ULONG result = 0u;
+    if (!g_HwReady || !HwAcquireMemRef()) return 0u;
+    volatile ULONG *memptrs = g_MemptrsVa;
+    ULONG activeRings = g_ActiveRings;
+    if (activeRings > A740_NR_RINGS) activeRings = A740_NR_RINGS;
+    if (g_HwReady && memptrs != NULL) {
+        DmbSy();
+        result = HwCompletedFenceWithMemptrs(memptrs, activeRings);
     }
-    /* Return conservative global watermark: min completed across busy rings, or max across all if idle */
-    BOOLEAN anyBusy = FALSE;
-    ULONG minBusy = 0u;
-    ULONG maxDone = g_MemptrsVa[MEMPTRS_RING(0u) + MEMPTRS_OFF_FENCE_BR];
-    for (ULONG r = 0; r < g_ActiveRings; r++) {
-        ULONG done = g_MemptrsVa[MEMPTRS_RING(r) + MEMPTRS_OFF_FENCE_BR];
-        ULONG sub  = g_RingSubmittedFence[r];
-        if ((LONG)(done - maxDone) > 0) maxDone = done;
-        if ((LONG)(sub - done) > 0) {
-            if (!anyBusy || (LONG)(done - minBusy) < 0) {
-                minBusy = done;
-                anyBusy = TRUE;
-            }
-        }
-    }
-    return anyBusy ? minBusy : maxDone;
+    HwReleaseMemRef();
+    return result;
 }
 
 ULONG HwLastSubmittedFence(VOID)
