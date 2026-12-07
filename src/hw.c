@@ -3247,15 +3247,17 @@ static VOID HwHealGicSpiDirql(ULONG IntId)
     }
     HwGicWaitRwpDirql();
 
-    /* 6. Refresh GICD_IROUTER[IntId]: bounce wedged CPU0 -> current live PE MPIDR, or back to CPU0 */
+    /* 6. Keep GICD_IROUTER[IntId] anchored to guaranteed-online boot CPU0 (MPIDR=0,
+     *    matching Windows HAL's static GSIV 0x14C affinity). Only write IROUTER if it
+     *    drifted away from CPU0, avoiding bouncing SPI 300 onto parkable worker cores. */
     ULONG roff = 0x6000u + IntId * 8u;
     ULONGLONG curRt = ((ULONGLONG)R32(g_Gicd, roff + 4u) << 32) | (ULONGLONG)R32(g_Gicd, roff);
-    ULONGLONG curMpidr = 0ULL;
-    __asm__ volatile("mrs %0, mpidr_el1" : "=r"(curMpidr));
-    ULONGLONG targetRt = A740GicPickHealRouter(curRt, curMpidr);
-    W32(g_Gicd, roff,      (ULONG)(targetRt & 0xFFFFFFFFULL));
-    W32(g_Gicd, roff + 4u, (ULONG)(targetRt >> 32));
-    HwGicWaitRwpDirql();
+    ULONGLONG targetRt = A740GicPickHealRouter(curRt, 0ULL);
+    if (curRt != targetRt) {
+        W32(g_Gicd, roff,      (ULONG)(targetRt & 0xFFFFFFFFULL));
+        W32(g_Gicd, roff + 4u, (ULONG)(targetRt >> 32));
+        HwGicWaitRwpDirql();
+    }
 
     /* 7. Re-enable SPI */
     W32(g_Gicd, 0x0100u + reg, mask); /* GICD_ISENABLER */

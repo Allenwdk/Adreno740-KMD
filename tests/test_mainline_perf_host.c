@@ -580,11 +580,11 @@ static void test_preempt_entry_progress_guard(void) {
         assert(A740PreemptIsHwAlreadyOnNextRing(r0, r0, 0x1u, 1u, 0x37au, 0x37au, 0x318u, 0x1u, 10ULL, mask) == 0);
     }
 
-    /* 7. SM8550 GIC-600 SPI 300 self-heal router bounce policy */
-    assert(A740GicPickHealRouter(0ULL, 0x81000400ULL) == 0x00000400ULL); /* CPU0 wedged -> live CPU4 */
-    assert(A740GicPickHealRouter(0ULL, 0x81000000ULL) == 0ULL);          /* Running on CPU0 -> stay 0 */
-    assert(A740GicPickHealRouter(0x00000400ULL, 0x81000600ULL) == 0ULL); /* Non-zero wedged -> boot CPU0 */
-    assert(A740GicPickHealRouter(0ULL, 0x000000AB81000700ULL) == 0x000000AB00000700ULL); /* Preserves Aff3 */
+    /* 7. SM8550 GIC-600 SPI 300 self-heal router policy (always anchor to boot CPU0) */
+    assert(A740GicPickHealRouter(0ULL, 0x81000400ULL) == 0ULL);          /* Never bounce off CPU0 */
+    assert(A740GicPickHealRouter(0ULL, 0x81000000ULL) == 0ULL);          /* Stay on CPU0 */
+    assert(A740GicPickHealRouter(0x00000400ULL, 0x81000600ULL) == 0ULL); /* Drifted -> restore CPU0 */
+    assert(A740GicPickHealRouter(0x000000AB00000700ULL, 0ULL) == 0ULL);  /* Remote affinity -> restore CPU0 */
 
     printf("[PASS] test_preempt_entry_progress_guard\n");
 }
