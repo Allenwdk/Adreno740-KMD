@@ -5269,12 +5269,51 @@ PMDL TgAllocPhysicalMdl(SIZE_T Size)
     PPFN_NUMBER pfns;
     SIZE_T pages = Size / PAGE_SIZE;
 
-    lo.QuadPart = 0;
+    /* Prefer >4 GiB RAM for scattered GPU BOs so <4 GiB physical memory stays unfragmented
+     * for DPU9 32-bit zero-copy scanout primaries (3K internal + 4K external DP). */
+    lo.QuadPart = 0x100000000LL;
     hi.QuadPart = A740_SMMU_PA_LIMIT;
     skip.QuadPart = 0;
     mdl = MmAllocatePagesForMdlEx(lo, hi, skip, Size, MmCached, MM_ALLOCATE_FULLY_REQUIRED);
-    if (mdl == NULL) return NULL;
+    if (mdl == NULL) {
+        lo.QuadPart = 0;
+        mdl = MmAllocatePagesForMdlEx(lo, hi, skip, Size, MmCached, MM_ALLOCATE_FULLY_REQUIRED);
+        if (mdl == NULL) return NULL;
+    }
 
+    pfns = MmGetMdlPfnArray(mdl);
+    for (SIZE_T i = 0; i < pages; i++) {
+        if ((ULONGLONG)pfns[i] >= (1ULL << 24)) {
+            MmFreePagesFromMdl(mdl);
+            ExFreePool(mdl);
+            return NULL;
+        }
+    }
+    return mdl;
+}
+
+PMDL TgAllocScatteredWcMdl(SIZE_T Size)
+{
+    PHYSICAL_ADDRESS lo, hi, skip;
+    PMDL mdl;
+    PPFN_NUMBER pfns;
+    SIZE_T pages = Size / PAGE_SIZE;
+
+    if (Size == 0 || (Size & (PAGE_SIZE - 1u)) != 0 || Size > (64ULL * 1024ULL * 1024ULL)) {
+        return NULL;
+    }
+    /* Allocate scattered 4KB MmWriteCombined pages anywhere in 8..16 GB RAM (prefer >4 GiB):
+     * ZERO contiguous physical RAM required -> NEVER fails on hot-plug or fragmented RAM,
+     * and maps coherently into both GPU SMMU (NC) and MDSS SMMU Stage-1 (NC) with 0 cache flushes! */
+    lo.QuadPart = 0x100000000LL;
+    hi.QuadPart = A740_SMMU_PA_LIMIT;
+    skip.QuadPart = 0;
+    mdl = MmAllocatePagesForMdlEx(lo, hi, skip, Size, MmWriteCombined, MM_ALLOCATE_FULLY_REQUIRED);
+    if (mdl == NULL) {
+        lo.QuadPart = 0;
+        mdl = MmAllocatePagesForMdlEx(lo, hi, skip, Size, MmWriteCombined, MM_ALLOCATE_FULLY_REQUIRED);
+        if (mdl == NULL) return NULL;
+    }
     pfns = MmGetMdlPfnArray(mdl);
     for (SIZE_T i = 0; i < pages; i++) {
         if ((ULONGLONG)pfns[i] >= (1ULL << 24)) {
@@ -5294,10 +5333,15 @@ VOID TgFreePhysicalMdl(PMDL Mdl, PVOID KernelVa)
     ExFreePool(Mdl);
 }
 
+VOID TgContigPoolCleanup(VOID)
+{
+    /* No static contiguous pool needed when MDSS SMMU Stage-1 scatter IOVA is active (0 bytes overhead!) */
+}
+
 PMDL TgAllocContiguousMdl(SIZE_T Size, PVOID *KernelVa)
 {
     PHYSICAL_ADDRESS lo, hi, bound;
-    PVOID kva;
+    PVOID kva = NULL;
     PMDL mdl;
     PPFN_NUMBER pfns;
 
@@ -5322,7 +5366,7 @@ PMDL TgAllocContiguousMdl(SIZE_T Size, PVOID *KernelVa)
         return NULL;
     }
     RtlZeroMemory(kva, Size);
-    *KernelVa = kva;
+    if (KernelVa != NULL) *KernelVa = kva;
     return mdl;
 }
 

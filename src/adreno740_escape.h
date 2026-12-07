@@ -27,6 +27,7 @@
 #define TOPAZGPU_NR_MMAP                    0x1001
 #define TOPAZGPU_NR_MUNMAP                  0x1002
 #define TOPAZGPU_NR_GEM_BY_IOVA             0x1003
+#define TOPAZGPU_NR_SCANOUT_HINT            0x1004
 
 struct topazgpu_version {
     int major, minor, patch;

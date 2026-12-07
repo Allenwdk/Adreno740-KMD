@@ -408,6 +408,7 @@ static VOID BoFreeLockedEx(A740_BO *Bo, BOOLEAN ForceCleanup, BOOLEAN ReplaceWit
     kva = Bo->KernelVa;
     size = Bo->Size;
     contig = Bo->Contiguous;
+    ULONG mdssIova = (ULONG)InterlockedExchange((LONG volatile *)&Bo->MdssIova, 0);
 
     g_BoTable[Bo->Handle] = NULL;
     RemoveEntryList(&Bo->Link);
@@ -420,6 +421,9 @@ static VOID BoFreeLockedEx(A740_BO *Bo, BOOLEAN ForceCleanup, BOOLEAN ReplaceWit
     /* Perform all expensive unmap + physical free operations OUTSIDE g_BoLock.
      * ReplaceWithDummy is TRUE only for forced teardown (MsmReleaseOwner / MsmCleanup). */
     KeReleaseMutex(&g_BoLock, FALSE);
+    if (mdssIova != 0u) {
+        DispMdssUnmapIova(mdssIova);
+    }
     BoUnmapDetachedMaps(&localMaps, mdl, size, ReplaceWithDummy);
     BoUnmapDetachedVmas(&localVmas, size);
     if (mdl != NULL) {
@@ -462,7 +466,7 @@ static NTSTATUS BoEnsureVmaLocked(A740_BO *Bo, A740_AS *As, PULONGLONG OutIova)
     mdl = Bo->Mdl;
     size = Bo->Size;
     ro = (Bo->Flags & MSM_BO_GPU_READONLY) != 0;
-    coherent = !Bo->Contiguous;
+    coherent = !BoIsWc(Bo);
     KeReleaseMutex(&g_BoLock, FALSE);
 
     iova = HwAsVaAlloc(As, size);
@@ -907,6 +911,7 @@ SIZE_T MsmShrinkPurge(SIZE_T TargetBytes)
         PVOID kva = victim->KernelVa;
         SIZE_T sz = victim->Size;
         BOOLEAN contig = victim->Contiguous;
+        ULONG mdssIova = (ULONG)InterlockedExchange((LONG volatile *)&victim->MdssIova, 0);
 
         BoRemoveFromPurgeLruLocked(victim);
         BoDetachMapsLocked(victim, NULL, &localMaps);
@@ -917,6 +922,9 @@ SIZE_T MsmShrinkPurge(SIZE_T TargetBytes)
         BoAccountSubLocked(victim->OwnerAsid, sz);
 
         KeReleaseMutex(&g_BoLock, FALSE);
+        if (mdssIova != 0u) {
+            DispMdssUnmapIova(mdssIova);
+        }
         BoUnmapDetachedMaps(&localMaps, mdl, sz, FALSE);
         BoUnmapDetachedVmas(&localVmas, sz);
         if (contig) {
@@ -1155,6 +1163,46 @@ static VOID MsmLogBoSummaryLocked(PCSTR Tag)
              topH[2], topKb[2] / 1024ULL, topAsid[2], topRefs[2], topMadv[2], topMaps[2], topName[2]);
 }
 
+/* Per-thread hint from D3D11 UMD: set strictly around is_primary && use_linear vkAllocateMemory
+ * so ONLY true scanout primaries (never DWM offscreen/shared 4K RTs) claim <4 GiB contiguous slots! */
+#define MSM_SCANOUT_HINT_SLOTS 4u
+static volatile PVOID g_ScanoutHintTids[MSM_SCANOUT_HINT_SLOTS] = { NULL, NULL, NULL, NULL };
+static volatile LONG  g_SeenScanoutHint = 0;
+
+static BOOLEAN MsmHasScanoutHint(PVOID Tid)
+{
+    if (Tid == NULL) return FALSE;
+    for (ULONG i = 0u; i < MSM_SCANOUT_HINT_SLOTS; i++) {
+        if (InterlockedCompareExchangePointer((PVOID volatile *)&g_ScanoutHintTids[i], NULL, NULL) == Tid) {
+            return TRUE;
+        }
+    }
+    return FALSE;
+}
+
+static VOID MsmSetScanoutHint(PVOID Tid, BOOLEAN Enable)
+{
+    if (Tid == NULL) return;
+    if (Enable) {
+        InterlockedExchange(&g_SeenScanoutHint, 1);
+        for (ULONG i = 0u; i < MSM_SCANOUT_HINT_SLOTS; i++) {
+            if (InterlockedCompareExchangePointer((PVOID volatile *)&g_ScanoutHintTids[i], NULL, NULL) == Tid) {
+                return;
+            }
+        }
+        for (ULONG i = 0u; i < MSM_SCANOUT_HINT_SLOTS; i++) {
+            if (InterlockedCompareExchangePointer((PVOID volatile *)&g_ScanoutHintTids[i], Tid, NULL) == NULL) {
+                return;
+            }
+        }
+        InterlockedExchangePointer((PVOID volatile *)&g_ScanoutHintTids[0], Tid);
+    } else {
+        for (ULONG i = 0u; i < MSM_SCANOUT_HINT_SLOTS; i++) {
+            InterlockedCompareExchangePointer((PVOID volatile *)&g_ScanoutHintTids[i], NULL, Tid);
+        }
+    }
+}
+
 /* Lock-free physical allocation + per-process TTBR0 mapping + shrink-on-pressure!
  * Called OUTSIDE g_BoLock; acquires g_BoLock only briefly to insert handle & update counters. */
 static NTSTATUS GemNew(struct drm_msm_gem_new *A, PVOID Owner)
@@ -1243,18 +1291,43 @@ static NTSTATUS GemNew(struct drm_msm_gem_new *A, PVOID Owner)
     }
 
     /* Allocate physical pages OUTSIDE g_BoLock and OUTSIDE g_HwLock!
-     * Allocate <4 GiB contiguous WC only when explicitly requested via MSM_BO_SCANOUT
-     * (D3D12 primaries / scanout BOs), plus a scoped fallback ONLY for critical compositor
-     * (DWM) full-panel primary sizes because D3D11/DXVK creates DWM's VkImage via Turnip
-     * vkAllocateMemory before TgCreateAllocation sets TOPAZGPU_ALLOC_F_PRIMARY. Regular
-     * app/game ~25 MB buffers always get fast cached-coherent scattered pages. */
+     * Allocate <4 GiB contiguous WC ONLY when explicitly requested via MSM_BO_SCANOUT
+     * (D3D12 primaries / scanout BOs) OR when DispNeedsContiguousScanout() confirms this
+     * allocation is a native-resolution scanout primary (never Clone scaled sources and never
+     * DWM offscreen/shared 4K render targets). Regular app/game & Clone scaled buffers get
+     * fast cached-coherent scattered pages (preferring >4 GiB RAM). */
+    BOOLEAN scanoutHint = MsmHasScanoutHint(PsGetCurrentThreadId());
+    BOOLEAN seenHint = (InterlockedCompareExchange(&g_SeenScanoutHint, 0, 0) != 0);
+    BOOLEAN scatteredWc = FALSE;
     if (((A->flags & MSM_BO_SCANOUT) != 0u) ||
-        (isCritical &&
-         alignedSize >= ROUND_TO_PAGES(3048u * 2032u * 4u) &&
-         alignedSize <= (26ULL * 1024ULL * 1024ULL))) {
-        mdl = TgAllocContiguousMdl(alignedSize, &kva);
-        if (mdl != NULL) {
-            contig = TRUE;
+        DispNeedsContiguousScanout(alignedSize, scanoutHint, seenHint, isCritical)) {
+        if (DispMdssSmmuStage1Active()) {
+            /* MDSS SMMU Stage-1 active: allocate scattered 4KB MmWriteCombined pages anywhere in
+             * 8..16 GB RAM (preferring >4 GiB) -> ZERO <4 GiB contiguous fragmentation, NEVER fails
+             * on hot-plug or long uptime, and 100% zero-copy coherent with GPU + DPU9! */
+            mdl = TgAllocScatteredWcMdl(alignedSize);
+            if (mdl != NULL) {
+                scatteredWc = TRUE;
+            }
+        }
+        if (mdl == NULL) {
+            mdl = TgAllocContiguousMdl(alignedSize, &kva);
+            if (mdl == NULL) {
+                SIZE_T target = (alignedSize * 4 > (128ULL * 1024ULL * 1024ULL))
+                                ? (alignedSize * 4) : (128ULL * 1024ULL * 1024ULL);
+                if (MsmShrinkPurge(target) > 0) {
+                    mdl = TgAllocContiguousMdl(alignedSize, &kva);
+                }
+            }
+            if (mdl != NULL) {
+                contig = TRUE;
+            } else {
+                static ULONG contigFailLog = 0;
+                if (++contigFailLog <= 12u) {
+                    LogPrint("msm: GEM_NEW contiguous %llu KB failed (crit=%u hint=%u fl=0x%x) -> scattered fallback\n",
+                             (ULONGLONG)alignedSize / 1024ULL, isCritical ? 1u : 0u, scanoutHint ? 1u : 0u, A->flags);
+                }
+            }
         }
     }
     if (mdl == NULL) {
@@ -1299,6 +1372,8 @@ static NTSTATUS GemNew(struct drm_msm_gem_new *A, PVOID Owner)
     bo->Iova = 0ULL;
     bo->PrimaryAs = NULL;
     bo->Contiguous = contig;
+    bo->ScatteredWc = scatteredWc;
+    bo->MdssIova = 0u;
     bo->OwnerAsid = ownerAsid;
     bo->LastFence = 0u;
     bo->LastRing = 0xFFFFFFFFu;
@@ -1447,7 +1522,7 @@ static NTSTATUS GemInfo(struct drm_msm_gem_info *A, PVOID Owner)
         SIZE_T sz = bo->Size;
         PMDL mdl = bo->Mdl;
         BOOLEAN ro = (bo->Flags & MSM_BO_GPU_READONLY) != 0;
-        BOOLEAN coherent = !bo->Contiguous;
+        BOOLEAN coherent = !BoIsWc(bo);
         BOOLEAN rollbackOk = TRUE;
         bo->Refs++;
         HwAsAddRef(as);
@@ -1671,7 +1746,7 @@ static NTSTATUS Mmap(struct topazgpu_mmap *A)
     }
     bo->Refs++;
     mdl = bo->Mdl;
-    contig = bo->Contiguous;
+    contig = BoIsWc(bo);
     KeReleaseMutex(&g_BoLock, FALSE);
 
     m = (A740_MAP *)ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*m), A740_POOL_TAG);
@@ -2692,7 +2767,7 @@ static NTSTATUS VmBind(struct drm_msm_vm_bind *A, PVOID Owner)
                 bo->Refs++;
                 mdl = bo->Mdl;
                 ro = ((bo->Flags & MSM_BO_GPU_READONLY) != 0u) || ((op->flags & MSM_VM_BIND_FLAG_READONLY) != 0u);
-                coherent = !bo->Contiguous;
+                coherent = !BoIsWc(bo);
             }
             KeReleaseMutex(&g_BoLock, FALSE);
             if (!NT_SUCCESS(st)) {
@@ -2865,6 +2940,12 @@ NTSTATUS MsmEscape(struct topazgpu_escape *E, PVOID Owner)
         v->minor = MSM_VERSION_MINOR;
         v->patch = 0;
         RtlStringCbCopyA(v->name, sizeof(v->name), "msm");
+        E->ret = 0;
+        return STATUS_SUCCESS;
+    }
+    case TOPAZGPU_NR_SCANOUT_HINT: {
+        ULONG en = *(const ULONG *)d;
+        MsmSetScanoutHint(PsGetCurrentThreadId(), (BOOLEAN)(en != 0u));
         E->ret = 0;
         return STATUS_SUCCESS;
     }
@@ -3340,7 +3421,7 @@ PVOID MsmBoMapKernelVa(A740_BO *Bo)
     kva = Bo->KernelVa;
     if (kva == NULL && Bo->Mdl != NULL) {
         kva = MmMapLockedPagesSpecifyCache(Bo->Mdl, KernelMode,
-                                           Bo->Contiguous ? MmWriteCombined : MmCached,
+                                           BoIsWc(Bo) ? MmWriteCombined : MmCached,
                                            NULL, FALSE,
                                            NormalPagePriority | MdlMappingNoExecute);
         if (kva != NULL) {

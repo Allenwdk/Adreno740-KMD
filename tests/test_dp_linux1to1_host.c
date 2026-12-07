@@ -41,6 +41,7 @@ typedef struct MOCK_I2C_OP {
 
 typedef struct MOCK_DP_SINK {
     uint8_t  dpcd[0x700];
+    uint8_t  dpcd_ext[16]; /* DP 1.3/1.4 Extended Receiver Caps @ 0x02200..0x0220F */
     uint8_t  edid[256];
     uint32_t edid_len;
     uint8_t  eddc_seg;
@@ -74,6 +75,8 @@ typedef struct MOCK_HW {
 
     /* Track Target 0 MDP region touches to guarantee ZERO regression */
     uint32_t mdp_target0_writes;
+    uint32_t mdp_intf0_busy_polls;
+    uint32_t mdp_ctl2_sw_resets;
 
     /* QMP status control */
     int      qmp_fail_c_ready;
@@ -233,7 +236,12 @@ static void mock_sink_exec_aux(MOCK_HW *hw, uint32_t trans_ctrl)
                 mock_sink_update_status(s);
             }
             for (i = 0; i < len_field && i < 16U; i++) {
-                s->rx_fifo[i] = (addr + i < sizeof(s->dpcd)) ? s->dpcd[addr + i] : 0U;
+                uint32_t a = addr + i;
+                if (a >= DPCD_EXT_REV && a < DPCD_EXT_REV + 16U) {
+                    s->rx_fifo[i] = s->dpcd_ext[a - DPCD_EXT_REV];
+                } else {
+                    s->rx_fifo[i] = (a < sizeof(s->dpcd)) ? s->dpcd[a] : 0U;
+                }
             }
             s->rx_len = len_field;
         } else {
@@ -318,6 +326,13 @@ static uint32_t mock_rd32(void *ctx, A740_DP_MMIO_REGION reg, uint32_t off)
 
     case A740_DP_MMIO_MDP:
         assert(off < MOCK_MDP_SIZE && (off & 3U) == 0U);
+        if (off == DPU9_INTF0_OFFSET + DPU9_INTF_STATUS && hw->mdp_intf0_busy_polls > 0U &&
+            hw->mdp[(DPU9_INTF0_OFFSET + DPU9_INTF_TIMING_ENGINE_EN) / 4U] == 0U) {
+            hw->mdp_intf0_busy_polls--;
+            if (hw->mdp_intf0_busy_polls == 0U) {
+                hw->mdp[off / 4U] = 0U;
+            }
+        }
         return hw->mdp[off / 4U];
     }
     return 0U;
@@ -329,6 +344,14 @@ static void mock_wr32(void *ctx, A740_DP_MMIO_REGION reg, uint32_t off, uint32_t
     switch (reg) {
     case A740_DP_MMIO_DISPCC:
         assert(off < MOCK_DISPCC_SIZE && (off & 3U) == 0U);
+        if (off >= DISP_CC_MDSS_DPTX0_PIXEL0_RCGR && off <= DISP_CC_MDSS_DPTX0_PIXEL0_RCGR + 0x10U) {
+            /* Hardware invariant: PIXEL0_CBCR must be CLK_OFF before updating PIXEL0_RCGR! */
+            assert((hw->dispcc[DISP_CC_MDSS_DPTX0_PIXEL0_CBCR / 4U] & 0x80000000U) != 0U);
+        }
+        if (off >= DISP_CC_MDSS_DPTX0_LINK_RCGR && off <= DISP_CC_MDSS_DPTX0_LINK_RCGR + 0x04U) {
+            /* Hardware invariant: LINK_CBCR must be CLK_OFF before updating LINK_RCGR! */
+            assert((hw->dispcc[DISP_CC_MDSS_DPTX0_LINK_CBCR / 4U] & 0x80000000U) != 0U);
+        }
         if (off == DISP_CC_MDSS_DPTX0_AUX_RCGR || off == DISP_CC_MDSS_DPTX0_LINK_RCGR ||
             off == DISP_CC_MDSS_DPTX0_PIXEL0_RCGR) {
             hw->dispcc[off / 4U] = val & ~0x00000001U; /* CMD_UPDATE self-clears */
@@ -390,7 +413,24 @@ static void mock_wr32(void *ctx, A740_DP_MMIO_REGION reg, uint32_t off, uint32_t
             (off >= 0x44000U && off < 0x46000U)) {
             hw->mdp_target0_writes++;
         }
-        hw->mdp[off / 4U] = val;
+        if (off == DPU9_INTF0_OFFSET + DPU9_INTF_TIMING_ENGINE_EN) {
+            hw->mdp[off / 4U] = val;
+            if ((val & 1U) != 0U) {
+                hw->mdp[(DPU9_INTF0_OFFSET + DPU9_INTF_STATUS) / 4U] = 1U;
+                hw->mdp_intf0_busy_polls = 3U; /* simulate double-buffered VSync stop delay */
+            }
+        } else if (off == DPU9_CTL2_OFFSET + DPU9_CTL_SW_RESET && (val & 1U) != 0U) {
+            /* Hardware invariant: INTF_STATUS bit 0 must be 0 BEFORE CTL_2 SW_RESET! */
+            assert((hw->mdp[(DPU9_INTF0_OFFSET + DPU9_INTF_STATUS) / 4U] & 1U) == 0U);
+            hw->mdp_ctl2_sw_resets++;
+            hw->mdp[off / 4U] = 0U; /* self-clears */
+        } else {
+            if ((off == DPU9_CTL2_OFFSET + DPU9_CTL_INTF_ACTIVE ||
+                 off == DPU9_CTL2_OFFSET + DPU9_CTL_LAYER_LM2) && val == 0U) {
+                assert((hw->mdp[(DPU9_INTF0_OFFSET + DPU9_INTF_STATUS) / 4U] & 1U) == 0U);
+            }
+            hw->mdp[off / 4U] = val;
+        }
         break;
     }
 }
@@ -898,19 +938,423 @@ static void test_dpu9_intf0_pipeline(void)
     assert(hw.mdp[(DPU9_CTL2_OFFSET + DPU9_CTL_INTF_ACTIVE) / 4U] == 1U);
     assert(hw.mdp[(DPU9_CTL2_OFFSET + DPU9_CTL_START) / 4U] == 1U);
 
+    /* Verify SW_PIX_EXT (non-zero REQ_PIXELS!) & SM8550 QoS LUT on VIG2 */
+    assert(hw.mdp[(DPU9_SSPP_VIG2_OFFSET + DPU9_SSPP_SW_PIX_EXT_C0_REQ_PIXELS) / 4U] == ((1080U << 16) | 1920U));
+    assert(hw.mdp[(DPU9_SSPP_VIG2_OFFSET + DPU9_SSPP_SW_PIX_EXT_C1C2_REQ_PIXELS) / 4U] == ((1080U << 16) | 1920U));
+    assert(hw.mdp[(DPU9_SSPP_VIG2_OFFSET + DPU9_SSPP_SW_PIX_EXT_C3_REQ_PIXELS) / 4U] == ((1080U << 16) | 1920U));
+    assert(hw.mdp[(DPU9_SSPP_VIG2_OFFSET + DPU9_SSPP_DANGER_LUT) / 4U] == 0x0003FFFFU);
+    assert(hw.mdp[(DPU9_SSPP_VIG2_OFFSET + DPU9_SSPP_QOS_CTRL) / 4U] == 0x00000001U);
+    assert(hw.mdp[(DPU9_MERGE_3D_1_OFFSET + DPU9_MERGE_3D_MODE) / 4U] == 0U); /* single LM */
+
     /* Flip VIG2 */
     a740_dpu9_dp_flip(&io, 0xA1000000U, 7680U);
     assert(hw.mdp[(DPU9_SSPP_VIG2_OFFSET + DPU9_SSPP_SRC0_ADDR) / 4U] == 0xA1000000U);
     assert(hw.mdp[(DPU9_CTL2_OFFSET + DPU9_CTL_FLUSH) / 4U] == (1U << 2));
     assert(hw.mdp_target0_writes == 0U);
 
-    /* Clean disable */
+    /* Clean disable (verifies INTF_STATUS==0 poll + CTL_SW_RESET BEFORE clearing CTL_2!) */
     a740_dpu9_dp_disable(&io);
     assert(hw.mdp[(DPU9_INTF0_OFFSET + DPU9_INTF_TIMING_ENGINE_EN) / 4U] == 0U);
+    assert(hw.mdp[(DPU9_INTF0_OFFSET + DPU9_INTF_STATUS) / 4U] == 0U);
+    assert(hw.mdp_ctl2_sw_resets == 1U);
+    assert(hw.mdp[(DPU9_INTF0_OFFSET + DPU9_INTF_MUX) / 4U] == 0x0FU);
     assert(hw.mdp[(DPU9_CTL2_OFFSET + DPU9_CTL_INTF_ACTIVE) / 4U] == 0U);
     assert(hw.mdp_target0_writes == 0U);
 
-    printf("[PASS] Test 6: DPU 9.0 INTF_0 (VIG2->LM2->PP2->CTL2) + Target 0 zero-touch isolation\n");
+    /* 4K60 Dual-LM 3DMux split (w=3840 > DPU9_MAX_MIXER_WIDTH=2560):
+     * VIG2(1920x2160) -> LM2 -> PP2 + VIG3(1920x2160) -> LM3 -> PP3 -> MERGE_3D_1 -> INTF_0 -> CTL_2 */
+    {
+        A740_DP_TIMING t4k = {
+            3840U, 560U, 176U, 88U,
+            2160U, 90U,  8U,   10U,
+            594000U, 60U, 1U, 1U
+        };
+        mock_hw_init(&hw, &io);
+        assert(a740_dpu9_dp_setup_pipeline(&io, &t4k, 0xB0000000U, 3840U * 4U) == 0);
+        assert(hw.mdp_target0_writes == 0U);
+
+        /* Left half VIG2 + LM2 */
+        assert(hw.mdp[(DPU9_SSPP_VIG2_OFFSET + DPU9_SSPP_SRC0_ADDR) / 4U] == 0xB0000000U);
+        assert(hw.mdp[(DPU9_SSPP_VIG2_OFFSET + DPU9_SSPP_OUT_SIZE) / 4U] == ((2160U << 16) | 1920U));
+        assert(hw.mdp[(DPU9_SSPP_VIG2_OFFSET + DPU9_SSPP_SW_PIX_EXT_C0_REQ_PIXELS) / 4U] == ((2160U << 16) | 1920U));
+        assert(hw.mdp[(DPU9_LM2_OFFSET + DPU9_LM_OUT_SIZE) / 4U] == ((2160U << 16) | 1920U));
+        assert(hw.mdp[(DPU9_LM2_OFFSET + DPU9_LM_OP_MODE) / 4U] == 0U);
+
+        /* Right half VIG3 + LM3 (PA offset = 1920 * 4 = 7680) */
+        assert(hw.mdp[(DPU9_SSPP_VIG3_OFFSET + DPU9_SSPP_SRC0_ADDR) / 4U] == (0xB0000000U + 1920U * 4U));
+        assert(hw.mdp[(DPU9_SSPP_VIG3_OFFSET + DPU9_SSPP_OUT_SIZE) / 4U] == ((2160U << 16) | 1920U));
+        assert(hw.mdp[(DPU9_SSPP_VIG3_OFFSET + DPU9_SSPP_SW_PIX_EXT_C0_REQ_PIXELS) / 4U] == ((2160U << 16) | 1920U));
+        assert(hw.mdp[(DPU9_LM3_OFFSET + DPU9_LM_OUT_SIZE) / 4U] == ((2160U << 16) | 1920U));
+        assert(hw.mdp[(DPU9_LM3_OFFSET + DPU9_LM_OP_MODE) / 4U] == (1U << 31)); /* SPLIT_LEFT_RIGHT */
+
+        /* MERGE_3D_1 + CTL_2 dual-LM routing */
+        assert(hw.mdp[(DPU9_MERGE_3D_1_OFFSET + DPU9_MERGE_3D_MODE) / 4U] == 0x3U); /* BLEND_3D_H_ROW_INT */
+        assert(hw.mdp[(DPU9_CTL2_OFFSET + DPU9_CTL_MERGE_3D_ACTIVE) / 4U] == (1U << 1));
+        assert(hw.mdp[(DPU9_CTL2_OFFSET + DPU9_CTL_FETCH_PIPE_ACTIVE) / 4U] == ((1U << 18) | (1U << 19)));
+        assert(hw.mdp[(DPU9_CTL2_OFFSET + DPU9_CTL_LAYER_LM2) / 4U] == ((1U << 24) | (1U << 6)));
+        assert(hw.mdp[(DPU9_CTL2_OFFSET + DPU9_CTL_LAYER_LM3) / 4U] == ((1U << 24) | (1U << 26)));
+
+        /* Flip 4K dual-LM (updates BOTH VIG2 and VIG3 + flushes bits 2 & 18) */
+        a740_dpu9_dp_flip_ex(&io, 0xC0000000U, 3840U * 4U, 3840U);
+        assert(hw.mdp[(DPU9_SSPP_VIG2_OFFSET + DPU9_SSPP_SRC0_ADDR) / 4U] == 0xC0000000U);
+        assert(hw.mdp[(DPU9_SSPP_VIG3_OFFSET + DPU9_SSPP_SRC0_ADDR) / 4U] == (0xC0000000U + 1920U * 4U));
+        assert(hw.mdp[(DPU9_CTL2_OFFSET + DPU9_CTL_FLUSH) / 4U] == ((1U << 2) | (1U << 18)));
+        assert(hw.mdp_target0_writes == 0U);
+
+        /* Clean disable tears down MERGE_3D_1 + LM3 + VIG3 + INTF_0 */
+        a740_dpu9_dp_disable(&io);
+        assert(hw.mdp[(DPU9_INTF0_OFFSET + DPU9_INTF_STATUS) / 4U] == 0U);
+        assert(hw.mdp_ctl2_sw_resets == 1U);
+        assert(hw.mdp[(DPU9_MERGE_3D_1_OFFSET + DPU9_MERGE_3D_MODE) / 4U] == 0U);
+        assert(hw.mdp[(DPU9_CTL2_OFFSET + DPU9_CTL_MERGE_3D_ACTIVE) / 4U] == 0U);
+        assert(hw.mdp[(DPU9_CTL2_OFFSET + DPU9_CTL_LAYER_LM3) / 4U] == 0U);
+        assert(hw.mdp[(DPU9_LM3_OFFSET + DPU9_LM_OP_MODE) / 4U] == 0U);
+        assert(hw.mdp_target0_writes == 0U);
+    }
+
+    /* 1080p@240Hz (594 MHz > 360 MHz single-pipe MDP_CLK) MUST split into Dual-LM (960+960) */
+    {
+        A740_DP_TIMING t240 = { 1920U, 280U, 88U, 44U, 1080U, 45U, 4U, 5U, 594000U, 240U, 1U, 1U };
+        assert(a740_dpu9_dp_needs_dual_lm(&t240) == 1);
+        assert(a740_dpu9_dp_setup_pipeline(&io, &t240, 0xD0000000U, 1920U * 4U) == 0);
+        assert(hw.mdp[(DPU9_SSPP_VIG2_OFFSET + DPU9_SSPP_OUT_SIZE) / 4U] == ((1080U << 16) | 960U));
+        assert(hw.mdp[(DPU9_SSPP_VIG3_OFFSET + DPU9_SSPP_OUT_SIZE) / 4U] == ((1080U << 16) | 960U));
+        assert(hw.mdp[(DPU9_SSPP_VIG3_OFFSET + DPU9_SSPP_SRC0_ADDR) / 4U] == (0xD0000000U + 960U * 4U));
+        assert(hw.mdp[(DPU9_MERGE_3D_1_OFFSET + DPU9_MERGE_3D_MODE) / 4U] == 0x3U);
+        a740_dpu9_dp_flip_dual(&io, 0xD1000000U, 1920U * 4U, 1920U, 1);
+        assert(hw.mdp[(DPU9_SSPP_VIG2_OFFSET + DPU9_SSPP_SRC0_ADDR) / 4U] == 0xD1000000U);
+        assert(hw.mdp[(DPU9_SSPP_VIG3_OFFSET + DPU9_SSPP_SRC0_ADDR) / 4U] == (0xD1000000U + 960U * 4U));
+        assert(hw.mdp[(DPU9_CTL2_OFFSET + DPU9_CTL_FLUSH) / 4U] == ((1U << 2) | (1U << 18)));
+        a740_dpu9_dp_disable(&io);
+        assert(hw.mdp_target0_writes == 0U);
+    }
+
+    /* Verify DISP_CC disable parks PIXEL0_RCGR & LINK_RCGR on BI_TCXO (0) and QMP restores USB3 mode */
+    {
+        a740_dispcc_disable_dp_clks(&io, 0U);
+        assert(hw.dispcc[(DISP_CC_MDSS_DPTX0_PIXEL0_RCGR + 0x04U) / 4U] == 0U);
+        assert(hw.dispcc[(DISP_CC_MDSS_DPTX0_LINK_RCGR + 0x04U) / 4U] == 0U);
+        a740_qmp_dp_power_off(&io);
+        assert(hw.qmp[(QMP_V3_COM_BASE + QPHY_V3_DP_COM_PHY_MODE_CTRL) / 4U] == QMP_DP_COM_USB3_MODE);
+    }
+
+    printf("[PASS] Test 6: DPU 9.0 INTF_0 (1080p single-LM + 4K60/1080p240 dual-LM + RCG park) + Target 0 isolation\n");
+}
+
+static void test_dp_high_hz_edid_cap(void)
+{
+    uint8_t edid[256];
+    A740_DP_TIMING modes[A740_DP_MAX_MODES];
+    uint32_t cnt, i, sum = 0U;
+
+    /* Simulate HKC G27H7Pro 1080p320 Dual-Mode EDID:
+     * Block 0 DTD1 = 1920x1080@240Hz (594 MHz) OR Range Limit max V-rate = 320 Hz (+255 flag),
+     * plus verify 1080p@320Hz (~792 MHz) is strictly rejected by a740_dp_timing_fits_hw(). */
+    mock_build_edid_256(edid, 1920U, 1080U, 280U, 45U, 88U, 44U, 4U, 5U, 594000U, 1);
+    /* Put Range Limits descriptor at byte 72: 48..320 Hz (byte 4 bit 1 = +255 -> 65+255=320) */
+    memset(edid + 72, 0, 18);
+    edid[72 + 3] = 0xFDU;
+    edid[72 + 4] = 0x02U; /* max V-rate +255 */
+    edid[72 + 5] = 48U;
+    edid[72 + 6] = 65U;   /* 65 + 255 = 320 Hz */
+    for (i = 0U; i < 127U; i++) sum += edid[i];
+    edid[127] = (uint8_t)((256U - (sum & 0xFFU)) & 0xFFU);
+
+    /* 1080p320 (792 MHz) MUST be rejected (> 675 MHz SM8550 single-pixel limit) */
+    {
+        A740_DP_TIMING t320 = { 1920U, 280U, 88U, 44U, 1080U, 45U, 4U, 5U, 792000U, 320U, 1U, 1U };
+        assert(a740_dp_timing_fits_hw(&t320, DP_LINK_RATE_HBR3, 4U) == 0);
+    }
+
+    cnt = a740_dp_build_supported_modes(edid, sizeof(edid), DP_LINK_RATE_HBR3, 4U, modes, A740_DP_MAX_MODES);
+    assert(cnt >= 3U);
+    assert(modes[0].h_active == 1920U && modes[0].v_active == 1080U && modes[0].refresh_hz == 240U);
+    for (i = 0U; i < cnt; i++) {
+        assert(modes[i].pixel_clk_khz <= A740_DP_MAX_PIXEL_CLK_KHZ);
+        assert(a740_dp_timing_fits_hw(&modes[i], DP_LINK_RATE_HBR3, 4U) == 1);
+    }
+
+    /* Simulate 4K160 EDID: Block 0 DTD1 = 3840x2160@60Hz + Range Limit 160 Hz */
+    mock_build_edid_256(edid, 3840U, 2160U, 560U, 90U, 176U, 88U, 8U, 10U, 594000U, 1);
+    memset(edid + 72, 0, 18);
+    edid[72 + 3] = 0xFDU;
+    edid[72 + 5] = 48U;
+    edid[72 + 6] = 160U;
+    sum = 0U;
+    for (i = 0U; i < 127U; i++) sum += edid[i];
+    edid[127] = (uint8_t)((256U - (sum & 0xFFU)) & 0xFFU);
+
+    cnt = a740_dp_build_supported_modes(edid, sizeof(edid), DP_LINK_RATE_HBR3, 4U, modes, A740_DP_MAX_MODES);
+    assert(cnt >= 5U);
+    assert(modes[0].h_active == 3840U && modes[0].v_active == 2160U && modes[0].refresh_hz == 60U);
+    {
+        int has1440p144 = 0, has1080p144 = 0;
+        for (i = 0U; i < cnt; i++) {
+            assert(modes[i].pixel_clk_khz <= A740_DP_MAX_PIXEL_CLK_KHZ);
+            if (modes[i].h_active == 2560U && modes[i].v_active == 1440U && modes[i].refresh_hz == 144U) has1440p144 = 1;
+            if (modes[i].h_active == 1920U && modes[i].v_active == 1080U && modes[i].refresh_hz == 144U) has1080p144 = 1;
+        }
+        assert(has1440p144 && has1080p144);
+    }
+
+    /* Verify real HKC G27H7Pro 4K EDID keeps 3840x2160 in supported_modes[0] even after
+     * streaming 1920x1080 (regression test for active_timing overwriting preferred resolution!) */
+    {
+        static const uint8_t kHkc4kEdid[256] = {
+            0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x00, 0x21, 0x63, 0x23, 0x27, 0x01, 0x00, 0x00, 0x00,
+            0x1E, 0x22, 0x01, 0x04, 0xB5, 0x3B, 0x22, 0x78, 0x3B, 0x38, 0x65, 0xB0, 0x4E, 0x3E, 0xB3, 0x26,
+            0x0E, 0x50, 0x54, 0xA5, 0x4B, 0x00, 0x81, 0x80, 0x95, 0x00, 0xB3, 0x00, 0x01, 0x01, 0x01, 0x01,
+            0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x08, 0xE8, 0x00, 0x30, 0xF2, 0x70, 0x5A, 0x80, 0xB0, 0x58,
+            0x8A, 0x00, 0x58, 0x4A, 0x21, 0x00, 0x00, 0x1E, 0x00, 0x00, 0x00, 0xFF, 0x00, 0x30, 0x30, 0x30,
+            0x30, 0x30, 0x30, 0x30, 0x30, 0x30, 0x30, 0x30, 0x30, 0x31, 0x00, 0x00, 0x00, 0xFD, 0x0C, 0x30,
+            0xA0, 0xFF, 0xFF, 0x9B, 0x01, 0x0A, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20, 0x00, 0x00, 0x00, 0xFC,
+            0x00, 0x47, 0x32, 0x37, 0x48, 0x37, 0x50, 0x72, 0x6F, 0x0A, 0x20, 0x20, 0x20, 0x20, 0x02, 0x22,
+            0x02, 0x03, 0x33, 0xF1, 0x4A, 0x10, 0x04, 0x03, 0x01, 0x12, 0x5F, 0x1F, 0x13, 0x60, 0x61, 0x23,
+            0x09, 0x07, 0x07, 0x83, 0x01, 0x00, 0x00, 0xE6, 0x06, 0x07, 0x01, 0x62, 0x5F, 0x00, 0xE2, 0x00,
+            0x7F, 0xE3, 0x05, 0xE3, 0x01, 0x6D, 0x1A, 0x00, 0x00, 0x02, 0x01, 0x30, 0xA0, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0xF9, 0xBD, 0x00, 0xA0, 0xA0, 0xA0, 0x32, 0x50, 0x20, 0x40, 0x35, 0x00, 0x58,
+            0x4A, 0x21, 0x00, 0x00, 0x1E, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x89
+        };
+        MOCK_HW hw;
+        A740_DP_HW_IO io;
+        A740_DP_STATE st;
+        int has4k = 0, has1440 = 0, has1080 = 0;
+
+        mock_hw_init(&hw, &io);
+        memset(&st, 0, sizeof(st));
+        st.connected = 1U;
+        st.link_trained = 1U;
+        st.active_link_rate = DP_LINK_RATE_HBR3;
+        st.active_lanes = 4U;
+        st.dp_hw_version = DP_HW_VERSION_1_2;
+        st.supported_mode_count = a740_dp_build_supported_modes(
+            kHkc4kEdid, sizeof(kHkc4kEdid), st.active_link_rate, st.active_lanes,
+            st.supported_modes, A740_DP_MAX_MODES);
+        assert(st.supported_mode_count >= 6U);
+        assert(st.supported_modes[0].h_active == 3840U && st.supported_modes[0].v_active == 2160U);
+
+        /* Stream 1080p first, then verify supported_modes[0] is STILL 3840x2160 and switching back to 4K succeeds! */
+        {
+            const A740_DP_TIMING *t1080 = NULL;
+            for (i = 0U; i < st.supported_mode_count; i++) {
+                if (st.supported_modes[i].h_active == 3840U && st.supported_modes[i].v_active == 2160U) has4k = 1;
+                if (st.supported_modes[i].h_active == 2560U && st.supported_modes[i].v_active == 1440U) has1440 = 1;
+                if (st.supported_modes[i].h_active == 1920U && st.supported_modes[i].v_active == 1080U) {
+                    has1080 = 1;
+                    t1080 = &st.supported_modes[i];
+                }
+            }
+            assert(has4k && has1440 && has1080 && t1080 != NULL);
+            assert(a740_dp_ctrl_on_stream(&io, &st, t1080) == 0);
+            assert(st.active_timing.h_active == 1920U && st.active_timing.v_active == 1080U);
+            /* Preferred EDID mode in supported_modes[0] MUST remain 3840x2160! */
+            assert(st.supported_modes[0].h_active == 3840U && st.supported_modes[0].v_active == 2160U);
+            /* Switching stream back to 3840x2160@60 MUST succeed cleanly */
+            assert(a740_dp_ctrl_on_stream(&io, &st, &st.supported_modes[0]) == 0);
+            assert(st.active_timing.h_active == 3840U && st.active_timing.v_active == 2160U);
+        }
+    }
+
+    printf("[PASS] Test 7: Dual-Mode 1080p320 / 4K160 EDID 675 MHz cap & multi-Hz mode enumeration\n");
+}
+
+static void test_hdmi_2lane_modes_and_fallback_phy(void)
+{
+    /* Real 256-byte HDMI EDID (_98) from HKC G27H7Pro over USB-C HDMI hub:
+     * B0 DTD[0]=3840x2160@60 (537.3MHz CVT-RB), Range=48..160Hz, B1 DTD=2560x1440@120 (497.75MHz) */
+    static const uint8_t kHkcHdmi4kEdid[256] = {
+        0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x00, 0x21, 0x63, 0x23, 0x27, 0x22, 0xA8, 0x94, 0x90,
+        0x1E, 0x22, 0x01, 0x03, 0x80, 0x3B, 0x22, 0x78, 0x2A, 0x38, 0x65, 0xB0, 0x4E, 0x3E, 0xB3, 0x26,
+        0x0E, 0x50, 0x54, 0xA5, 0x4B, 0x00, 0x81, 0x80, 0x95, 0x00, 0xB3, 0x00, 0x01, 0x01, 0x01, 0x01,
+        0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0xE2, 0xD1, 0x00, 0x8C, 0xF0, 0x70, 0x5A, 0x80, 0x68, 0x08,
+        0x8A, 0x00, 0x58, 0x4A, 0x21, 0x00, 0x00, 0x1E, 0x00, 0x00, 0x00, 0xFC, 0x00, 0x47, 0x32, 0x37,
+        0x48, 0x37, 0x50, 0x72, 0x6F, 0x0A, 0x20, 0x20, 0x20, 0x20, 0x00, 0x00, 0x00, 0xFD, 0x00, 0x30,
+        0xA0, 0x6C, 0xFF, 0x9B, 0x00, 0x0A, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20, 0x00, 0x00, 0x00, 0xFF,
+        0x00, 0x30, 0x30, 0x30, 0x30, 0x30, 0x30, 0x30, 0x30, 0x30, 0x30, 0x30, 0x30, 0x31, 0x01, 0x98,
+        0x02, 0x03, 0x3C, 0xF1, 0x4B, 0x01, 0x03, 0x12, 0x13, 0x04, 0x1F, 0x10, 0x61, 0x5F, 0x00, 0x00,
+        0x23, 0x09, 0x07, 0x07, 0x83, 0x01, 0x00, 0x00, 0x67, 0x03, 0x0C, 0x00, 0x20, 0x00, 0x18, 0x78,
+        0x6D, 0xD8, 0x5D, 0xC4, 0x01, 0x78, 0x80, 0x63, 0x0A, 0x00, 0x00, 0xC3, 0x67, 0x3F, 0xE6, 0x06,
+        0x07, 0x01, 0x62, 0x5F, 0x00, 0xE3, 0x05, 0xE3, 0x01, 0xE2, 0x00, 0x7F, 0x6F, 0xC2, 0x00, 0xA0,
+        0xA0, 0xA0, 0x55, 0x50, 0x30, 0x20, 0x35, 0x00, 0x58, 0x4A, 0x21, 0x00, 0x00, 0x1E, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x50
+    };
+    A740_DP_TIMING modes[A740_DP_MAX_MODES];
+    uint32_t cnt, i;
+
+    /* 1. 2-lane HBR3 (540 MHz) unlocks 4K60 (537.3MHz), 1440p120 (497.75MHz), 1080p144, 900p, 720p */
+    cnt = a740_dp_build_supported_modes(kHkcHdmi4kEdid, sizeof(kHkcHdmi4kEdid),
+                                        DP_LINK_RATE_HBR3, 2U, modes, A740_DP_MAX_MODES);
+    {
+        int has4k60 = 0, has1440p120 = 0, has1080p144 = 0, has900p = 0, has720p = 0;
+        for (i = 0U; i < cnt; i++) {
+            assert(a740_dp_timing_fits_hw(&modes[i], DP_LINK_RATE_HBR3, 2U) == 1);
+            if (modes[i].h_active == 3840U && modes[i].v_active == 2160U && modes[i].refresh_hz == 60U) has4k60 = 1;
+            if (modes[i].h_active == 2560U && modes[i].v_active == 1440U && modes[i].refresh_hz == 120U) has1440p120 = 1;
+            if (modes[i].h_active == 1920U && modes[i].v_active == 1080U && modes[i].refresh_hz == 144U) has1080p144 = 1;
+            if (modes[i].h_active == 1600U && modes[i].v_active == 900U) has900p = 1;
+            if (modes[i].h_active == 1280U && modes[i].v_active == 720U) has720p = 1;
+        }
+        assert(has4k60 && has1440p120 && has1080p144 && has900p && has720p);
+    }
+
+    /* 2. 2-lane HBR2 (360 MHz) exposes 4K30 + 1440p60 + 1080p144/120/60 + 900p + 720p */
+    cnt = a740_dp_build_supported_modes(kHkcHdmi4kEdid, sizeof(kHkcHdmi4kEdid),
+                                        DP_LINK_RATE_HBR2, 2U, modes, A740_DP_MAX_MODES);
+    {
+        int has4k30 = 0, has1440p60 = 0, has1080p144 = 0, has900p = 0, has720p = 0;
+        for (i = 0U; i < cnt; i++) {
+            assert(a740_dp_timing_fits_hw(&modes[i], DP_LINK_RATE_HBR2, 2U) == 1);
+            if (modes[i].h_active == 3840U && modes[i].v_active == 2160U && modes[i].refresh_hz == 30U) has4k30 = 1;
+            if (modes[i].h_active == 2560U && modes[i].v_active == 1440U && modes[i].refresh_hz == 60U) has1440p60 = 1;
+            if (modes[i].h_active == 1920U && modes[i].v_active == 1080U && modes[i].refresh_hz == 144U) has1080p144 = 1;
+            if (modes[i].h_active == 1600U && modes[i].v_active == 900U) has900p = 1;
+            if (modes[i].h_active == 1280U && modes[i].v_active == 720U) has720p = 1;
+        }
+        assert(has4k30 && has1440p60 && has1080p144 && has900p && has720p);
+    }
+
+    /* 3. Verify HBR3 -> HBR2 fallback preserves DP_COM_PHY_MODE_CTRL (never clobbered to USB3-only!) */
+    {
+        MOCK_HW hw;
+        A740_DP_HW_IO io;
+        A740_DP_STATE st;
+
+        mock_hw_init(&hw, &io);
+        memset(&st, 0, sizeof(st));
+        st.orientation = A740_DP_ORIENT_NORMAL;
+        st.pin_assign = A740_DP_PIN_D_2LANE;
+        hw.sink.dpcd[DPCD_REV] = 0x14U;
+        hw.sink.dpcd[DPCD_MAX_LINK_RATE] = DP_LINK_RATE_HBR3;
+        hw.sink.dpcd[DPCD_MAX_LANE_COUNT] = 0xC2U; /* 2 lanes + enhanced + TPS3 */
+        hw.sink.dpcd[DPCD_MAX_DOWNSPREAD] = 0x81U; /* TPS4 + downspread */
+        hw.sink.fail_eq_rate_code = DP_LINK_RATE_HBR3; /* Force HBR3 -> HBR2 fallback on 2-lane Pin D */
+
+        assert(a740_dispcc_enable_aux_clk(&io) == 0);
+        assert(a740_qmp_dp_com_init(&io, A740_DP_ORIENT_NORMAL, A740_DP_PIN_D_2LANE) == 0);
+        a740_qmp_v4_dp_aux_init(&io);
+        a740_dp_aux_init_hw(&io);
+        assert(a740_dp_ctrl_train_link(&io, &st, 2U) == 0);
+        assert(st.active_link_rate == DP_LINK_RATE_HBR2);
+        assert(st.active_lanes == 2U);
+        /* HBR3 used TPS4, HBR2 fallback switched to TPS3 (not TPS4), and DP_COM stayed in DP mode! */
+        assert(hw.sink.seen_tps4 == 1U && hw.sink.seen_tps3 == 1U);
+        assert((hw.qmp[(QMP_V3_COM_BASE + QPHY_V3_DP_COM_PHY_MODE_CTRL) / 4U] & QMP_DP_COM_DP_MODE) != 0U);
+    }
+
+    /* 4. Verify DP 1.4 Extended Receiver Caps @ 0x02200 upgrades legacy 12.14.C2.81 -> 14.1E.C2.81 (2-lane HBR3!) */
+    {
+        MOCK_HW hw;
+        A740_DP_HW_IO io;
+        A740_DP_STATE st;
+
+        mock_hw_init(&hw, &io);
+        memset(&st, 0, sizeof(st));
+        st.orientation = A740_DP_ORIENT_REVERSE;
+        st.pin_assign = A740_DP_PIN_D_2LANE;
+        hw.sink.dpcd[DPCD_REV] = 0x12U;
+        hw.sink.dpcd[DPCD_MAX_LINK_RATE] = DP_LINK_RATE_HBR2;
+        hw.sink.dpcd[DPCD_MAX_LANE_COUNT] = 0xC2U;
+        hw.sink.dpcd[DPCD_MAX_DOWNSPREAD] = 0x81U;
+        hw.sink.dpcd[DPCD_TRAINING_AUX_RD_INT] = 0x81U; /* EXT_CAP_PRESENT */
+        hw.sink.dpcd_ext[DPCD_REV] = 0x14U;
+        hw.sink.dpcd_ext[DPCD_MAX_LINK_RATE] = DP_LINK_RATE_HBR3;
+        hw.sink.dpcd_ext[DPCD_MAX_LANE_COUNT] = 0xC2U;
+        hw.sink.dpcd_ext[DPCD_MAX_DOWNSPREAD] = 0x81U;
+        hw.sink.dpcd_ext[DPCD_TRAINING_AUX_RD_INT] = 0x81U;
+
+        assert(a740_dispcc_enable_aux_clk(&io) == 0);
+        assert(a740_qmp_dp_com_init(&io, A740_DP_ORIENT_REVERSE, A740_DP_PIN_D_2LANE) == 0);
+        a740_qmp_v4_dp_aux_init(&io);
+        a740_dp_aux_init_hw(&io);
+        assert(a740_dp_ctrl_train_link(&io, &st, 2U) == 0);
+        assert(st.caps.dpcd_rev == 0x14U);
+        assert(st.active_link_rate == DP_LINK_RATE_HBR3);
+        assert(st.active_lanes == 2U);
+        assert(hw.sink.seen_tps4 == 1U);
+    }
+
+    printf("[PASS] Test 8: HDMI 2-lane HBR2/HBR3 modes, DP 1.4 Ext DPCD 0x2200 & fallback QMP preservation\n");
+}
+
+static void test_displayid_block2_dual_mode_edid(void)
+{
+    /* Real 384-byte Dual-Mode EDID from HKC G27H7Pro (Block 0 + CTA-861 Block 1 + DisplayID 1.2 Block 2) */
+    static const uint8_t kHkcDualEdid[384] = {
+        0x00,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0x00,0x21,0x63,0x23,0x27,0x01,0x00,0x00,0x00,
+        0x1E,0x22,0x01,0x03,0x80,0x3B,0x22,0x78,0x2E,0x38,0x65,0xB0,0x4E,0x3E,0xB3,0x26,
+        0x0E,0x50,0x54,0xA5,0x4B,0x00,0x81,0x80,0x95,0x00,0xB3,0x00,0x01,0x01,0x01,0x01,
+        0x01,0x01,0x01,0x01,0x01,0x01,0x02,0x3A,0x80,0x18,0x71,0x38,0x2D,0x40,0x58,0x2C,
+        0x45,0x00,0x58,0x4A,0x21,0x00,0x00,0x1E,0x00,0x00,0x00,0xFF,0x00,0x30,0x30,0x30,
+        0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x31,0x00,0x00,0x00,0xFD,0x02,0x30,
+        0x41,0x1E,0xFA,0x4D,0x00,0x0A,0x20,0x20,0x20,0x20,0x20,0x20,0x00,0x00,0x00,0xFC,
+        0x00,0x47,0x32,0x37,0x48,0x37,0x50,0x72,0x6F,0x0A,0x20,0x20,0x20,0x20,0x02,0x3E,
+        0x02,0x03,0x39,0xF1,0x48,0x90,0x04,0x03,0x01,0x12,0x3F,0x13,0x1F,0x23,0x09,0x07,
+        0x07,0x83,0x01,0x00,0x00,0x67,0x03,0x0C,0x00,0x20,0x00,0x38,0x78,0x6D,0xD8,0x5D,
+        0xC4,0x01,0x78,0x80,0x51,0x0A,0x00,0x00,0x00,0x00,0x00,0xE6,0x06,0x07,0x01,0x62,
+        0x5F,0x00,0xE3,0x05,0xE3,0x01,0xE2,0x00,0x7F,0x8A,0x6F,0x80,0xA0,0x70,0x38,0x40,
+        0x40,0x30,0x20,0x35,0x00,0x58,0x4A,0x21,0x00,0x00,0x1E,0x28,0x83,0x80,0xA0,0x70,
+        0x38,0x29,0x40,0x30,0x20,0x35,0x00,0x58,0x4A,0x21,0x00,0x00,0x1E,0x00,0x00,0x00,
+        0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,
+        0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0xE5,
+        0x70,0x12,0x2B,0x00,0x00,0x03,0x01,0x28,0x42,0x19,0x01,0x84,0x7F,0x07,0x77,0x00,
+        0x2F,0x80,0x1F,0x00,0x37,0x04,0x16,0x00,0x02,0x00,0x04,0x00,0x07,0xE8,0x00,0x04,
+        0x7F,0x07,0x17,0x01,0x2F,0x80,0x3F,0x00,0x37,0x04,0x2C,0x00,0x02,0x00,0x04,0x00,
+        0xA9,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,
+        0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,
+        0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,
+        0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,
+        0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x90
+    };
+    A740_DP_TIMING modes[A740_DP_MAX_MODES];
+    uint32_t cnt;
+
+    /* 1. 4-lane HBR3 (DP cable): DisplayID Block 2 parses real 1080p@240Hz (594MHz, hfp=48 hsw=64),
+     * while 1080p@320Hz (720.03MHz > 675MHz) is cleanly capped out. */
+    cnt = a740_dp_build_supported_modes(kHkcDualEdid, sizeof(kHkcDualEdid),
+                                        DP_LINK_RATE_HBR3, 4U, modes, A740_DP_MAX_MODES);
+    {
+        int has240_did = 0, has320 = 0, has144 = 0;
+        for (uint32_t i = 0; i < cnt; i++) {
+            if (modes[i].h_active == 1920U && modes[i].v_active == 1080U && modes[i].refresh_hz == 240U) {
+                /* Verify native DisplayID Block 2 timing (h_front_porch=48, h_sync_width=64, vsync_pos=0) */
+                if (modes[i].pixel_clk_khz == 594000U && modes[i].h_front_porch == 48U &&
+                    modes[i].h_sync_width == 64U && modes[i].vsync_pos == 0U) {
+                    has240_did = 1;
+                }
+            }
+            if (modes[i].refresh_hz == 320U) has320 = 1;
+            if (modes[i].h_active == 1920U && modes[i].v_active == 1080U && modes[i].refresh_hz == 144U) has144 = 1;
+        }
+        assert(has240_did == 1);
+        assert(has320 == 0);
+        assert(has144 == 1);
+    }
+
+    /* 2. 2-lane HBR3 (HDMI hub, 540MHz max): exposes EDID 144/120/60Hz ONLY — never unverified
+     * synthetic 165/180/200Hz timings that strobe Dual-Mode monitors! */
+    cnt = a740_dp_build_supported_modes(kHkcDualEdid, sizeof(kHkcDualEdid),
+                                        DP_LINK_RATE_HBR3, 2U, modes, A740_DP_MAX_MODES);
+    {
+        int has144 = 0, has165 = 0, has180 = 0, has200 = 0, has240 = 0;
+        for (uint32_t i = 0; i < cnt; i++) {
+            if (modes[i].h_active == 1920U && modes[i].v_active == 1080U) {
+                if (modes[i].refresh_hz == 144U) has144 = 1;
+                if (modes[i].refresh_hz == 165U) has165 = 1;
+                if (modes[i].refresh_hz == 180U) has180 = 1;
+                if (modes[i].refresh_hz == 200U) has200 = 1;
+                if (modes[i].refresh_hz == 240U) has240 = 1;
+            }
+        }
+        assert(has144 == 1);
+        assert(has165 == 0 && has180 == 0 && has200 == 0 && has240 == 0);
+    }
+
+    printf("[PASS] Test 9: 384B DisplayID Block 2 (real 1080p240 on 4-lane, clean 1080p144 cap on 2-lane HDMI)\n");
 }
 
 int main(void)
@@ -922,6 +1366,9 @@ int main(void)
     test_dispcc_dp0_clocks();
     test_dp_sink_training_and_video();
     test_dpu9_intf0_pipeline();
-    printf("=== ALL 6 TEST SUITES PASSED (0 ERRORS) ===\n");
+    test_dp_high_hz_edid_cap();
+    test_hdmi_2lane_modes_and_fallback_phy();
+    test_displayid_block2_dual_mode_edid();
+    printf("=== ALL 9 TEST SUITES PASSED (0 ERRORS) ===\n");
     return 0;
 }

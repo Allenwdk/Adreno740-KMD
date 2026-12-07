@@ -261,6 +261,7 @@
 /* CTA-861 EDID Audio Capability Constants */
 #define A740_DP_SAD_MAX                 8U
 #define A740_DP_EDID_EXT_CTA            0x02U
+#define A740_DP_EDID_EXT_DISPLAYID      0x70U
 #define A740_DP_CTA_BASIC_AUDIO_BIT     0x40U
 #define A740_DP_CTA_TAG_AUDIO           0x01U
 #define A740_DP_CTA_TAG_SPEAKER         0x04U
@@ -307,6 +308,18 @@
 #define PS5169_HPD_PLUG_HIGH        0x04U
 #define PS5169_HPD_PLUG_LOW         0x00U
 
+/* ON Semi / Fairchild FSA4480 Type-C SBU (DP AUX) Switch on i2c_hub_2 (0x00988000) @ 0x42 */
+#define SHENG_FSA4480_I2C_ADDR      0x42U
+#define FSA4480_REG_DEVICE_ID       0x00U
+#define FSA4480_REG_SWITCH_ENABLE   0x04U
+#define FSA4480_REG_SWITCH_SELECT   0x05U
+#define FSA4480_REG_SWITCH_STATUS1  0x07U
+#define FSA4480_ENABLE_DEVICE       0x80U
+#define FSA4480_ENABLE_SBU          0x60U
+#define FSA4480_ENABLE_USB          0x18U
+#define FSA4480_SEL_SBU_REVERSE     0x60U
+#define FSA4480_SEL_USB             0x18U
+
 /* DPCD standard addresses */
 #define DPCD_REV                    0x00000U
 #define DPCD_MAX_LINK_RATE          0x00001U
@@ -314,6 +327,8 @@
 #define DPCD_MAX_DOWNSPREAD         0x00003U
 #define DPCD_EDP_CONFIG_CAP         0x0000DU
 #define DPCD_TRAINING_AUX_RD_INT    0x0000EU
+#define DPCD_EXT_CAP_PRESENT_BIT    0x80U
+#define DPCD_EXT_REV                0x02200U /* DP 1.3/1.4 Extended Receiver Capability Field */
 #define DPCD_LINK_BW_SET            0x00100U
 #define DPCD_LANE_COUNT_SET         0x00101U
 #define DPCD_TRAINING_PATTERN_SET   0x00102U
@@ -398,6 +413,11 @@ typedef struct _A740_DP_ALTMODE_EVENT {
     uint8_t magic;             /* bits [31:24]: 0x5A */
 } A740_DP_ALTMODE_EVENT;
 
+/* SM8550 single-pixel DP interface max pixel clock (1350 MHz VCO / 2 = 675 MHz):
+ * safely supports 4K@60Hz (594 MHz), 1440p@144Hz (580 MHz), and 1080p@240Hz (594 MHz). */
+#define A740_DP_MAX_PIXEL_CLK_KHZ   675000U
+#define A740_DP_MAX_MODES           24U
+
 typedef struct _A740_DP_TIMING {
     uint32_t h_active;
     uint32_t h_blank;
@@ -457,9 +477,11 @@ typedef struct _A740_DP_STATE {
     A740_DP_ORIENTATION orientation;
     A740_DP_PIN_ASSIGN  pin_assign;
     A740_DP_LINK_CAPS   caps;
-    uint8_t  edid[256];
+    uint8_t  edid[512];
     uint32_t edid_len;
     A740_DP_TIMING active_timing;
+    A740_DP_TIMING supported_modes[A740_DP_MAX_MODES];
+    uint32_t supported_mode_count;
     A740_DP_AUDIO_CAPS audio_caps;
     uint8_t  active_link_rate;
     uint8_t  active_lanes;
@@ -487,6 +509,10 @@ int a740_dp_select_link_config(const A740_DP_LINK_CAPS *caps, const A740_DP_TIMI
 void a740_dp_compute_mvid_nvid(uint32_t pixel_clk_khz, uint8_t link_rate_code,
                                uint32_t *out_mvid, uint32_t *out_nvid);
 int a740_dp_parse_edid_preferred(const uint8_t *edid, size_t len, A740_DP_TIMING *out);
+int a740_dp_timing_fits_hw(const A740_DP_TIMING *t, uint8_t link_rate_code, uint8_t lanes);
+uint32_t a740_dp_build_supported_modes(const uint8_t *edid, size_t len,
+                                       uint8_t link_rate_code, uint8_t lanes,
+                                       A740_DP_TIMING *out_modes, uint32_t max_modes);
 int a740_dp_check_cr_done(const uint8_t link_status[6], uint8_t lanes);
 int a740_dp_check_eq_done(const uint8_t link_status[6], uint8_t lanes);
 
@@ -509,12 +535,14 @@ VOID DpStop(VOID);
 BOOLEAN DpIsConnected(VOID);
 BOOLEAN DpGetEdid(PUCHAR OutBuf, ULONG BufLen, PULONG OutLen);
 BOOLEAN DpGetPreferredTiming(A740_DP_TIMING *OutTiming);
+ULONG DpGetSupportedTimings(A740_DP_TIMING *OutModes, ULONG MaxModes);
 const A740_DP_STATE *DpGetState(VOID);
 NTSTATUS DpStartVideoStream(const A740_DP_TIMING *Timing);
 VOID DpStopVideoStream(VOID);
 NTSTATUS DpAudioConfigure(uint32_t sample_rate_hz, uint32_t channels,
                           uint32_t bits, BOOLEAN enable);
 
-/* Hotplug callback exposed by disp.c for dp.c Alt-Mode worker */
+/* Hotplug & safe pre-clock-gate INTF_0 quiesce callbacks exposed by disp.c for dp.c */
 VOID DispNotifyDpHotplug(BOOLEAN Connected);
+VOID DispDpQuiescePipelineBeforeClockGate(VOID);
 #endif

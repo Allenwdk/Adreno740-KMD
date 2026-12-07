@@ -21,6 +21,22 @@ static PPFN_NUMBER g_Gart = NULL;
 static KMUTEX g_GartLock;
 static BOOLEAN g_GartLockInit = FALSE;
 
+static __inline BOOLEAN FenceIsNewer(ULONG Fence, ULONG LastFence)
+{
+    return (BOOLEAN)(Fence != 0u && ((LONG)(Fence - LastFence) > 0));
+}
+
+static BOOLEAN AdvanceFenceRoutine(PVOID Ctx)
+{
+    NOTIFY_CTX *n = (NOTIFY_CTX *)Ctx;
+    ULONG node = (n->NodeOrdinal < A740_NUM_NODES) ? n->NodeOrdinal : 0u;
+
+    if (FenceIsNewer(n->Fence, n->Adapter->LastCompletedFence[node])) {
+        n->Adapter->LastCompletedFence[node] = n->Fence;
+    }
+    return TRUE;
+}
+
 static BOOLEAN NotifyRoutine(PVOID Ctx)
 {
     NOTIFY_CTX *n = (NOTIFY_CTX *)Ctx;
@@ -39,6 +55,11 @@ static BOOLEAN NotifyRoutine(PVOID Ctx)
         return TRUE;
     }
     if (n->Fence != 0u) {
+        if (!FenceIsNewer(n->Fence, n->Adapter->LastCompletedFence[node])) {
+            /* Never report a duplicate or older SubmissionFenceId to dxgmms2
+             * (doing so triggers BugCheck 0x119(1, INVALID_FENCE_ID_REPORTED)). */
+            return FALSE;
+        }
         d.InterruptType = DXGK_INTERRUPT_DMA_COMPLETED;
         d.DmaCompleted.SubmissionFenceId = n->Fence;
         d.DmaCompleted.NodeOrdinal = node;
@@ -50,12 +71,28 @@ static BOOLEAN NotifyRoutine(PVOID Ctx)
     return TRUE;
 }
 
+static VOID AdvanceAbortedFence(A740_ADAPTER *A, ULONG NodeOrdinal, ULONG AbortedFence)
+{
+    NOTIFY_CTX n;
+    BOOLEAN ret = FALSE;
+
+    if (A == NULL || AbortedFence == 0u || A->Dxgk.DxgkCbSynchronizeExecution == NULL) {
+        return;
+    }
+    n.Adapter = A;
+    n.NodeOrdinal = (NodeOrdinal < A740_NUM_NODES) ? NodeOrdinal : 0u;
+    n.Fence = AbortedFence;
+    n.IsPreempt = FALSE;
+    (void)A->Dxgk.DxgkCbSynchronizeExecution(A->Dxgk.DeviceHandle, AdvanceFenceRoutine, &n, 0, &ret);
+}
+
 static VOID CompleteFenceEx(A740_ADAPTER *A, ULONG NodeOrdinal, ULONG Fence, BOOLEAN IsPreempt)
 {
     NOTIFY_CTX n;
     BOOLEAN ret = FALSE;
     NTSTATUS st;
     static volatile LONG errLog = 0;
+    static volatile LONG dupLog = 0;
 
     n.Adapter = A;
     n.NodeOrdinal = (NodeOrdinal < A740_NUM_NODES) ? NodeOrdinal : 0u;
@@ -66,6 +103,11 @@ static VOID CompleteFenceEx(A740_ADAPTER *A, ULONG NodeOrdinal, ULONG Fence, BOO
         InterlockedIncrement(&errLog) <= 10) {
         LogPrint("CompleteFence n=%u f=%u (preempt=%u): SynchronizeExecution -> %08x ret=%u\n",
                  n.NodeOrdinal, Fence, IsPreempt ? 1u : 0u, st, ret);
+    } else if (NT_SUCCESS(st) && !ret && !IsPreempt && Fence != 0u &&
+               KeGetCurrentIrql() == PASSIVE_LEVEL &&
+               InterlockedIncrement(&dupLog) <= 16) {
+        LogPrint("CompleteFence: suppressed non-monotonic fence n=%u f=0x%x last=0x%x\n",
+                 n.NodeOrdinal, Fence, A->LastCompletedFence[n.NodeOrdinal]);
     }
 }
 
@@ -236,6 +278,7 @@ static NTSTATUS TgStopDevice(const PVOID Ctx)
     EngStop();
     HwHaltForCleanup();
     MsmCleanup();
+    TgContigPoolCleanup();
     HwStop();
     if (g_GartLockInit) {
         KeWaitForSingleObject(&g_GartLock, Executive, KernelMode, FALSE, NULL);
@@ -309,6 +352,7 @@ static VOID TgUnload(VOID)
     EngStop();
     HwHaltForCleanup();
     MsmCleanup();
+    TgContigPoolCleanup();
     HwStop();
     KeFlushQueuedDpcs();
     LogClose();
@@ -394,7 +438,7 @@ static NTSTATUS QueryAdapterInfoInner(const A740_ADAPTER *A, const DXGKARG_QUERY
             c->InternalGpuVirtualAddressRangeEnd = 0;
         }
         if ((SIZE_T)Q->OutputDataSize >= FIELD_OFFSET(DXGK_DRIVERCAPS, MiscCaps) + sizeof(c->MiscCaps)) {
-            c->MiscCaps.IndependentVidPnVSyncControl = 0u;
+            c->MiscCaps.IndependentVidPnVSyncControl = 1u;
         }
         return STATUS_SUCCESS;
     }
@@ -1159,6 +1203,7 @@ static NTSTATUS APIENTRY TgDestroyAllocation(const HANDLE hAdapter, const DXGKAR
 static NTSTATUS APIENTRY TgDescribeAllocation(const HANDLE hAdapter, DXGKARG_DESCRIBEALLOCATION *A)
 {
     A740_ALLOCATION *al = (A740_ALLOCATION *)A->hAllocation;
+    static ULONG descLog = 0;
 
     UNREFERENCED_PARAMETER(hAdapter);
     A->Width = al->Desc.width;
@@ -1166,10 +1211,22 @@ static NTSTATUS APIENTRY TgDescribeAllocation(const HANDLE hAdapter, DXGKARG_DES
     A->Format = al->Desc.format != 0 ? (D3DDDIFORMAT)al->Desc.format : D3DDDIFMT_X8R8G8B8;
     A->MultisampleMethod.NumSamples = 0;
     A->MultisampleMethod.NumQualityLevels = 0;
-    A->RefreshRate.Numerator = 120;
-    A->RefreshRate.Denominator = 1;
+    if (al->Desc.reserved[1] != 0u && al->Desc.reserved[2] != 0u) {
+        A->RefreshRate.Numerator = al->Desc.reserved[1];
+        A->RefreshRate.Denominator = al->Desc.reserved[2];
+    } else {
+        UINT hz = DispGetSourceRefreshHz(al->Desc.vidpn);
+        A->RefreshRate.Numerator = hz ? hz : 60u;
+        A->RefreshRate.Denominator = 1u;
+    }
     A->PrivateDriverFormatAttribute = 0;
     A->Rotation = D3DDDI_ROTATION_IDENTITY;
+    if ((al->Desc.flags & TOPAZGPU_ALLOC_F_PRIMARY) != 0u && ++descLog <= 20u) {
+        LogPrint("DescribeAllocation src=%u %ux%u fmt=%u hz=%u/%u kind=%u fl=0x%x\n",
+                 al->Desc.vidpn, A->Width, A->Height, (ULONG)A->Format,
+                 A->RefreshRate.Numerator, A->RefreshRate.Denominator,
+                 al->Desc.kind, A->Flags.Value);
+    }
     return STATUS_SUCCESS;
 }
 
@@ -1435,6 +1492,7 @@ static NTSTATUS APIENTRY TgPreemptCommand(const HANDLE hAdapter, const DXGKARG_P
     ULONG node = (A->NodeOrdinal < A740_NUM_NODES) ? A->NodeOrdinal : 0u;
 
     if (!NT_SUCCESS(EngPreemptNode(node, A->PreemptionFenceId))) {
+        EngPurgeNode(node);
         PreemptFence(a, node, A->PreemptionFenceId);
     }
     return STATUS_SUCCESS;
@@ -1824,9 +1882,15 @@ static NTSTATUS APIENTRY TgSubmitCommandVirtual(const HANDLE hAdapter, const DXG
 
 static NTSTATUS APIENTRY TgResetFromTimeout(const HANDLE hAdapter)
 {
-    UNREFERENCED_PARAMETER(hAdapter);
+    A740_ADAPTER *a = (A740_ADAPTER *)hAdapter;
     LogPrint("TDR: ResetFromTimeout invoked (wedged=%u done=%u last=%u)\n",
              HwWedged() ? 1u : 0u, HwCompletedFence(), HwLastSubmittedFence());
+    EngPurgeNode(A740_NUM_NODES);
+    if (a != NULL) {
+        for (ULONG node = 0; node < A740_NUM_NODES; node++) {
+            AdvanceAbortedFence(a, node, a->LastSubmittedFence[node]);
+        }
+    }
     if (HwReady() || HwWedged()) {
         (void)HwRecover();
     }
@@ -1968,8 +2032,9 @@ static NTSTATUS APIENTRY TgControlInterrupt3(const HANDLE hAdapter, const DXGKAR
                  (ULONG)A->InterruptType, (ULONG)A->CrtcVsyncState, (ULONG)A->VidPnSourceId);
     }
     if (A->InterruptType == DXGK_INTERRUPT_CRTC_VSYNC ||
-        A->InterruptType == DXGK_INTERRUPT_CRTC_VSYNC_WITH_MULTIPLANE_OVERLAY) {
-        DispVsyncEnable(A->CrtcVsyncState == DXGK_VSYNC_ENABLE);
+        A->InterruptType == DXGK_INTERRUPT_CRTC_VSYNC_WITH_MULTIPLANE_OVERLAY ||
+        A->InterruptType == DXGK_INTERRUPT_CRTC_VSYNC_WITH_MULTIPLANE_OVERLAY2) {
+        DispVsyncEnableSource(A->VidPnSourceId, A->CrtcVsyncState == DXGK_VSYNC_ENABLE);
     }
     return STATUS_SUCCESS;
 }
@@ -2027,12 +2092,16 @@ static NTSTATUS APIENTRY TgResetEngine(const HANDLE hAdapter, DXGKARG_RESETENGIN
 {
     A740_ADAPTER *a = (A740_ADAPTER *)hAdapter;
     ULONG node = (A != NULL && A->NodeOrdinal < A740_NUM_NODES) ? A->NodeOrdinal : 0u;
-    LogPrint("TDR: ResetEngine node=%u wedged=%u done=%u\n", node, HwWedged() ? 1u : 0u, HwCompletedFence());
+    ULONG aborted = (a != NULL) ? a->LastSubmittedFence[node] : 0u;
+    LogPrint("TDR: ResetEngine node=%u wedged=%u done=%u aborted=0x%x\n",
+             node, HwWedged() ? 1u : 0u, HwCompletedFence(), aborted);
+    EngPurgeNode(node);
+    AdvanceAbortedFence(a, node, aborted);
     if (HwWedged() && KeGetCurrentIrql() == PASSIVE_LEVEL) {
         (void)HwRecover();
     }
     if (A != NULL) {
-        A->LastAbortedFenceId = (a != NULL) ? a->LastSubmittedFence[node] : 0u;
+        A->LastAbortedFenceId = aborted;
     }
     LogFlush();
     return STATUS_SUCCESS;
@@ -2167,17 +2236,13 @@ static NTSTATUS APIENTRY TgIsSupportedVidPn(const HANDLE hAdapter, DXGKARG_ISSUP
 static NTSTATUS APIENTRY TgRecommendFunctionalVidPn(const HANDLE hAdapter,
                                                     const DXGKARG_RECOMMENDFUNCTIONALVIDPN *const A)
 {
-    UNREFERENCED_PARAMETER(hAdapter);
-    UNREFERENCED_PARAMETER(A);
-    return STATUS_GRAPHICS_NO_RECOMMENDED_FUNCTIONAL_VIDPN;
+    return DispRecommendFunctionalVidPn(&((A740_ADAPTER *)hAdapter)->Dxgk, A);
 }
 
 static NTSTATUS APIENTRY TgRecommendVidPnTopology(const HANDLE hAdapter,
                                                   const DXGKARG_RECOMMENDVIDPNTOPOLOGY *const A)
 {
-    UNREFERENCED_PARAMETER(hAdapter);
-    UNREFERENCED_PARAMETER(A);
-    return STATUS_GRAPHICS_NO_RECOMMENDED_VIDPN_TOPOLOGY;
+    return DispRecommendVidPnTopology(&((A740_ADAPTER *)hAdapter)->Dxgk, A);
 }
 
 static NTSTATUS APIENTRY TgRecommendMonitorModes(const HANDLE hAdapter,
@@ -2298,6 +2363,9 @@ static NTSTATUS APIENTRY TgQueryVidPnHWCapability(const HANDLE hAdapter, DXGKARG
 {
     UNREFERENCED_PARAMETER(hAdapter);
     RtlZeroMemory(&A->VidPnHWCaps, sizeof(A->VidPnHWCaps));
+    A->VidPnHWCaps.DriverRotation = 1u;
+    A->VidPnHWCaps.DriverScaling  = 1u;
+    A->VidPnHWCaps.DriverCloning  = 1u;
     return STATUS_SUCCESS;
 }
 
@@ -2409,9 +2477,9 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
     d.DxgkDdiCollectDbgInfo = TgCollectDbgInfo;
     d.DxgkDdiQueryCurrentFence = TgQueryCurrentFence;
     d.DxgkDdiControlInterrupt = TgControlInterrupt;
+    /* WDDM 2.7 IndependentVidPnVSyncControl=1 -> expose ControlInterrupt3 alongside ControlInterrupt2 */
     d.DxgkDdiControlInterrupt2 = TgControlInterrupt2;
-    /* IndependentVidPnVSyncControl=0 -> opt out of ControlInterrupt3 per WDDM 2.7 spec so OS uses ControlInterrupt2 cleanly */
-    d.DxgkDdiControlInterrupt3 = NULL;
+    d.DxgkDdiControlInterrupt3 = TgControlInterrupt3;
     d.DxgkDdiValidateSubmitCommand = TgValidateSubmitCommand;
     d.DxgkDdiGetNodeMetadata = TgGetNodeMetadata;
     d.DxgkDdiCancelCommand = TgCancelCommand;
