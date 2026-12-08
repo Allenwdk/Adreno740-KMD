@@ -128,10 +128,33 @@ static void test_three_stage_flip_protocol(void) {
     printf("[PASS] test_three_stage_flip_protocol\n");
 }
 
+static void test_target_aware_flip_wait_abort(void) {
+    /* 1. Second-screen-only (Target 0 blanked, DP active & visible):
+     *    Target 1 (DP) MUST NOT abort; Target 0 (internal panel) MUST abort! */
+    assert(a740_disp_flip_wait_aborted(1, 1, 1, 1, 1) == 0);
+    assert(a740_disp_flip_wait_aborted(1, 0, 1, 1, 1) == 1);
+
+    /* 2. Extended / Clone (both active): neither aborts */
+    assert(a740_disp_flip_wait_aborted(1, 0, 0, 1, 1) == 0);
+    assert(a740_disp_flip_wait_aborted(1, 1, 0, 1, 1) == 0);
+
+    /* 3. DP inactive or blanked -> DP target aborts; Target 0 still runs */
+    assert(a740_disp_flip_wait_aborted(1, 1, 0, 0, 1) == 1);
+    assert(a740_disp_flip_wait_aborted(1, 1, 0, 1, 0) == 1);
+    assert(a740_disp_flip_wait_aborted(1, 0, 0, 0, 0) == 0);
+
+    /* 4. Display stopped -> both abort */
+    assert(a740_disp_flip_wait_aborted(0, 0, 0, 1, 1) == 1);
+    assert(a740_disp_flip_wait_aborted(0, 1, 0, 1, 1) == 1);
+
+    printf("[PASS] test_target_aware_flip_wait_abort\n");
+}
+
 int main(void) {
     test_dpu_latch_confirmation();
     test_mpo3_single_plane_validation();
     test_three_stage_flip_protocol();
-    printf("ALL 3 disp_flip_sync HOST SUITES PASSED!\n");
+    test_target_aware_flip_wait_abort();
+    printf("ALL 4 disp_flip_sync HOST SUITES PASSED!\n");
     return 0;
 }
