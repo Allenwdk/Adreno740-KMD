@@ -1091,6 +1091,8 @@ static NTSTATUS APIENTRY TgCreateContext(const HANDLE hDevice, DXGKARG_CREATECON
     c->Device = dev;
     c->Process = (dev != NULL) ? dev->Process : NULL;
     c->NodeOrdinal = A->NodeOrdinal;
+    c->OwnerPid = c->Process != NULL ? c->Process->OwnerPid :
+        (ULONG)(ULONG_PTR)PsGetProcessId(PsGetCurrentProcess());
     c->VirtualAddressing = (BOOLEAN)(A->Flags.VirtualAddressing != 0u);
     A->hContext = c;
     RtlZeroMemory(&A->ContextInfo, sizeof(A->ContextInfo));
@@ -1618,12 +1620,32 @@ static NTSTATUS APIENTRY TgCloseAllocation(const HANDLE hDevice, const DXGKARG_C
 
 static NTSTATUS APIENTRY TgRender(const HANDLE hContext, DXGKARG_RENDER *A)
 {
-    UNREFERENCED_PARAMETER(hContext);
+    A740_CONTEXT *ctx = (A740_CONTEXT *)hContext;
     if (A == NULL) {
         return STATUS_INVALID_PARAMETER;
     }
     if (A->pDmaBuffer == NULL || A->DmaSize < A->CommandLength) {
         return STATUS_GRAPHICS_INSUFFICIENT_DMA_BUFFER;
+    }
+    if (ctx != NULL && ctx->NodeOrdinal == A740_NODE_3D && ctx->OwnerPid != 0u &&
+        A->pCommand != NULL && A->CommandLength == 8u &&
+        A->pDmaBufferPrivateData != NULL &&
+        A->DmaBufferPrivateDataSize >= sizeof(A740_CMD)) {
+        ULONG magic = 0u;
+        __try {
+            ProbeForRead((PVOID)A->pCommand, 8u, 4u);
+            magic = ((const ULONG *)A->pCommand)[0];
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            magic = 0u;
+        }
+        if (magic == A740_TELEM_MAGIC) {
+            A740_CMD *tc = (A740_CMD *)A->pDmaBufferPrivateData;
+            RtlZeroMemory(tc, sizeof(*tc));
+            tc->Op = A740_CMD_TELEM;
+            tc->Color = ctx->OwnerPid;
+            tc->NumRects = (ctx->Process != NULL && ctx->Process->IsCritical) ? 1u : 0u;
+            A->pDmaBufferPrivateData = tc + 1;
+        }
     }
     A->pDmaBuffer = (PUCHAR)A->pDmaBuffer + A->CommandLength;
     return STATUS_SUCCESS;
@@ -1736,6 +1758,8 @@ static NTSTATUS APIENTRY TgSubmitCommand(const HANDLE hAdapter, const DXGKARG_SU
     A740_ADAPTER *a = (A740_ADAPTER *)hAdapter;
     const UCHAR *cmds = NULL;
     ULONG bytes = 0;
+    ULONG ownerPid = 0u;
+    BOOLEAN isCrit = FALSE;
     BOOLEAN isPaging = (BOOLEAN)(A->Flags.Paging || A->Flags.ContextSwitch ||
                                  A->Flags.NullRendering || A->Flags.Flip);
 
@@ -1745,13 +1769,23 @@ static NTSTATUS APIENTRY TgSubmitCommand(const HANDLE hAdapter, const DXGKARG_SU
         A->DmaBufferPrivateDataSubmissionEndOffset <= A->DmaBufferPrivateDataSize) {
         cmds = (const UCHAR *)A->pDmaBufferPrivateData + A->DmaBufferPrivateDataSubmissionStartOffset;
         bytes = A->DmaBufferPrivateDataSubmissionEndOffset - A->DmaBufferPrivateDataSubmissionStartOffset;
+        if (!isPaging && A->NodeOrdinal == A740_NODE_3D && bytes == sizeof(A740_CMD)) {
+            A740_CMD tc;
+            RtlCopyMemory(&tc, cmds, sizeof(tc));
+            if (tc.Op == A740_CMD_TELEM && tc.Color != 0u) {
+                ownerPid = tc.Color;
+                isCrit = tc.NumRects != 0u;
+                cmds = NULL;
+                bytes = 0u;
+            }
+        }
     }
     ULONG prio = (A->Flags.Paging || A->Flags.ContextSwitch || A->Flags.Flip) ? 0u : 2u;
     ULONG node = (A->NodeOrdinal < A740_NUM_NODES) ? A->NodeOrdinal : 0u;
     if (A->SubmissionFenceId != 0u) {
         a->LastSubmittedFence[node] = A->SubmissionFenceId;
     }
-    if (!NT_SUCCESS(EngSubmitNodePrio(node, cmds, bytes, A->SubmissionFenceId, isPaging, prio))) {
+    if (!NT_SUCCESS(EngSubmitNodePrioEx(node, cmds, bytes, A->SubmissionFenceId, isPaging, prio, ownerPid, isCrit))) {
         CompleteFence(a, node, A->SubmissionFenceId);
     }
     return STATUS_SUCCESS;
@@ -1989,6 +2023,7 @@ static NTSTATUS APIENTRY TgCreateProcess(const HANDLE hAdapter, DXGKARG_CREATEPR
     p->Flags = A->Flags.Value;
     p->Asid = asid;
     p->CtxSeqno = HwNextCtxSeqno();
+    p->OwnerPid = (ULONG)(ULONG_PTR)PsGetProcessId(PsGetCurrentProcess());
     p->As = (asid != 0u) ? HwAsCreate(asid, p->CtxSeqno) : NULL;
     p->Ttbr0Pa = (p->As != NULL) ? HwAsTtbr0Pa(p->As) : 0ULL;
     p->IsCritical = (BOOLEAN)(((A->Flags.Value & 0x3u) != 0u) || DetectCriticalProcess());
@@ -2013,9 +2048,8 @@ static NTSTATUS APIENTRY TgDestroyProcess(const HANDLE hAdapter, const HANDLE hK
     if (p != NULL) {
         if (p->As != NULL) {
             HwAsRelease(p->As);
-            p->As = NULL;
-        }
-        if (p->Asid != 0u) {
+            p->As = NULL; /* The address space owns the ASID through retirement. */
+        } else if (p->Asid != 0u) {
             HwAsidFree(p->Asid);
         }
         ExFreePoolWithTag(p, A740_POOL_TAG);
@@ -2390,8 +2424,10 @@ static NTSTATUS APIENTRY TgCalibrateGpuClock(const HANDLE hAdapter, UINT32 NodeO
         return STATUS_INVALID_PARAMETER;
     }
     cpu = KeQueryPerformanceCounter(&freq);
-    Clock->GpuFrequency = HwReady() ? 19200000ULL : (ULONGLONG)(freq.QuadPart > 0 ? freq.QuadPart : 19200000LL);
-    Clock->GpuClockCounter = HwReady() ? HwTimestamp() : (ULONGLONG)cpu.QuadPart;
+    ULONGLONG gpuTime;
+    BOOLEAN gpuClock = HwReadGpuTimestamp(&gpuTime);
+    Clock->GpuFrequency = gpuClock ? 19200000ULL : (ULONGLONG)(freq.QuadPart > 0 ? freq.QuadPart : 19200000LL);
+    Clock->GpuClockCounter = gpuClock ? gpuTime : (ULONGLONG)cpu.QuadPart;
     Clock->CpuClockCounter = (ULONGLONG)cpu.QuadPart;
     return STATUS_SUCCESS;
 }
@@ -2674,6 +2710,29 @@ static VOID TgSystemDisplayWrite(PVOID Ctx, PVOID Src, UINT W, UINT H, UINT Stri
     DispSystemWrite(Src, W, H, Stride, X, Y);
 }
 
+#ifdef ADRENO_TARGET_UKE
+static BOOLEAN QueryServiceDword(HANDLE Key, PCWSTR Name, PULONG Value)
+{
+    union {
+        KEY_VALUE_PARTIAL_INFORMATION Info;
+        UCHAR Bytes[64];
+    } query;
+    const ULONG dataOffset = FIELD_OFFSET(KEY_VALUE_PARTIAL_INFORMATION, Data);
+    UNICODE_STRING name;
+    ULONG retLen = 0u;
+
+    RtlInitUnicodeString(&name, Name);
+    if (!NT_SUCCESS(ZwQueryValueKey(Key, &name, KeyValuePartialInformation,
+                                    query.Bytes, sizeof(query.Bytes), &retLen)) ||
+        retLen < dataOffset + sizeof(*Value) || retLen > sizeof(query.Bytes) ||
+        query.Info.Type != REG_DWORD || query.Info.DataLength != sizeof(*Value)) {
+        return FALSE;
+    }
+    RtlCopyMemory(Value, query.Bytes + dataOffset, sizeof(*Value));
+    return TRUE;
+}
+#endif
+
 DRIVER_INITIALIZE DriverEntry;
 
 NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
@@ -2689,64 +2748,37 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
     }
     LogPrint("==== Adreno 732 (SM7675 / uke) WDDM 2.7 KMD (SharkyWoA Base) ====\n");
     if (RegistryPath != NULL && RegistryPath->Buffer != NULL) {
-        UNICODE_STRING subName, valName;
+        UNICODE_STRING subName;
         OBJECT_ATTRIBUTES oaSvc, oaParam;
         HANDLE hSvc = NULL, hParam = NULL;
-        UCHAR qBuf[64];
-        ULONG retLen = 0u;
         InitializeObjectAttributes(&oaSvc, RegistryPath, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, NULL, NULL);
-        if (NT_SUCCESS(ZwOpenKey(&hSvc, KEY_READ, &oaSvc)) && hSvc != NULL) {
+        if (NT_SUCCESS(ZwOpenKey(&hSvc, KEY_QUERY_VALUE, &oaSvc)) && hSvc != NULL) {
             RtlInitUnicodeString(&subName, L"Parameters");
             InitializeObjectAttributes(&oaParam, &subName, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, hSvc, NULL);
-            if (NT_SUCCESS(ZwOpenKey(&hParam, KEY_READ | KEY_SET_VALUE, &oaParam)) && hParam != NULL) {
-                RtlInitUnicodeString(&valName, L"DisableHw3D");
-                RtlZeroMemory(qBuf, sizeof(qBuf));
-                if (NT_SUCCESS(ZwQueryValueKey(hParam, &valName, KeyValuePartialInformation, qBuf, sizeof(qBuf), &retLen))) {
-                    const KEY_VALUE_PARTIAL_INFORMATION *kv = (const KEY_VALUE_PARTIAL_INFORMATION *)qBuf;
-                    if (kv->Type == REG_DWORD && kv->DataLength >= sizeof(ULONG)) {
-                        ULONG v = *(const ULONG *)kv->Data;
-                        HwSetDisableHw3D(v != 0u);
-                        LogPrint("DriverEntry: Parameters\\DisableHw3D=%u\n", v);
-                    }
+            st = ZwOpenKey(&hParam, KEY_QUERY_VALUE | KEY_SET_VALUE, &oaParam);
+            BOOLEAN canSet = NT_SUCCESS(st);
+            if (!canSet) {
+                st = ZwOpenKey(&hParam, KEY_QUERY_VALUE, &oaParam);
+            }
+            if (NT_SUCCESS(st) && hParam != NULL) {
+                ULONG disable, tryOnce;
+                ULONG skip1 = 0u, skip2 = 0u;
+                if (QueryServiceDword(hParam, L"DisableHw3D", &disable)) {
+                    HwSetDisableHw3D(disable != 0u);
+                    LogPrint("DriverEntry: Parameters\\DisableHw3D=%u\n", disable);
                 }
-                RtlInitUnicodeString(&valName, L"TryHw3DOnce");
-                RtlZeroMemory(qBuf, sizeof(qBuf));
-                if (NT_SUCCESS(ZwQueryValueKey(hParam, &valName, KeyValuePartialInformation, qBuf, sizeof(qBuf), &retLen))) {
-                    const KEY_VALUE_PARTIAL_INFORMATION *kv = (const KEY_VALUE_PARTIAL_INFORMATION *)qBuf;
-                    if (kv->Type == REG_DWORD && kv->DataLength >= sizeof(ULONG)) {
-                        ULONG t = *(const ULONG *)kv->Data;
-                        if (t != 0u) {
-                            ULONG zero = 0u;
-                            (void)ZwSetValueKey(hParam, &valName, 0u, REG_DWORD, &zero, sizeof(zero));
-                            (void)ZwFlushKey(hParam);
-                            HwSetDisableHw3D(FALSE);
-                            LogPrint("DriverEntry: TryHw3DOnce consumed -> Hw3D enabled for this load\n");
-                        }
-                    }
+                if (canSet && QueryServiceDword(hParam, L"TryHw3DOnce", &tryOnce) && tryOnce != 0u) {
+                    UNICODE_STRING valName;
+                    ULONG zero = 0u;
+                    RtlInitUnicodeString(&valName, L"TryHw3DOnce");
+                    (void)ZwSetValueKey(hParam, &valName, 0u, REG_DWORD, &zero, sizeof(zero));
+                    (void)ZwFlushKey(hParam);
+                    HwSetDisableHw3D(FALSE);
+                    LogPrint("DriverEntry: TryHw3DOnce consumed -> Hw3D enabled for this load\n");
                 }
-                {
-                    ULONG skip1 = 0u, skip2 = 0u;
-                    RtlInitUnicodeString(&valName, L"SmcSkipFid");
-                    RtlZeroMemory(qBuf, sizeof(qBuf));
-                    if (NT_SUCCESS(ZwQueryValueKey(hParam, &valName, KeyValuePartialInformation, qBuf, sizeof(qBuf), &retLen))) {
-                        const KEY_VALUE_PARTIAL_INFORMATION *kv = (const KEY_VALUE_PARTIAL_INFORMATION *)qBuf;
-                        if (kv->Type == REG_DWORD && kv->DataLength >= sizeof(ULONG)) {
-                            skip1 = *(const ULONG *)kv->Data;
-                        }
-                    }
-                    RtlInitUnicodeString(&valName, L"SmcSkipFid2");
-                    RtlZeroMemory(qBuf, sizeof(qBuf));
-                    if (NT_SUCCESS(ZwQueryValueKey(hParam, &valName, KeyValuePartialInformation, qBuf, sizeof(qBuf), &retLen))) {
-                        const KEY_VALUE_PARTIAL_INFORMATION *kv = (const KEY_VALUE_PARTIAL_INFORMATION *)qBuf;
-                        if (kv->Type == REG_DWORD && kv->DataLength >= sizeof(ULONG)) {
-                            skip2 = *(const ULONG *)kv->Data;
-                        }
-                    }
-                    if (skip1 != 0u || skip2 != 0u) {
-                        HwSetSmcSkip(skip1, skip2);
-                        LogPrint("DriverEntry: Parameters\\SmcSkipFid=0x%08x SmcSkipFid2=0x%08x\n", skip1, skip2);
-                    }
-                }
+                (void)QueryServiceDword(hParam, L"SmcSkipFid", &skip1);
+                (void)QueryServiceDword(hParam, L"SmcSkipFid2", &skip2);
+                HwSetSmcSkip(skip1, skip2);
                 ZwClose(hParam);
             }
             ZwClose(hSvc);

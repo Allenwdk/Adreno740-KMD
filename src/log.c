@@ -153,33 +153,31 @@ VOID LogOpen(VOID)
 
     g_RingBuf = (PUCHAR)ExAllocatePool2(POOL_FLAG_NON_PAGED, A740_LOG_RING_BYTES, A740_POOL_TAG);
 #ifdef ADRENO_TARGET_UKE
-    {
-        HANDLE hOld = NULL;
-        RtlInitUnicodeString(&name, L"\\??\\C:\\Users\\Public\\adreno732.log");
-        InitializeObjectAttributes(&oa, &name, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, NULL, NULL);
-        if (NT_SUCCESS(ZwCreateFile(&hOld, DELETE | SYNCHRONIZE, &oa, &iosb, NULL,
-                                    FILE_ATTRIBUTE_NORMAL,
-                                    FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                                    FILE_OPEN,
-                                    FILE_SYNCHRONOUS_IO_NONALERT | FILE_NON_DIRECTORY_FILE,
-                                    NULL, 0))) {
-            static const WCHAR kPrev[] = L"\\??\\C:\\Users\\Public\\adreno732_prev.log";
-            UCHAR renBuf[sizeof(FILE_RENAME_INFORMATION) + sizeof(kPrev)];
-            PFILE_RENAME_INFORMATION ren = (PFILE_RENAME_INFORMATION)renBuf;
-            RtlZeroMemory(renBuf, sizeof(renBuf));
-            ren->ReplaceIfExists = TRUE;
-            ren->RootDirectory = NULL;
-            ren->FileNameLength = (ULONG)(sizeof(kPrev) - sizeof(WCHAR));
-            RtlCopyMemory(ren->FileName, kPrev, ren->FileNameLength);
-            (void)ZwSetInformationFile(hOld, &iosb, ren, sizeof(FILE_RENAME_INFORMATION) + ren->FileNameLength, FileRenameInformation);
-            ZwClose(hOld);
-        }
-    }
-    RtlInitUnicodeString(&name, L"\\??\\C:\\Users\\Public\\adreno732.log");
+    static const WCHAR current[] = L"\\??\\C:\\Users\\Public\\adreno732.log";
+    static const WCHAR previous[] = L"\\??\\C:\\Users\\Public\\adreno732_prev.log";
 #else
-    RtlInitUnicodeString(&name, L"\\??\\C:\\Users\\Public\\adreno740.log");
+    static const WCHAR current[] = L"\\??\\C:\\Users\\Public\\adreno740.log";
+    static const WCHAR previous[] = L"\\??\\C:\\Users\\Public\\adreno740.prev.log";
 #endif
+    DECLSPEC_ALIGN(8) UCHAR renameBuffer[FIELD_OFFSET(FILE_RENAME_INFORMATION, FileName) + sizeof(previous)];
+    HANDLE oldFile = NULL;
+    RtlInitUnicodeString(&name, current);
     InitializeObjectAttributes(&oa, &name, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, NULL, NULL);
+    NTSTATUS rotation = ZwCreateFile(&oldFile, DELETE | SYNCHRONIZE, &oa, &iosb, NULL,
+                                    FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                    FILE_OPEN, FILE_SYNCHRONOUS_IO_NONALERT | FILE_NON_DIRECTORY_FILE, NULL, 0);
+    if (NT_SUCCESS(rotation)) {
+        PFILE_RENAME_INFORMATION rename = (PFILE_RENAME_INFORMATION)renameBuffer;
+        RtlZeroMemory(renameBuffer, sizeof(renameBuffer));
+        rename->ReplaceIfExists = TRUE;
+        rename->FileNameLength = (ULONG)(sizeof(previous) - sizeof(WCHAR));
+        RtlCopyMemory(rename->FileName, previous, rename->FileNameLength);
+        (void)ZwSetInformationFile(oldFile, &iosb, rename,
+                                   FIELD_OFFSET(FILE_RENAME_INFORMATION, FileName) + rename->FileNameLength,
+                                   FileRenameInformation);
+        ZwClose(oldFile);
+    }
+    /* If rotation fails, preserve the existing file and append if possible. */
     /* Background LogWriterThread performs all ZwWriteFile calls off the GPU hot path,
      * so FILE_WRITE_THROUGH adds zero submit/DPC latency while ensuring logs survive hard resets. */
     if (!NT_SUCCESS(ZwCreateFile(&g_File,
@@ -187,10 +185,18 @@ VOID LogOpen(VOID)
                                  &oa, &iosb, NULL,
                                  FILE_ATTRIBUTE_NORMAL,
                                  FILE_SHARE_READ | FILE_SHARE_WRITE,
-                                 FILE_OVERWRITE_IF,
+                                 FILE_OPEN_IF,
                                  FILE_SYNCHRONOUS_IO_NONALERT | FILE_NON_DIRECTORY_FILE | FILE_WRITE_THROUGH,
                                  NULL, 0))) {
         g_File = NULL;
+    } else if (iosb.Information == FILE_OPENED) {
+        FILE_STANDARD_INFORMATION info;
+        if (NT_SUCCESS(ZwQueryInformationFile(g_File, &iosb, &info, sizeof(info), FileStandardInformation))) {
+            g_LogBytes = (ULONGLONG)info.EndOfFile.QuadPart;
+        } else {
+            ZwClose(g_File);
+            g_File = NULL;
+        }
     }
 
     g_LogInit = TRUE;

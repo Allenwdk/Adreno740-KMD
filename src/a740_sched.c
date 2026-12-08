@@ -850,9 +850,9 @@ void A740GpuThermalReset(A740_GPU_THERMAL_STATE *st)
 }
 
 /* Smooth SM8550 GPU thermal governor (upstream sm8550.dtsi trip0=85C passive, trip1=90C hot):
- *  - Rate-limited to A740_THERMAL_PASSIVE_POLL_MS (100 ms) so GPU wake-boost events cannot
+ *  - Rate-limited to A740_THERMAL_PASSIVE_POLL_MS (250 ms) so GPU wake-boost events cannot
  *    advance cooling state faster than real die thermal inertia.
- *  - Operates on aggregated peak across gpuss-0..7 with a +-0.5C trend deadband so +-0.1C
+ *  - Operates on aggregated peak across gpuss-0..7 with a +-1.0C trend deadband so +-0.1C
  *    TSENS2 ADC quantization noise cannot 1-way ratchet cooling straight to 220 MHz at 86C.
  *  - Below trip1 (85C..90C): steps gently up to cool=4 (401 MHz) only when genuinely rising,
  *    holding equilibrium OPP when flat, and stepping cleanly back down below 83C.
@@ -891,13 +891,18 @@ int A740GpuThermalStep(A740_GPU_THERMAL_STATE *st, int32_t peak_mc,
     }
 
     if (!st->trip1_active) {
-        if (peak_mc >= A740_GPU_TRIP1_MC) st->trip1_active = 1u;
+        if (peak_mc >= A740_GPU_TRIP1_MC) {
+            st->trip1_active = 1u;
+            if (st->cool_state < A740_GPU_MAX_COOL_STATE) st->cool_state++;
+            st->last_step_ms = now_ms;
+            st->prev_peak_mc = peak_mc;
+        }
     } else if (peak_mc < (A740_GPU_TRIP1_MC - A740_GPU_TRIP_HYST_MC)) {
         st->trip1_active = 0u;
     }
 
-    if (now_ms >= st->last_step_ms &&
-        (now_ms - st->last_step_ms) < (uint64_t)A740_THERMAL_PASSIVE_POLL_MS) {
+    uint32_t period = st->trip1_active ? A740_THERMAL_HOT_POLL_MS : A740_THERMAL_PASSIVE_POLL_MS;
+    if (now_ms >= st->last_step_ms && now_ms - st->last_step_ms < period) {
         if (out_cool_state) *out_cool_state = st->cool_state;
         return (st->trip0_active || st->cool_state > 0u) ? 1 : 0;
     }
@@ -909,11 +914,7 @@ int A740GpuThermalStep(A740_GPU_THERMAL_STATE *st, int32_t peak_mc,
     uint32_t c = st->cool_state;
     if (st->trip1_active) {
         /* >= 90C hot trip: full safety throttling down to 220 MHz even if flat */
-        if (delta_mc >= -A740_GPU_TREND_DEADBAND_MC) {
-            if (c < A740_GPU_MAX_COOL_STATE) c++;
-        } else {
-            if (c > 1u) c--;
-        }
+        if (c < A740_GPU_MAX_COOL_STATE) c++;
     } else if (st->trip0_active) {
         /* 85C..90C passive trip: hold equilibrium OPP when flat, step gently when rising */
         if (c == 0u) {
@@ -934,4 +935,109 @@ int A740GpuThermalStep(A740_GPU_THERMAL_STATE *st, int32_t peak_mc,
     st->cool_state = c;
     if (out_cool_state) *out_cool_state = c;
     return (st->trip0_active || st->cool_state > 0u) ? 1 : 0;
+}
+
+int A740PreemptCanSwitchCurRing(int need_progress,
+                                uint32_t entry_rptr,
+                                uint32_t entry_done,
+                                uint32_t cur_rptr,
+                                uint32_t cur_wptr,
+                                uint32_t cur_done,
+                                uint32_t min_dwords,
+                                uint32_t ring_mask)
+{
+    uint32_t cur_r, cur_w, advanced;
+
+    if (!need_progress) {
+        return 1;
+    }
+    if (cur_done != entry_done) {
+        return 1;
+    }
+    cur_r = cur_rptr & ring_mask;
+    cur_w = cur_wptr & ring_mask;
+    if (cur_r == cur_w) {
+        return 1;
+    }
+    advanced = (cur_r - (entry_rptr & ring_mask)) & ring_mask;
+    return (advanced >= min_dwords) ? 1 : 0;
+}
+
+int A740PreemptIsBvYieldHazard(const volatile uint32_t *ring_dw,
+                               uint32_t br_rptr,
+                               uint32_t bv_rptr,
+                               uint32_t hw_wptr,
+                               uint32_t ring_mask)
+{
+    uint32_t br, bv, wp, yield_hdr;
+    uint32_t bv_ahead, rem, scan, i;
+
+    if (!ring_dw || ring_mask == 0u) {
+        return 0;
+    }
+    br = br_rptr & ring_mask;
+    bv = bv_rptr & ring_mask;
+    wp = hw_wptr & ring_mask;
+    yield_hdr = A740Pm4Type7(A740_CP_CONTEXT_SWITCH_YIELD, 4u);
+
+    if (br == wp) {
+        /* BR is parked at hw_wptr; ensure BV has also caught up to hw_wptr if active. */
+        if (bv != wp && bv != 0u && ((wp - bv) & ring_mask) <= 64u) {
+            return 1;
+        }
+        return 0;
+    }
+
+    /* 1. BV has already stepped ahead of BR across a CP_CONTEXT_SWITCH_YIELD packet:
+     *    triggering STOP=1 now lets BR yield & swap CP_RB_BASE while BV fetches from the
+     *    new ring at the old offset (CP_OPCODE_ERROR_BV 0x2000). */
+    bv_ahead = (bv - br) & ring_mask;
+    if (bv_ahead > 0u && bv_ahead <= 64u) {
+        for (i = 0u; i < bv_ahead; i++) {
+            if (ring_dw[(br + i) & ring_mask] == yield_hdr) {
+                return 1;
+            }
+        }
+    }
+
+    /* 2. BR is within 24 dwords approaching a NON-TERMINAL CP_CONTEXT_SWITCH_YIELD
+     *    (another submit is already flushed past yield_end != hw_wptr), where an async
+     *    STOP=1 can land right between BV and BR crossing YIELD. */
+    rem = (wp - br) & ring_mask;
+    scan = (rem < 24u) ? rem : 24u;
+    for (i = 0u; i < scan; i++) {
+        if (ring_dw[(br + i) & ring_mask] == yield_hdr) {
+            uint32_t yield_end = (br + i + 5u) & ring_mask;
+            if (yield_end != wp) {
+                return 1;
+            }
+        }
+    }
+
+    /* 3. BR just exited CP_CONTEXT_SWITCH_YIELD into the first 2 dwords of the next submit's
+     *    CP_THREAD_CONTROL(SYNC|BR) header (e.g. br == yield_end while wp > br). */
+    for (i = 5u; i <= 7u; i++) {
+        if (ring_dw[(br - i) & ring_mask] == yield_hdr) {
+            return 1;
+        }
+    }
+
+    return 0;
+}
+
+uint32_t A740DcvsApplyDownscaleHold(uint32_t current, uint32_t requested,
+                                    uint32_t ceiling, uint64_t since_submit_ms,
+                                    uint32_t *down_streak)
+{
+    if (since_submit_ms < A740_DCVS_ACTIVE_FLOOR_MS && requested < A740_DCVS_ACTIVE_FLOOR_OPP) {
+        requested = A740_DCVS_ACTIVE_FLOOR_OPP;
+    }
+    if (requested > ceiling) requested = ceiling;
+    if (requested >= current || current > ceiling || down_streak == 0) {
+        if (down_streak != 0) *down_streak = 0u;
+        return requested;
+    }
+    if (++*down_streak < A740_DCVS_DOWNSCALE_HOLD_TICKS) return current;
+    *down_streak = 0u;
+    return requested;
 }

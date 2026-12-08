@@ -1320,13 +1320,15 @@ static VOID DpProcessAltModeEvent(const A740_DP_ALTMODE_EVENT *ev)
      * resetting DP controller/PHY, or re-training QMP PHY! Gating PIXEL0/LINK clocks
      * while INTF_0_TIMING_ENGINE_EN==1 hard-hangs the MDSS bus!
      * Also done OUTSIDE g_DpLock to preserve lock order (g_ScanLock never nested under g_DpLock). */
-    BOOLEAN isShortIrq = (ev->hpd_state != 0U && pin != A740_DP_PIN_NONE &&
-                          ev->hpd_irq != 0U && g_DpState.connected != 0U && g_DpState.link_trained != 0U);
-    if (!isShortIrq && !DispDpQuiescePipelineBeforeClockGate()) {
-        return;
-    }
-
     KeWaitForSingleObject(&g_DpLock, Executive, KernelMode, FALSE, NULL);
+    BOOLEAN probeLink = ev->hpd_state != 0U && pin != A740_DP_PIN_NONE &&
+        g_DpState.connected && g_DpState.link_trained && g_DpState.clocks_active &&
+        orient == g_DpState.orientation && pin == g_DpState.pin_assign;
+    if (!probeLink) {
+        KeReleaseMutex(&g_DpLock, FALSE);
+        if (!DispDpQuiescePipelineBeforeClockGate()) return;
+        KeWaitForSingleObject(&g_DpLock, Executive, KernelMode, FALSE, NULL);
+    }
     wasConnected = g_DpState.connected ? TRUE : FALSE;
     DpKernelIoOpen(&kctx, &io);
 
@@ -1351,11 +1353,20 @@ static VOID DpProcessAltModeEvent(const A740_DP_ALTMODE_EVENT *ev)
         (VOID)DpConfigureFsa4480(orient, A740_DP_PIN_NONE);
         LogPrint("dp: unplugged -> PS5169+FSA4480 USB-only, DP PHY & clocks torn down\n");
 #endif
-    } else if (ev->hpd_irq != 0U && wasConnected && g_DpState.link_trained) {
-        /* Short HPD IRQ attention: verify link status; if lost, quiesce INTF_0 BEFORE retraining! */
+    } else if (probeLink) {
+        /* Short IRQ and redundant HPD-high both probe the live link without
+         * stopping scanout. A transient AUX error gets one bounded retry. */
         uint8_t lstat[6] = { 0 };
-        if (a740_dp_dpcd_read(&io, DPCD_LANE0_1_STATUS, lstat, 6U) == 0 &&
-            !a740_dp_check_eq_done(lstat, g_DpState.active_lanes)) {
+        int linkStatus = a740_dp_dpcd_read(&io, DPCD_LANE0_1_STATUS, lstat, sizeof(lstat));
+        if (linkStatus != 0) {
+            linkStatus = a740_dp_dpcd_read(&io, DPCD_LANE0_1_STATUS, lstat, sizeof(lstat));
+        }
+        if (linkStatus != 0) {
+            DpKernelIoClose(&kctx);
+            KeReleaseMutex(&g_DpLock, FALSE);
+            return;
+        }
+        if (!a740_dp_check_eq_done(lstat, g_DpState.active_lanes)) {
             uint8_t maxPinLanes = (pin == A740_DP_PIN_C_4LANE) ? 4U : 2U;
             LogPrint("dp: short HPD IRQ -> link lost, quiescing INTF_0 & retraining...\n");
             DpKernelIoClose(&kctx);
@@ -1366,6 +1377,11 @@ static VOID DpProcessAltModeEvent(const A740_DP_ALTMODE_EVENT *ev)
             }
 
             KeWaitForSingleObject(&g_DpLock, Executive, KernelMode, FALSE, NULL);
+            if (!g_DpState.link_trained || !g_DpState.clocks_active ||
+                orient != g_DpState.orientation || pin != g_DpState.pin_assign) {
+                KeReleaseMutex(&g_DpLock, FALSE);
+                return;
+            }
             DpKernelIoOpen(&kctx, &io);
             if (a740_dp_ctrl_train_link(&io, &g_DpState, maxPinLanes) == 0) {
                 uint32_t edidLen = 0U;

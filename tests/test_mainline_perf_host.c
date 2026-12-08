@@ -38,29 +38,33 @@ static void test_dcvs_wake_boost_policy(void) {
     assert(A740_DFSO_UPTHRESHOLD == 28ULL);
     assert(A740_DFSO_DOWNDIFFERENTIAL == 10ULL);
 #ifdef ADRENO_TARGET_UKE
-    assert(A740_DCVS_WAKE_BOOST_OPP_IDX == 3u);
+    assert(A740_DCVS_WAKE_BOOST_OPP_IDX == 2u);
 #else
     assert(A740_DCVS_WAKE_BOOST_OPP_IDX == 4u);
 #endif
+    assert(A740_DCVS_WAKE_BOOST_OPP_IDX == A740_DCVS_ACTIVE_FLOOR_OPP);
     assert(A740_DCVS_WAKE_BOOST_MS == 120u);
     assert(A740_ASID_TABLE_SIZE == 1280u);
 
     /* Deep idle (gpu_inactive=1) always boosts regardless of OPP or gap */
     assert(A740DcvsShouldWakeBoost(1, 0u, 0ULL, A740_DEVFREQ_POLL_MS) == 1);
+    assert(A740DcvsShouldWakeBoost(1, 0u, 50ULL, A740_DEVFREQ_POLL_MS) == 1);
     assert(A740DcvsShouldWakeBoost(1, 5u, 0ULL, A740_DEVFREQ_POLL_MS) == 1);
     assert(A740DcvsShouldWakeBoost(1, 9u, 0ULL, A740_DEVFREQ_POLL_MS) == 1);
 
     /* Active GPU at low OPP (< A740_DCVS_WAKE_BOOST_OPP_IDX) after idle gap >= poll_ms (20 ms):
      * e.g., desktop blinking cursor prevented 600ms deep-idle, then user drags Mica window -> BOOST! */
     assert(A740DcvsShouldWakeBoost(0, 0u, 20ULL, A740_DEVFREQ_POLL_MS) == 1);
+    assert(A740DcvsShouldWakeBoost(0, 0u, 50ULL, A740_DEVFREQ_POLL_MS) == 1);
     assert(A740DcvsShouldWakeBoost(0, 1u, 120ULL, A740_DEVFREQ_POLL_MS) == 1);
     assert(A740DcvsShouldWakeBoost(0, A740_DCVS_WAKE_BOOST_OPP_IDX - 1u, 25ULL, A740_DEVFREQ_POLL_MS) == 1);
 
     /* Continuous 120 Hz frames (8 ms gap < 20 ms poll_ms) at low OPP -> NO spurious wake-boost */
     assert(A740DcvsShouldWakeBoost(0, 0u, 8ULL, A740_DEVFREQ_POLL_MS) == 0);
-    assert(A740DcvsShouldWakeBoost(0, 2u, 19ULL, A740_DEVFREQ_POLL_MS) == 0);
+    assert(A740DcvsShouldWakeBoost(0, A740_DCVS_WAKE_BOOST_OPP_IDX - 1u, 19ULL, A740_DEVFREQ_POLL_MS) == 0);
 
-    /* Already at mid-high OPP (>= A740_DCVS_WAKE_BOOST_OPP_IDX) -> NO redundant wake-boost */
+    /* A sparse submit at the active floor must not restart the boost window. */
+    assert(A740DcvsShouldWakeBoost(0, A740_DCVS_ACTIVE_FLOOR_OPP, 50ULL, A740_DEVFREQ_POLL_MS) == 0);
     assert(A740DcvsShouldWakeBoost(0, A740_DCVS_WAKE_BOOST_OPP_IDX, 200ULL, A740_DEVFREQ_POLL_MS) == 0);
     assert(A740DcvsShouldWakeBoost(0, 9u, 200ULL, A740_DEVFREQ_POLL_MS) == 0);
 
@@ -627,7 +631,24 @@ static void test_dpu9_sspp_unpack_pattern(void) {
     printf("[PASS] test_dpu9_sspp_unpack_pattern\n");
 }
 
+static void test_preempt_progress_and_bv_crossing(void)
+{
+    uint32_t ring[128] = {0};
+    uint32_t yield = A740Pm4Type7(A740_CP_CONTEXT_SWITCH_YIELD, 4u);
+    assert(!A740PreemptCanSwitchCurRing(1, 120, 42, 3, 22, 42, 20, 127));
+    assert(A740PreemptCanSwitchCurRing(1, 120, 42, 12, 22, 42, 20, 127));
+    assert(A740PreemptCanSwitchCurRing(1, 120, 42, 120, 22, 43, 20, 127));
+    ring[126] = yield;
+    assert(A740PreemptIsBvYieldHazard(ring, 122, 3, 20, 127));
+    assert(A740PreemptIsBvYieldHazard(ring, 119, 119, 20, 127));
+    assert(!A740PreemptIsBvYieldHazard(ring, 122, 122, 3, 127));
+    assert(A740PreemptIsBvYieldHazard(ring, 3, 3, 20, 127));
+    assert(!A740PreemptIsBvYieldHazard(ring, 20, 20, 20, 127));
+    puts("[PASS] test_preempt_progress_and_bv_crossing");
+}
+
 int main(void) {
+    test_preempt_progress_and_bv_crossing();
     test_dcvs_wake_boost_policy();
     test_map_hash_bucket_distribution();
     test_bo_own_and_map_hash_lifecycle();
@@ -636,6 +657,6 @@ int main(void) {
     test_sm7675_llcc_v50_activation();
     test_gmu_bw_tbl_vote_x_and_acd();
     test_dpu9_sspp_unpack_pattern();
-    printf("ALL 8 mainline_perf + LLCC (SM8550+SM7675) + GMU BW/ACD + SSPP HOST SUITES PASSED!\n");
+    printf("ALL 9 mainline_perf + LLCC (SM8550+SM7675) + GMU BW/ACD + SSPP HOST SUITES PASSED!\n");
     return 0;
 }

@@ -3,18 +3,23 @@
  * Genuine hardware fence synchronization (zero artificial busy-sleep hacks).
  */
 #include "adreno740.h"
+#include "a740_busy.h"
 
 typedef struct _ENG_ITEM {
-    LIST_ENTRY Link;
-    ULONG      NodeOrdinal;
-    ULONG      Fence;
-    ULONG      HwFence;
-    ULONG      Bytes;
-    ULONG      Prio;
-    BOOLEAN    IsPaging;
-    BOOLEAN    IsPreempt;
-    BOOLEAN    IsStatic;
-    UCHAR      Cmds[1];
+    LIST_ENTRY    Link;
+    LARGE_INTEGER SubmitQpc;
+    ULONG         NodeOrdinal;
+    ULONG         Fence;
+    ULONG         HwFence;
+    ULONG         OwnerPid;
+    ULONG         Bytes;
+    ULONG         Prio;
+    BOOLEAN       IsPaging;
+    BOOLEAN       IsPreempt;
+    BOOLEAN       IsStatic;
+    BOOLEAN       IsCritical;
+    BOOLEAN       IsTelemetry;
+    UCHAR         Cmds[1];
 } ENG_ITEM;
 
 static LIST_ENTRY       g_NodeQueues[A740_NUM_NODES];
@@ -22,6 +27,7 @@ static ULONG            g_NodeHighPrioCount[A740_NUM_NODES];
 static KSPIN_LOCK       g_QueueLock;
 static KEVENT           g_Kick;
 static KEVENT           g_Stop;
+static KEVENT           g_PerfWake;
 static PKTHREAD         g_Thread = NULL;
 static A740_FENCE_DONE  g_Done = NULL;
 static PVOID            g_DoneCtx = NULL;
@@ -29,6 +35,9 @@ static volatile LONG    g_ScanKick = 0;
 static volatile LONG    g_FStatePending = -1;
 static volatile LONG    g_AbortStall = 0;
 static volatile LONG    g_QueueDepth = 0;
+static volatile LONG    g_RealWorkPending = 0;
+static volatile LONG    g_EngAccepting;
+static LONGLONG         g_PerfLastDoneQpc = 0LL;
 static ENG_ITEM         g_PreemptSlots[8];
 static ENG_ITEM         g_RenderSlots[32];
 
@@ -91,6 +100,7 @@ static VOID PurgeNodeNonPreemptLocked(ULONG Node, PLIST_ENTRY ToFree)
         if (!q->IsPreempt) {
             RemoveEntryList(cur);
             InterlockedDecrement(&g_QueueDepth);
+            if (!q->IsTelemetry) InterlockedDecrement(&g_RealWorkPending);
             if (q->Prio == 0u && g_NodeHighPrioCount[Node] > 0u) {
                 g_NodeHighPrioCount[Node]--;
             }
@@ -353,6 +363,45 @@ static VOID Execute(const ENG_ITEM *It)
     }
 }
 
+static BOOLEAN EngCanWaitTelemetry(VOID)
+{
+    return InterlockedCompareExchange(&g_RealWorkPending, 0, 0) == 0 &&
+           InterlockedCompareExchange(&g_ScanKick, 0, 0) == 0 &&
+           InterlockedCompareExchange(&g_FStatePending, 0, 0) < 0 &&
+           KeReadStateEvent(&g_Stop) == 0;
+}
+
+static VOID EngSpendTelemetry(const ENG_ITEM *Item)
+{
+    LARGE_INTEGER freq, now = KeQueryPerformanceCounter(&freq);
+    if (freq.QuadPart <= 0 || !EngCanWaitTelemetry()) return;
+
+    A740_BUSY_BUDGET debit;
+    ULONG budget = HwTakePidBusyUs(Item->OwnerPid, Item->IsCritical, 15000u, &debit);
+    LONGLONG activeStart = max(g_PerfLastDoneQpc, Item->SubmitQpc.QuadPart);
+    ULONGLONG counted = now.QuadPart > activeStart ?
+        (ULONGLONG)(now.QuadPart - activeStart) * 1000000ULL / (ULONGLONG)freq.QuadPart : 0;
+    ULONG remaining = A740BusyUnusedUs(budget, counted);
+    if (remaining != 0u) {
+        /* Producers publish work before signaling. Reset before rechecking
+         * the predicates so an arrival cannot be lost across the reset. */
+        KeResetEvent(&g_PerfWake);
+        if (EngCanWaitTelemetry()) {
+            PVOID waits[] = { &g_Stop, &g_PerfWake };
+            LARGE_INTEGER timeout;
+            timeout.QuadPart = -((LONGLONG)remaining * 10LL);
+            LONGLONG started = KeQueryPerformanceCounter(NULL).QuadPart;
+            NTSTATUS status = KeWaitForMultipleObjects(2u, waits, WaitAny, Executive, KernelMode,
+                                                       FALSE, &timeout, NULL);
+            LONGLONG elapsed = KeQueryPerformanceCounter(NULL).QuadPart - started;
+            remaining = status == STATUS_TIMEOUT ? 0u :
+                A740BusyUnusedUs(remaining, elapsed > 0 ? (ULONGLONG)elapsed * 1000000ULL / (ULONGLONG)freq.QuadPart : 0);
+        }
+        if (remaining != 0u) HwRefundPidBusyUs(&debit, remaining);
+    }
+    g_PerfLastDoneQpc = KeQueryPerformanceCounter(NULL).QuadPart;
+}
+
 static KSTART_ROUTINE EngThread;
 static VOID EngThread(PVOID Ctx)
 {
@@ -378,35 +427,37 @@ static VOID EngThread(PVOID Ctx)
             if (it->IsPreempt) {
                 ULONG fence = it->Fence;
                 ULONG node = it->NodeOrdinal;
+                BOOLEAN wasStatic = it->IsStatic;
                 HwTriggerPreempt(0u);
-                if (it->IsStatic) {
-                    KeAcquireSpinLock(&g_QueueLock, &irql);
+                KeAcquireSpinLock(&g_QueueLock, &irql);
+                if (wasStatic) {
                     it->IsStatic = FALSE;
-                    if (AllQueuesEmptyLocked()) {
-                        InterlockedExchange(&g_AbortStall, 0);
-                    }
-                    KeReleaseSpinLock(&g_QueueLock, irql);
-                } else {
-                    if (InterlockedCompareExchange(&g_QueueDepth, 0, 0) == 0) {
-                        InterlockedExchange(&g_AbortStall, 0);
-                    }
+                }
+                InterlockedDecrement(&g_RealWorkPending);
+                if (AllQueuesEmptyLocked()) {
+                    InterlockedExchange(&g_AbortStall, 0);
+                }
+                KeReleaseSpinLock(&g_QueueLock, irql);
+                if (!wasStatic) {
                     ExFreePoolWithTag(it, A740_POOL_TAG);
                 }
                 g_Done(g_DoneCtx, node, fence, TRUE);
                 continue;
             }
-            Execute(it);
-            /* Synchronize on genuine in-flight Adreno 740 per-ring hardware fence via GIC_SPI 300 IRQ
-             * (instant <10 us wake via HwWaitFenceEx instead of 0.5 ms polling slices!).
-             * Because it->HwFence tracks HwRingLastSubmittedFence(it->Prio), Ring 0 DWM never stalls
-             * behind a slow Ring 2 background game, and g_AbortStall aborts low-prio waits immediately. */
-            if (!it->IsPaging && it->Bytes == 0u && it->HwFence != 0u &&
-                InterlockedCompareExchange(&g_AbortStall, 0, 0) == 0 &&
-                InterlockedCompareExchange(&g_QueueDepth, 0, 0) == 0) {
-                (void)HwWaitFenceEx(it->HwFence, 25u, FALSE);
-            } else if ((it->IsPaging || it->Prio == 0u) &&
-                       InterlockedCompareExchange(&g_QueueDepth, 0, 0) == 0) {
-                InterlockedExchange(&g_AbortStall, 0);
+            if (it->IsTelemetry) {
+                EngSpendTelemetry(it);
+            } else {
+                Execute(it);
+                InterlockedDecrement(&g_RealWorkPending);
+                /* Preserve the old UMD's ordinary zero-byte render/fence path. */
+                if (!it->IsPaging && it->Bytes == 0u && it->HwFence != 0u &&
+                    InterlockedCompareExchange(&g_AbortStall, 0, 0) == 0 &&
+                    InterlockedCompareExchange(&g_QueueDepth, 0, 0) == 0) {
+                    (void)HwWaitFenceEx(it->HwFence, 25u, FALSE);
+                } else if ((it->IsPaging || it->Prio == 0u) &&
+                           InterlockedCompareExchange(&g_QueueDepth, 0, 0) == 0) {
+                    InterlockedCompareExchange(&g_AbortStall, 0, 1);
+                }
             }
             g_Done(g_DoneCtx, it->NodeOrdinal, it->Fence, FALSE);
             if (it->IsStatic) {
@@ -448,12 +499,15 @@ NTSTATUS EngStart(A740_FENCE_DONE Done, PVOID Ctx)
     KeInitializeSpinLock(&g_QueueLock);
     KeInitializeEvent(&g_Kick, SynchronizationEvent, FALSE);
     KeInitializeEvent(&g_Stop, NotificationEvent, FALSE);
+    KeInitializeEvent(&g_PerfWake, NotificationEvent, FALSE);
     g_Done = Done;
     g_DoneCtx = Ctx;
     g_ScanKick = 0;
     g_FStatePending = -1;
     g_AbortStall = 0;
     g_QueueDepth = 0;
+    g_RealWorkPending = 0;
+    g_PerfLastDoneQpc = KeQueryPerformanceCounter(NULL).QuadPart;
     RtlZeroMemory(g_PreemptSlots, sizeof(g_PreemptSlots));
     RtlZeroMemory(g_RenderSlots, sizeof(g_RenderSlots));
     st = PsCreateSystemThread(&th, THREAD_ALL_ACCESS, NULL, NULL, NULL, EngThread, NULL);
@@ -461,10 +515,14 @@ NTSTATUS EngStart(A740_FENCE_DONE Done, PVOID Ctx)
         return st;
     }
     st = ObReferenceObjectByHandle(th, SYNCHRONIZE, *PsThreadType, KernelMode, (PVOID *)&g_Thread, NULL);
-    ZwClose(th);
-    if (!NT_SUCCESS(st)) {
+    if (NT_SUCCESS(st)) {
+        InterlockedExchange(&g_EngAccepting, 1);
+    } else {
         g_Thread = NULL;
+        KeSetEvent(&g_Stop, IO_NO_INCREMENT, FALSE);
+        (void)ZwWaitForSingleObject(th, FALSE, NULL);
     }
+    ZwClose(th);
     return st;
 }
 
@@ -473,8 +531,13 @@ VOID EngStop(VOID)
     if (g_Thread == NULL) {
         return;
     }
+    KIRQL irql;
+    KeAcquireSpinLock(&g_QueueLock, &irql);
+    InterlockedExchange(&g_EngAccepting, 0);
     InterlockedExchange(&g_AbortStall, 1);
+    KeReleaseSpinLock(&g_QueueLock, irql);
     KeSetEvent(&g_Stop, IO_NO_INCREMENT, FALSE);
+    KeSetEvent(&g_PerfWake, IO_NO_INCREMENT, FALSE);
     KeWaitForSingleObject(g_Thread, Executive, KernelMode, FALSE, NULL);
     ObDereferenceObject(g_Thread);
     g_Thread = NULL;
@@ -490,17 +553,21 @@ VOID EngStop(VOID)
         g_NodeHighPrioCount[n] = 0u;
     }
     g_QueueDepth = 0;
+    g_RealWorkPending = 0;
     g_AbortStall = 0;
     g_FStatePending = -1;
 }
 
-NTSTATUS EngSubmitNodePrio(ULONG NodeOrdinal, const VOID *Cmds, ULONG Bytes, ULONG Fence, BOOLEAN IsPaging, ULONG Prio)
+NTSTATUS EngSubmitNodePrioEx(ULONG NodeOrdinal, const VOID *Cmds, ULONG Bytes, ULONG Fence,
+                             BOOLEAN IsPaging, ULONG Prio, ULONG OwnerPid, BOOLEAN IsCritical)
 {
     ENG_ITEM *it = NULL;
     KIRQL irql;
     ULONG node = (NodeOrdinal < A740_NUM_NODES) ? NodeOrdinal : 0u;
     ULONG ring = A740SchedClampPrio(IsPaging ? 0u : Prio);
-    ULONG hwFence = (!IsPaging && Bytes == 0u) ? HwRingLastSubmittedFence(ring) : 0u;
+    BOOLEAN telemetry = (BOOLEAN)A740IsTelemetry(node, Bytes, IsPaging, OwnerPid);
+    ULONG hwFence = (!telemetry && !IsPaging && Bytes == 0u) ? HwRingLastSubmittedFence(ring) : 0u;
+    LARGE_INTEGER subQpc = KeQueryPerformanceCounter(NULL);
 
     if (g_Thread == NULL) {
         return STATUS_DEVICE_NOT_READY;
@@ -510,6 +577,10 @@ NTSTATUS EngSubmitNodePrio(ULONG NodeOrdinal, const VOID *Cmds, ULONG Bytes, ULO
     }
     if (Bytes == 0u) {
         KeAcquireSpinLock(&g_QueueLock, &irql);
+        if (!g_EngAccepting) {
+            KeReleaseSpinLock(&g_QueueLock, irql);
+            return STATUS_DEVICE_NOT_READY;
+        }
         for (ULONG i = 0; i < RTL_NUMBER_OF(g_RenderSlots); i++) {
             if (!g_RenderSlots[i].IsStatic) {
                 it = &g_RenderSlots[i];
@@ -518,18 +589,26 @@ NTSTATUS EngSubmitNodePrio(ULONG NodeOrdinal, const VOID *Cmds, ULONG Bytes, ULO
             }
         }
         if (it != NULL) {
+            it->SubmitQpc = subQpc;
             it->NodeOrdinal = node;
             it->Fence = Fence;
             it->HwFence = hwFence;
+            it->OwnerPid = OwnerPid;
             it->Bytes = 0u;
             it->Prio = ring;
             it->IsPaging = IsPaging;
             it->IsPreempt = FALSE;
+            it->IsCritical = IsCritical;
+            it->IsTelemetry = telemetry;
             InsertTailList(&g_NodeQueues[node], &it->Link);
             if (ring == 0u) {
                 g_NodeHighPrioCount[node]++;
             }
             InterlockedIncrement(&g_QueueDepth);
+            if (!telemetry) {
+                InterlockedIncrement(&g_RealWorkPending);
+                KeSetEvent(&g_PerfWake, IO_NO_INCREMENT, FALSE);
+            }
             KeReleaseSpinLock(&g_QueueLock, irql);
             KeSetEvent(&g_Kick, IO_NO_INCREMENT, FALSE);
             return STATUS_SUCCESS;
@@ -542,26 +621,44 @@ NTSTATUS EngSubmitNodePrio(ULONG NodeOrdinal, const VOID *Cmds, ULONG Bytes, ULO
     if (it == NULL) {
         return STATUS_NO_MEMORY;
     }
+    it->SubmitQpc = subQpc;
     it->NodeOrdinal = node;
     it->Fence = Fence;
     it->HwFence = hwFence;
+    it->OwnerPid = OwnerPid;
     it->Bytes = Bytes;
     it->Prio = ring;
     it->IsPaging = IsPaging;
     it->IsPreempt = FALSE;
     it->IsStatic = FALSE;
+    it->IsCritical = IsCritical;
+    it->IsTelemetry = telemetry;
     if (Bytes != 0u && Cmds != NULL) {
         RtlCopyMemory(it->Cmds, Cmds, Bytes);
     }
     KeAcquireSpinLock(&g_QueueLock, &irql);
+    if (!g_EngAccepting) {
+        KeReleaseSpinLock(&g_QueueLock, irql);
+        ExFreePoolWithTag(it, A740_POOL_TAG);
+        return STATUS_DEVICE_NOT_READY;
+    }
     InsertTailList(&g_NodeQueues[node], &it->Link);
     if (ring == 0u) {
         g_NodeHighPrioCount[node]++;
     }
     InterlockedIncrement(&g_QueueDepth);
+    if (!telemetry) {
+        InterlockedIncrement(&g_RealWorkPending);
+        KeSetEvent(&g_PerfWake, IO_NO_INCREMENT, FALSE);
+    }
     KeReleaseSpinLock(&g_QueueLock, irql);
     KeSetEvent(&g_Kick, IO_NO_INCREMENT, FALSE);
     return STATUS_SUCCESS;
+}
+
+NTSTATUS EngSubmitNodePrio(ULONG NodeOrdinal, const VOID *Cmds, ULONG Bytes, ULONG Fence, BOOLEAN IsPaging, ULONG Prio)
+{
+    return EngSubmitNodePrioEx(NodeOrdinal, Cmds, Bytes, Fence, IsPaging, Prio, 0u, FALSE);
 }
 
 NTSTATUS EngSubmit(const VOID *Cmds, ULONG Bytes, ULONG Fence, BOOLEAN IsPaging)
@@ -582,6 +679,10 @@ NTSTATUS EngPreemptNode(ULONG NodeOrdinal, ULONG PreemptFence)
     InitializeListHead(&toFree);
     InterlockedExchange(&g_AbortStall, 1);
     KeAcquireSpinLock(&g_QueueLock, &irql);
+    if (!g_EngAccepting) {
+        KeReleaseSpinLock(&g_QueueLock, irql);
+        return STATUS_DEVICE_NOT_READY;
+    }
     for (ULONG i = 0; i < RTL_NUMBER_OF(g_PreemptSlots); i++) {
         if (!g_PreemptSlots[i].IsStatic) {
             it = &g_PreemptSlots[i];
@@ -604,6 +705,8 @@ NTSTATUS EngPreemptNode(ULONG NodeOrdinal, ULONG PreemptFence)
         InsertTailList(&g_NodeQueues[node], &it->Link);
         g_NodeHighPrioCount[node]++;
         InterlockedIncrement(&g_QueueDepth);
+        InterlockedIncrement(&g_RealWorkPending);
+        KeSetEvent(&g_PerfWake, IO_NO_INCREMENT, FALSE);
         KeReleaseSpinLock(&g_QueueLock, irql);
         FreePurgedList(&toFree);
         KeSetEvent(&g_Kick, IO_NO_INCREMENT, FALSE);
@@ -623,10 +726,17 @@ NTSTATUS EngPreemptNode(ULONG NodeOrdinal, ULONG PreemptFence)
     it->IsPreempt = TRUE;
     it->IsStatic = FALSE;
     KeAcquireSpinLock(&g_QueueLock, &irql);
+    if (!g_EngAccepting) {
+        KeReleaseSpinLock(&g_QueueLock, irql);
+        ExFreePoolWithTag(it, A740_POOL_TAG);
+        return STATUS_DEVICE_NOT_READY;
+    }
     PurgeNodeNonPreemptLocked(node, &toFree);
     InsertTailList(&g_NodeQueues[node], &it->Link);
     g_NodeHighPrioCount[node]++;
     InterlockedIncrement(&g_QueueDepth);
+    InterlockedIncrement(&g_RealWorkPending);
+    KeSetEvent(&g_PerfWake, IO_NO_INCREMENT, FALSE);
     KeReleaseSpinLock(&g_QueueLock, irql);
     FreePurgedList(&toFree);
     KeSetEvent(&g_Kick, IO_NO_INCREMENT, FALSE);
@@ -644,6 +754,10 @@ VOID EngPurgeNode(ULONG NodeOrdinal)
     InitializeListHead(&toFree);
     InterlockedExchange(&g_AbortStall, 1);
     KeAcquireSpinLock(&g_QueueLock, &irql);
+    if (!g_EngAccepting) {
+        KeReleaseSpinLock(&g_QueueLock, irql);
+        return;
+    }
     if (NodeOrdinal < A740_NUM_NODES) {
         PurgeNodeNonPreemptLocked(NodeOrdinal, &toFree);
     } else {
@@ -659,6 +773,7 @@ VOID EngKickScanout(VOID)
 {
     if (g_Thread != NULL) {
         InterlockedExchange(&g_ScanKick, 1);
+        KeSetEvent(&g_PerfWake, IO_NO_INCREMENT, FALSE);
         KeSetEvent(&g_Kick, IO_NO_INCREMENT, FALSE);
     }
 }
@@ -667,6 +782,7 @@ VOID EngNotifyFState(UINT FState)
 {
     if (g_Thread != NULL) {
         InterlockedExchange(&g_FStatePending, (LONG)FState);
+        KeSetEvent(&g_PerfWake, IO_NO_INCREMENT, FALSE);
         KeSetEvent(&g_Kick, IO_NO_INCREMENT, FALSE);
     }
 }

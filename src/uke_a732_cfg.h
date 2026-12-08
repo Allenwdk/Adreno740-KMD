@@ -42,7 +42,6 @@
 #define UKE_GMU_HFI_DATA_OFF    109u            /* Page offset of HFI inside dataVa */
 
 /* QCOM SCM GPU init SMC (drivers/firmware/qcom/qcom_scm.h) */
-#define UKE_QCOM_SCM_GPU_INIT_REGS_FID   0x42002801ULL /* SIP | FAST/STD | SVC_GPU(0x28) | CMD(0x01) */
 #define UKE_QCOM_SCM_GPU_ALWAYS_EN_REQ   (1ULL << 0)
 #define UKE_QCOM_SCM_GPU_BCL_EN_REQ      (1ULL << 1)
 

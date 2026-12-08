@@ -9,12 +9,13 @@ boundary remains explicit and upstream git history is preserved.
 
 - **Upstream base**: [`SharkyWoA/Adreno740-KMD`](https://github.com/SharkyWoA/Adreno740-KMD) (`AGPL-3.0-or-later`)
   - Adreno 740 (SM8550) WDDM 2.7 kernel-mode display and 3D driver.
-- **Uke adaptation**: [`Allenwdk/Adreno740-KMD`](https://github.com/Allenwdk/Adreno740-KMD) (`feat/uke-adreno732-v2.17.1.9`, `AGPL-3.0-or-later`)
-  - SM7675 / Adreno 732 (`ADRENO_TARGET_UKE`) adaptation, DPU9 zero-copy scanout, hardware vblank IRQ (`GSI 0x73`),
+- **Uke adaptation**: [`Allenwdk/Adreno740-KMD`](https://github.com/Allenwdk/Adreno740-KMD) (`feat/uke-adreno732`, `v2.17.2.11`, `AGPL-3.0-or-later`)
+  - SM7675 / Adreno 732 (`ADRENO_TARGET_UKE`) adaptation, DPU DMA0 zero-copy scanout, hardware vblank IRQ (`GSI 0x73`),
     WDDM `BRIGHTNESS_2` bridge to `uke-backlight`, DP Alt-Mode HBR3, event-driven waits, and preemption serialization.
+  - Waves 1–5 integrate display and preemption improvements, Node 0 `TELM` for Task Manager GPU utilization, DCVS wake boost and active floor at OPP2 (500 MHz), and `EX_RUNDOWN_REF`-protected teardown.
 - **MSVC ARM64 WDK build & SMC skip overrides**: contributed via `MuxYang/uke-woa-repository#10` (`wangmxy-design` / `wyh`, `AGPL-3.0-or-later`)
-  - Native Windows MSVC/WDK ARM64 build script (`scripts/build_kmd_arm64.ps1`) with `armasm64` SMCCC entry generation.
-  - Optional `Parameters\SmcSkipFid` / `Parameters\SmcSkipFid2` registry override and graceful handling of unsupported `CP_SMMU_APERTURE`.
+  - The Windows MSVC/WDK build script (`scripts/build_kmd_arm64.ps1`) assembles an embedded ARMASM equivalent of the LLVM SMCCC entry. Both implementations include Windows ARM64 unwind metadata.
+  - The `Parameters\SmcSkipFid` and `Parameters\SmcSkipFid2` overrides are disabled by default and accept only `0x42002801` (`GPU_INIT_REGS`) and `0x42000C1B` (`CP_SMMU_APERTURE`).
 
 ## Not distributed
 
