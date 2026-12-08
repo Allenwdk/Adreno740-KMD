@@ -2724,6 +2724,29 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
                         }
                     }
                 }
+                {
+                    ULONG skip1 = 0u, skip2 = 0u;
+                    RtlInitUnicodeString(&valName, L"SmcSkipFid");
+                    RtlZeroMemory(qBuf, sizeof(qBuf));
+                    if (NT_SUCCESS(ZwQueryValueKey(hParam, &valName, KeyValuePartialInformation, qBuf, sizeof(qBuf), &retLen))) {
+                        const KEY_VALUE_PARTIAL_INFORMATION *kv = (const KEY_VALUE_PARTIAL_INFORMATION *)qBuf;
+                        if (kv->Type == REG_DWORD && kv->DataLength >= sizeof(ULONG)) {
+                            skip1 = *(const ULONG *)kv->Data;
+                        }
+                    }
+                    RtlInitUnicodeString(&valName, L"SmcSkipFid2");
+                    RtlZeroMemory(qBuf, sizeof(qBuf));
+                    if (NT_SUCCESS(ZwQueryValueKey(hParam, &valName, KeyValuePartialInformation, qBuf, sizeof(qBuf), &retLen))) {
+                        const KEY_VALUE_PARTIAL_INFORMATION *kv = (const KEY_VALUE_PARTIAL_INFORMATION *)qBuf;
+                        if (kv->Type == REG_DWORD && kv->DataLength >= sizeof(ULONG)) {
+                            skip2 = *(const ULONG *)kv->Data;
+                        }
+                    }
+                    if (skip1 != 0u || skip2 != 0u) {
+                        HwSetSmcSkip(skip1, skip2);
+                        LogPrint("DriverEntry: Parameters\\SmcSkipFid=0x%08x SmcSkipFid2=0x%08x\n", skip1, skip2);
+                    }
+                }
                 ZwClose(hParam);
             }
             ZwClose(hSvc);

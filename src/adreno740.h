@@ -249,6 +249,7 @@ VOID A740SmcCall(ULONGLONG Regs[8]);
 VOID      HwInit(VOID);
 VOID      HwSetDisableHw3D(BOOLEAN Disable);
 BOOLEAN   HwIsDisableHw3D(VOID);
+VOID      HwSetSmcSkip(ULONG Fid1, ULONG Fid2);
 VOID      HwBindInterruptLock(PDXGKRNL_INTERFACE Dxgk);
 VOID      HwBeginStop(VOID);
 BOOLEAN   HwStart(VOID);
