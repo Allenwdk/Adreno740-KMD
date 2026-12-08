@@ -6903,7 +6903,6 @@ NTSTATUS DispGetMultiPlaneOverlayCaps(DXGKARG_GETMULTIPLANEOVERLAYCAPS *A)
         A->MaxRGBPlanes = 1u;
         A->MaxYUVPlanes = 0u;
         A->OverlayCaps.Immediate = 1u;
-        A->OverlayCaps.Version3DDISupport = 1u;
         A->MaxStretchFactor = 1.0f;
         A->MaxShrinkFactor = 1.0f;
     } else {
@@ -6915,7 +6914,6 @@ NTSTATUS DispGetMultiPlaneOverlayCaps(DXGKARG_GETMULTIPLANEOVERLAYCAPS *A)
         A->OverlayCaps.StretchYUV = 1u;
         A->OverlayCaps.BilinearFilter = 1u;
         A->OverlayCaps.Immediate = 1u;
-        A->OverlayCaps.Version3DDISupport = 1u;
         A->MaxStretchFactor = 8.0f;
         A->MaxShrinkFactor = 0.25f;
     }
