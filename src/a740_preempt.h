@@ -1,0 +1,137 @@
+#ifndef A740_PREEMPT_H
+#define A740_PREEMPT_H
+
+#include <stdint.h>
+#include "a740_sched.h"
+
+#define A740_CP_RB_BASE_LO 0x0800u
+#define A740_CP_RB_BASE_HI 0x0801u
+#define A740_CP_RB_RPTR    0x0806u
+#define A740_CP_RB_WPTR    0x0807u
+#define A740_SWITCH_CNTL   0x08a0u
+#define A740_SWITCH_STOP   0x1u
+#define A740_SWITCH_ERROR  0x2u
+#define A740_RING_SAMPLE_RETRIES 4u
+#define A740_NO_RING       UINT32_MAX
+#define A740_RBBM_INT_CLEAR  0x0037u
+#define A740_RBBM_INT_MASK   0x0038u
+#define A740_RBBM_INT_STATUS 0x0201u
+#define A740_RBBM_INT_FENCE_BITS (1u << 20)
+
+typedef struct {
+    uint64_t base;
+    uint32_t cntl;
+    uint32_t cntl_before;
+    int stable;
+} A740_RING_SAMPLE;
+
+typedef uint32_t (*A740_READ_REG)(void *ctx, uint32_t reg);
+typedef void (*A740_WRITE_REG)(void *ctx, uint32_t reg, uint32_t value);
+typedef void (*A740_MMIO_BARRIER)(void *ctx);
+
+static inline uint32_t A740MaskAndClearRbbm(A740_READ_REG read, A740_WRITE_REG write,
+                                            A740_MMIO_BARRIER barrier, void *ctx)
+{
+    write(ctx, A740_RBBM_INT_MASK, 0u);
+    barrier(ctx);
+    uint32_t mask = read(ctx, A740_RBBM_INT_MASK);
+    write(ctx, A740_RBBM_INT_CLEAR, UINT32_MAX);
+    barrier(ctx);
+    (void)read(ctx, A740_RBBM_INT_STATUS);
+    return mask;
+}
+
+static inline A740_RING_SAMPLE A740ReadRingSample(A740_READ_REG read, void *ctx)
+{
+    const uint32_t switch_bits = A740_SWITCH_STOP | A740_SWITCH_ERROR;
+    A740_RING_SAMPLE sample;
+    for (unsigned attempt = 0; attempt <= A740_RING_SAMPLE_RETRIES; attempt++) {
+        uint32_t before = read(ctx, A740_SWITCH_CNTL);
+        uint32_t lo = read(ctx, A740_CP_RB_BASE_LO);
+        uint32_t hi = read(ctx, A740_CP_RB_BASE_HI);
+        uint32_t after_lo = read(ctx, A740_CP_RB_BASE_LO);
+        uint32_t after_hi = read(ctx, A740_CP_RB_BASE_HI);
+        uint32_t after = read(ctx, A740_SWITCH_CNTL);
+        sample.base = ((uint64_t)after_hi << 32) | after_lo;
+        sample.cntl_before = before;
+        sample.cntl = after;
+        /* Firmware can change unrelated status bits after STOP has cleared. */
+        sample.stable = before != UINT32_MAX && after != UINT32_MAX &&
+                        (before & switch_bits) == (after & switch_bits) &&
+                        lo == after_lo && hi == after_hi && sample.base != UINT64_MAX;
+        if (sample.stable) {
+            break;
+        }
+    }
+    return sample;
+}
+
+typedef enum {
+    A740_SWITCH_WAIT,
+    A740_SWITCH_ARMED,
+    A740_SWITCH_COMPLETE,
+    A740_SWITCH_FAULT
+} A740_SWITCH_RESULT;
+
+static inline int A740CanCheckSwitch(int state, int trigger_readback)
+{
+    /* An IRQ/poll can observe ARMING before the trigger has reached the device. */
+    return state == A740_PREEMPT_TRIGGERED || state == A740_PREEMPT_VERIFY ||
+           (state == A740_PREEMPT_START && trigger_readback);
+}
+
+static inline A740_SWITCH_RESULT A740CheckSwitch(
+    A740_RING_SAMPLE sample, uint64_t expected_base, uint32_t record_error,
+    uint32_t generation, uint32_t observed_generation, int completion_allowed)
+{
+    if (generation != observed_generation || !completion_allowed || !sample.stable) {
+        return A740_SWITCH_WAIT;
+    }
+    if (record_error || (sample.cntl & A740_SWITCH_ERROR)) {
+        return A740_SWITCH_FAULT;
+    }
+    if (sample.cntl & A740_SWITCH_STOP) {
+        return A740_SWITCH_ARMED;
+    }
+    return sample.base == expected_base ? A740_SWITCH_COMPLETE : A740_SWITCH_WAIT;
+}
+
+static inline int A740RingIsOwned(A740_RING_SAMPLE sample, uint64_t expected_base,
+                                uint32_t owner, uint32_t ring, int switch_idle)
+{
+    return switch_idle && owner == ring && sample.stable && sample.base == expected_base &&
+           (sample.cntl & (A740_SWITCH_STOP | A740_SWITCH_ERROR)) == 0;
+}
+
+static inline int A740ContextStillOwned(uint32_t captured_gen, uint32_t current_gen,
+                                       int verified_owner)
+{
+    return captured_gen == current_gen && verified_owner;
+}
+
+static inline int A740SyncSucceeded(int status_success, int callback_result)
+{
+    return status_success && callback_result;
+}
+
+typedef struct {
+    uint32_t mask;
+    uint32_t clear;
+} A740_FENCE_IRQ_ACK;
+
+static inline A740_FENCE_IRQ_ACK A740FenceIrqAck(uint32_t mask, uint32_t status)
+{
+    A740_FENCE_IRQ_ACK ack = {
+        mask & ~A740_RBBM_INT_FENCE_BITS,
+        status != UINT32_MAX ? status & A740_RBBM_INT_FENCE_BITS : 0u
+    };
+    return ack;
+}
+
+static inline uint32_t A740SmmuFaultBits(uint32_t fsr)
+{
+    /* ARM SMMUv2 CBn_FSR: MULTI, SS, UUT, ASF, TLBLKF, TLBMCF, EF, PF, AFF, TF. */
+    return fsr & ((3u << 30) | 0x1feu);
+}
+
+#endif

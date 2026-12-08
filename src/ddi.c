@@ -14,8 +14,6 @@ typedef struct _NOTIFY_CTX {
     BOOLEAN         IsPreempt;
 } NOTIFY_CTX;
 
-static A740_ADAPTER *g_Adapter = NULL;
-
 #define GART_PAGES ((ULONG)(A740_APERTURE_SIZE / PAGE_SIZE))
 static PPFN_NUMBER g_Gart = NULL;
 static KMUTEX g_GartLock;
@@ -221,7 +219,6 @@ static NTSTATUS TgAddDevice(const PDEVICE_OBJECT Pdo, PVOID *Ctx)
     }
     a->Pdo = Pdo;
     *Ctx = a;
-    g_Adapter = a;
     LogPrint("AddDevice pdo=%p\n", Pdo);
     if (!HwIsDisableHw3D()) {
         TgMigrateLegacyUmdRegistry(Pdo);
@@ -248,6 +245,9 @@ static NTSTATUS TgStartDevice(const PVOID Ctx, PDXGK_START_INFO StartInfo, PDXGK
     }
     st = EngStart(FenceDone, a);
     if (!NT_SUCCESS(st)) {
+        HwBeginStop();
+        HwHaltForCleanup();
+        HwBindInterruptLock(NULL);
         LogPrint("StartDevice: EngStart failed %08x\n", st);
         return st;
     }
@@ -280,13 +280,15 @@ static NTSTATUS TgStopDevice(const PVOID Ctx)
     if (a != NULL) {
         a->Started = FALSE;
     }
-    HwBindInterruptLock(NULL);
+    HwBeginStop();
     DispStop();
     EngStop();
     HwHaltForCleanup();
     MsmCleanup();
     TgContigPoolCleanup();
     HwStop();
+    KeFlushQueuedDpcs();
+    HwBindInterruptLock(NULL);
     if (g_GartLockInit) {
         KeWaitForSingleObject(&g_GartLock, Executive, KernelMode, FALSE, NULL);
         if (g_Gart != NULL) {
@@ -304,7 +306,6 @@ static NTSTATUS TgRemoveDevice(const PVOID Ctx)
     if (Ctx != NULL) {
         ExFreePoolWithTag(Ctx, A740_POOL_TAG);
     }
-    g_Adapter = NULL;
     return STATUS_SUCCESS;
 }
 
@@ -321,6 +322,7 @@ static BOOLEAN TgInterruptRoutine(const PVOID Ctx, ULONG Msg)
     A740_ADAPTER *a = (A740_ADAPTER *)Ctx;
     BOOLEAN queueDpc = FALSE;
     UNREFERENCED_PARAMETER(Msg);
+    HwRecordInterruptEntry();
     if (HwIsr(&queueDpc)) {
         if (queueDpc && a != NULL && a->Started && a->Dxgk.DxgkCbQueueDpc != NULL) {
             a->Dxgk.DxgkCbQueueDpc(a->Dxgk.DeviceHandle);
@@ -354,7 +356,7 @@ static VOID TgResetDevice(const PVOID Ctx)
 static VOID TgUnload(VOID)
 {
     LogPrint("DriverUnload\n");
-    HwBindInterruptLock(NULL);
+    HwBeginStop();
     DispStop();
     EngStop();
     HwHaltForCleanup();
@@ -362,6 +364,7 @@ static VOID TgUnload(VOID)
     TgContigPoolCleanup();
     HwStop();
     KeFlushQueuedDpcs();
+    HwBindInterruptLock(NULL);
     LogClose();
 }
 
