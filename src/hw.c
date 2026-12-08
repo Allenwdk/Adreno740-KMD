@@ -4040,9 +4040,10 @@ VOID HwRecordInterruptEntry(VOID)
     InterlockedExchange64(&g_LastIsrQpc, KeQueryPerformanceCounter(NULL).QuadPart);
 }
 
-BOOLEAN HwIsr(PBOOLEAN QueueDpc)
+BOOLEAN HwIsr(PBOOLEAN QueueDpc, BOOLEAN RequirePending)
 {
     ULONG status, mask;
+    BOOLEAN handled = !RequirePending;
 
     if (QueueDpc != NULL) {
         *QueueDpc = FALSE;
@@ -4050,8 +4051,10 @@ BOOLEAN HwIsr(PBOOLEAN QueueDpc)
     if (!HwEnterRuntime()) {
         /* SPI 300 is exclusive. A pending GIC delivery can outlive a masked RBBM source. */
         InterlockedIncrement(&g_IsrReadyRejects);
-        InterlockedIncrement(&g_IsrOfflineHandled);
-        return TRUE;
+        if (handled) {
+            InterlockedIncrement(&g_IsrOfflineHandled);
+        }
+        return handled;
     }
     InterlockedIncrement(&g_IsrEntries);
 
@@ -4086,6 +4089,13 @@ BOOLEAN HwIsr(PBOOLEAN QueueDpc)
         InterlockedIncrement(&g_IsrZeroStatus);
     } else if (status == MAXULONG) {
         InterlockedIncrement(&g_IsrInvalidStatus);
+    }
+    if (RequirePending && (status == MAXULONG || (status & mask) == 0u)) {
+        goto isr_done;
+    }
+    handled = TRUE;
+    if (RequirePending) {
+        HwRecordInterruptEntry();
     }
     if (status != 0u && status != 0xFFFFFFFFu) {
         BOOLEAN sawFence = FALSE;
@@ -4154,7 +4164,7 @@ isr_done:
         DsbSy();
     }
     HwLeaveRuntime();
-    return TRUE;
+    return handled;
 }
 
 static BOOLEAN HwIsFenceDoneOnline(ULONG Fence)

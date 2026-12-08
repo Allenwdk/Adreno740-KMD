@@ -3,6 +3,7 @@
  *         with Per-Process 39-bit GpuMmu Virtual Address Isolation & WSL2 GPU-PV Support
  */
 #include "adreno740.h"
+#include "disp_vblank.h"
 #include "a740_power_ioctl.h"
 
 /* Official WDK 10.0.26100 structs from d3dkmdt.h (DXGK_NODE_PERFDATA, DXGK_ADAPTER_PERFDATA,
@@ -227,6 +228,57 @@ static NTSTATUS TgAddDevice(const PDEVICE_OBJECT Pdo, PVOID *Ctx)
     return STATUS_SUCCESS;
 }
 
+static BOOLEAN TgHasDpuLine(PDXGKRNL_INTERFACE Dxgk)
+{
+#ifdef ADRENO_TARGET_UKE
+    DXGK_DEVICE_INFO info = { 0 };
+    ULONG count = 0;
+    ULONG vectors[2] = { 0, 0 };
+    ULONG levels[2] = { 0, 0 };
+    BOOLEAN exclusiveLevelPair = TRUE;
+
+    if (Dxgk->DxgkCbGetDeviceInformation != NULL &&
+        NT_SUCCESS(Dxgk->DxgkCbGetDeviceInformation(Dxgk->DeviceHandle, &info)) &&
+        info.TranslatedResourceList != NULL) {
+        const CM_FULL_RESOURCE_DESCRIPTOR *full = info.TranslatedResourceList->List;
+        for (ULONG i = 0; i < info.TranslatedResourceList->Count; ++i) {
+            const CM_PARTIAL_RESOURCE_LIST *list = &full->PartialResourceList;
+            const CM_PARTIAL_RESOURCE_DESCRIPTOR *desc = list->PartialDescriptors;
+            ULONG deviceBytes = 0;
+            for (ULONG j = 0; j < list->Count; ++j, ++desc) {
+                if (desc->Type == CmResourceTypeInterrupt) {
+                    if (count < RTL_NUMBER_OF(vectors)) {
+                        vectors[count] = desc->u.Interrupt.Vector;
+                        levels[count] = desc->u.Interrupt.Level;
+                        exclusiveLevelPair = exclusiveLevelPair &&
+                            (desc->Flags & (CM_RESOURCE_INTERRUPT_MESSAGE | CM_RESOURCE_INTERRUPT_LATCHED)) == 0 &&
+                            (desc->ShareDisposition == CmResourceShareDeviceExclusive ||
+                             desc->ShareDisposition == CmResourceShareDriverExclusive);
+                    }
+                    ++count;
+                } else if (desc->Type == CmResourceTypeDeviceSpecific) {
+                    deviceBytes = desc->u.DeviceSpecificData.DataSize;
+                }
+            }
+            full = (const CM_FULL_RESOURCE_DESCRIPTOR *)((const UCHAR *)desc + deviceBytes);
+        }
+    }
+
+    /* HAL translation can replace GSI with a system vector and IRQL. Check the
+     * _CRS order if either identity survives translation; otherwise require
+     * the exact two exclusive level descriptors on this Uke-only adapter. */
+    BOOLEAN reversed = vectors[0] == UKE_DPU_GSI || levels[0] == UKE_DPU_GSI ||
+                       vectors[1] == UKE_KGSL_GSI || levels[1] == UKE_KGSL_GSI;
+    BOOLEAN dpuLine = A740VblankResourcePair(count, exclusiveLevelPair, reversed) != 0;
+    LogPrint("StartDevice: translated IRQs=%u v0=0x%x/l0=0x%x v1=0x%x/l1=0x%x DPU=%u\n",
+             count, vectors[0], levels[0], vectors[1], levels[1], dpuLine ? 1u : 0u);
+    return dpuLine;
+#else
+    UNREFERENCED_PARAMETER(Dxgk);
+    return FALSE;
+#endif
+}
+
 static NTSTATUS TgStartDevice(const PVOID Ctx, PDXGK_START_INFO StartInfo, PDXGKRNL_INTERFACE Dxgk,
                               PULONG NumSources, PULONG NumChildren)
 {
@@ -236,6 +288,7 @@ static NTSTATUS TgStartDevice(const PVOID Ctx, PDXGK_START_INFO StartInfo, PDXGK
     UNREFERENCED_PARAMETER(StartInfo);
     MsmEnsureStarted();
     RtlCopyMemory(&a->Dxgk, Dxgk, sizeof(a->Dxgk));
+    a->DpuLine = TgHasDpuLine(&a->Dxgk);
     HwBindInterruptLock(&a->Dxgk);
     if (!g_GartLockInit) {
         KeInitializeMutex(&g_GartLock, 0);
@@ -252,7 +305,7 @@ static NTSTATUS TgStartDevice(const PVOID Ctx, PDXGK_START_INFO StartInfo, PDXGK
         LogPrint("StartDevice: EngStart failed %08x\n", st);
         return st;
     }
-    st = DispStart(&a->Dxgk);
+    st = DispStart(&a->Dxgk, a->DpuLine);
     if (!NT_SUCCESS(st)) {
         LogPrint("StartDevice: DispStart failed %08x (falling back to NumSources=0)\n", st);
         *NumSources = 0;
@@ -322,15 +375,24 @@ static BOOLEAN TgInterruptRoutine(const PVOID Ctx, ULONG Msg)
 {
     A740_ADAPTER *a = (A740_ADAPTER *)Ctx;
     BOOLEAN queueDpc = FALSE;
-    UNREFERENCED_PARAMETER(Msg);
-    HwRecordInterruptEntry();
-    if (HwIsr(&queueDpc)) {
-        if (queueDpc && a != NULL && a->Started && a->Dxgk.DxgkCbQueueDpc != NULL) {
-            a->Dxgk.DxgkCbQueueDpc(a->Dxgk.DeviceHandle);
+    BOOLEAN dualLine = a != NULL && a->DpuLine;
+
+    /* Message 0 is also the line-based default. When ambiguous, qualify KGSL
+     * by its enabled pending bits first. If both lines assert, the remaining
+     * level will be delivered again with its status intact. This also prevents
+     * KGSL traffic from counting DPU status as proof of a connected DPU line. */
+    if (!dualLine || Msg == 0u) {
+        if (!dualLine) {
+            HwRecordInterruptEntry();
         }
-        return TRUE;
+        if (HwIsr(&queueDpc, dualLine)) {
+            if (queueDpc && a != NULL && a->Started && a->Dxgk.DxgkCbQueueDpc != NULL) {
+                a->Dxgk.DxgkCbQueueDpc(a->Dxgk.DeviceHandle);
+            }
+            return TRUE;
+        }
     }
-    return FALSE;
+    return dualLine && DispVblankIsr();
 }
 
 static VOID TgDpcRoutine(const PVOID Ctx)

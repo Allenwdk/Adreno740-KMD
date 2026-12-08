@@ -12,6 +12,7 @@
 #include "dp_hw_core.h"
 #include "disp_flip_sync.h"
 #include "disp_rotate.h"
+#include "disp_vblank.h"
 #include "a740_power_ioctl.h"
 
 #include "../mdp_scanout.h"
@@ -54,6 +55,7 @@ static KSPIN_LOCK               g_DirectFlipLock;
 static BOOLEAN                  g_DispStarted = FALSE;
 static BOOLEAN                  g_DispCleanupPending;
 static BOOLEAN                  g_TimerResSet = FALSE;
+static volatile LONG            g_DispLowPower = 0;
 static volatile LONG            g_VsyncEnabled = 0;
 static volatile LONG            g_TargetHz = 120;
 static volatile LONG            g_BrightnessPct = 73; /* Matches mainline ktz8866.c DEFAULT_BRIGHTNESS=1500/2047 */
@@ -1462,6 +1464,9 @@ static LONGLONG DispComputeNextDpVsyncDelay100ns(BOOLEAN InitialSnap)
     return basePeriod;
 }
 
+static BOOLEAN DispSoftwareVsyncNotify0(PVOID Context);
+static BOOLEAN DispSoftwareVsyncNotify1(PVOID Context);
+
 static EXT_CALLBACK DpVsyncTimerCb;
 static VOID DpVsyncTimerCb(PEX_TIMER Timer, PVOID Ctx)
 {
@@ -1475,7 +1480,7 @@ static VOID DpVsyncTimerCb(PEX_TIMER Timer, PVOID Ctx)
     }
     if (g_DispDxgk.DxgkCbSynchronizeExecution != NULL) {
         (void)g_DispDxgk.DxgkCbSynchronizeExecution(
-            g_DispDxgk.DeviceHandle, DpVsyncNotifyRoutine, NULL, 0, &ret);
+            g_DispDxgk.DeviceHandle, DispSoftwareVsyncNotify1, NULL, 0, &ret);
     }
     KeAcquireSpinLock(&g_VsyncLock, &irql);
     if (g_DispStarted && g_DpVsyncTimer != NULL && InterlockedCompareExchange(&g_DpVsyncEnabled, 0, 0) != 0) {
@@ -1544,7 +1549,7 @@ static VOID VsyncTimerCb(PEX_TIMER Timer, PVOID Ctx)
     }
     if (g_DispDxgk.DxgkCbSynchronizeExecution != NULL) {
         (void)g_DispDxgk.DxgkCbSynchronizeExecution(
-            g_DispDxgk.DeviceHandle, VsyncNotifyRoutine, NULL, 0, &ret);
+            g_DispDxgk.DeviceHandle, DispSoftwareVsyncNotify0, NULL, 0, &ret);
     }
     /* Re-arm one-shot high-res timer phase-locked to hardware DPU9 INTF_1 VBlank */
     KeAcquireSpinLock(&g_VsyncLock, &irql);
@@ -1559,7 +1564,430 @@ static VOID VsyncTimerCb(PEX_TIMER Timer, PVOID Ctx)
     KeReleaseSpinLock(&g_VsyncLock, irql);
 }
 
-static volatile LONG g_DispLowPower = 0;
+#ifdef ADRENO_TARGET_UKE
+/* Message 0 and the DPU line may have different interrupt locks and DIRQLs.
+ * Hold this short lock at HIGH_LEVEL for TOP0 MMIO and state only. The display
+ * spin lock, WDDM callbacks, DPC delivery, and timer APIs run outside it. */
+static volatile LONG g_WaveLock;
+static volatile LONG g_WaveVblank;
+static BOOLEAN g_WaveStopping; /* g_VsyncLock */
+static A740_VBLANK g_WaveTarget[2];
+static volatile LONG g_WaveMode[2];
+static ULONG g_WaveReason[2];
+static ULONG g_WaveEligible;
+static volatile LONG g_WavePanelOff;
+static ULONG g_WaveOwned;
+static ULONG g_WaveDeferredMask;
+static volatile LONG g_WaveNotifyMask;
+static LONGLONG g_WaveLastNotify[2]; /* serialized by DxgkCbSynchronizeExecution(0) */
+static BOOLEAN g_WaveLastWasHw[2];
+static LONGLONG g_WaveQpcFrequency;
+static KDPC g_WaveDpc;
+static KEVENT g_WaveWake;
+static KEVENT g_WaveStop;
+static HANDLE g_WaveThread;
+
+static const ULONG kWaveIrq[2] = { UKE_DPU_INTF1_VSYNC, UKE_DPU_INTF0_VSYNC };
+static const ULONG kWaveFrame[2] = { DPU_INTF1_OFFSET + DPU_INTF_FRAME_COUNT_REG,
+                                    DPU9_INTF0_OFFSET + DPU9_INTF_FRAME_COUNT };
+static const PCSTR kWaveModeName[] = { "off", "software", "probe", "hardware", "fallback" };
+enum { WaveNoFailure, WaveTimeout, WaveStickyLevel, WaveRepeatedFrame, WaveRegisterUnavailable };
+static const PCSTR kWaveReasonName[] = { "none", "timeout", "sticky-level", "repeated-frame", "register-unavailable" };
+
+static KIRQL DispWaveLock(VOID)
+{
+    KIRQL oldIrql;
+    KeRaiseIrql(HIGH_LEVEL, &oldIrql);
+    while (InterlockedCompareExchange(&g_WaveLock, 1, 0) != 0) {
+        YieldProcessor();
+    }
+    return oldIrql;
+}
+
+static VOID DispWaveUnlock(KIRQL OldIrql)
+{
+    InterlockedExchange(&g_WaveLock, 0);
+    KeLowerIrql(OldIrql);
+}
+
+static BOOLEAN DispWaveMmioReady(VOID)
+{
+    return g_MdpVa != NULL && g_DispCcVa != NULL && IsG116GateOpenQuiet(g_DispCcVa);
+}
+
+static VOID DispWaveReleaseIrqLocked(ULONG Mask, BOOLEAN MmioReady)
+{
+    ULONG owned = Mask & g_WaveOwned;
+    g_WaveOwned &= ~owned;
+    g_WaveDeferredMask |= owned;
+    for (ULONG attempt = 0; attempt < 2 && g_WaveDeferredMask != 0u && MmioReady; ++attempt) {
+        ULONG enabled = MmioR32(g_MdpVa, UKE_DPU_INTR_ENABLE);
+        if (enabled == MAXULONG) {
+            break;
+        }
+        if (enabled & g_WaveDeferredMask) {
+            MmioW32(g_MdpVa, UKE_DPU_INTR_ENABLE, enabled & ~g_WaveDeferredMask);
+            enabled = MmioR32(g_MdpVa, UKE_DPU_INTR_ENABLE);
+        }
+        if (enabled != MAXULONG && (enabled & g_WaveDeferredMask) == 0u) {
+            MmioW32(g_MdpVa, UKE_DPU_INTR_CLEAR, g_WaveDeferredMask);
+            (void)MmioR32(g_MdpVa, UKE_DPU_INTR_STATUS);
+            g_WaveDeferredMask = 0;
+        }
+    }
+}
+
+static VOID DispWavePublishLocked(ULONG Target, ULONG Reason)
+{
+    g_WaveReason[Target] = Reason;
+    if (g_WaveTarget[Target].mode != A740_VBLANK_HARDWARE) {
+        InterlockedAnd(&g_WaveNotifyMask, (LONG)~(1u << Target));
+    }
+    InterlockedExchange(&g_WaveMode[Target], (LONG)g_WaveTarget[Target].mode);
+}
+
+static BOOLEAN DispWaveDeliver(ULONG Target, BOOLEAN Hardware)
+{
+    A740_VBLANK_MODE mode = (A740_VBLANK_MODE)InterlockedCompareExchange(&g_WaveMode[Target], 0, 0);
+    if (Hardware ? mode != A740_VBLANK_HARDWARE : !A740VblankUsesSoftware(mode)) {
+        return FALSE;
+    }
+
+    LONGLONG now = KeQueryPerformanceCounter(NULL).QuadPart;
+    ULONG hz = Target == 0 ? (ULONG)g_TargetHz : g_DpCommitTiming.refresh_hz;
+    if (hz < 24u || hz > 360u) {
+        hz = 60u;
+    }
+    /* Avoid publishing both the software tick and the hardware edge of the
+     * same frame when changing producers. Both use the original notify path. */
+    if (g_WaveLastNotify[Target] != 0 && g_WaveLastWasHw[Target] != Hardware &&
+        now - g_WaveLastNotify[Target] < g_WaveQpcFrequency / (2u * hz)) {
+        return FALSE;
+    }
+    BOOLEAN notified = Target == 0 ? VsyncNotifyRoutine(NULL) : DpVsyncNotifyRoutine(NULL);
+    if (notified) {
+        g_WaveLastNotify[Target] = now;
+        g_WaveLastWasHw[Target] = Hardware;
+        if (Hardware) {
+            KIRQL irql = DispWaveLock();
+            A740VblankDelivered(&g_WaveTarget[Target], (uint64_t)now,
+                                (uint64_t)g_WaveQpcFrequency * A740_VBLANK_WATCH_MS / 1000u);
+            DispWaveUnlock(irql);
+        }
+    }
+    return notified;
+}
+
+static BOOLEAN DispWaveNotifySync(PVOID Context)
+{
+    ULONG mask = (ULONG)InterlockedExchange(&g_WaveNotifyMask, 0);
+    BOOLEAN notified = FALSE;
+    UNREFERENCED_PARAMETER(Context);
+    for (ULONG target = 0; target < RTL_NUMBER_OF(g_WaveTarget); ++target) {
+        if (mask & (1u << target)) {
+            notified |= DispWaveDeliver(target, TRUE);
+        }
+    }
+    return notified;
+}
+
+static KDEFERRED_ROUTINE DispWaveDpc;
+static VOID DispWaveDpc(PKDPC Dpc, PVOID Context, PVOID Arg1, PVOID Arg2)
+{
+    UNREFERENCED_PARAMETER(Dpc);
+    UNREFERENCED_PARAMETER(Context);
+    UNREFERENCED_PARAMETER(Arg1);
+    UNREFERENCED_PARAMETER(Arg2);
+    if (g_WaveVblank && InterlockedCompareExchange(&g_WaveNotifyMask, 0, 0) != 0) {
+        BOOLEAN notified;
+        (void)g_DispDxgk.DxgkCbSynchronizeExecution(g_DispDxgk.DeviceHandle,
+                                                  DispWaveNotifySync, NULL, 0, &notified);
+    }
+}
+
+static KDEFERRED_ROUTINE DispWaveWakeDpc;
+static KDPC g_WaveWakeDpc;
+
+static VOID DispWaveWakeDpc(PKDPC Dpc, PVOID Context, PVOID Arg1, PVOID Arg2)
+{
+    UNREFERENCED_PARAMETER(Dpc);
+    UNREFERENCED_PARAMETER(Context);
+    UNREFERENCED_PARAMETER(Arg1);
+    UNREFERENCED_PARAMETER(Arg2);
+    KeSetEvent(&g_WaveWake, IO_NO_INCREMENT, FALSE);
+}
+
+BOOLEAN DispVblankIsr(VOID)
+{
+    if (!g_WaveVblank) {
+        return FALSE;
+    }
+    uint64_t now = (uint64_t)KeQueryPerformanceCounter(NULL).QuadPart;
+    KIRQL irql = DispWaveLock();
+    ULONG pending = 0;
+    BOOLEAN changed = FALSE;
+    BOOLEAN notify = FALSE;
+    if (g_WaveVblank && g_WaveOwned != 0u && DispWaveMmioReady()) {
+        ULONG enabled = MmioR32(g_MdpVa, UKE_DPU_INTR_ENABLE);
+        ULONG status = MmioR32(g_MdpVa, UKE_DPU_INTR_STATUS);
+        pending = A740VblankPending(status, enabled, g_WaveOwned);
+        ULONG sticky = 0;
+        if (pending != 0u) {
+            MmioW32(g_MdpVa, UKE_DPU_INTR_CLEAR, pending);
+            ULONG after = MmioR32(g_MdpVa, UKE_DPU_INTR_STATUS);
+            if (after != MAXULONG && (after & pending) != 0u) {
+                MmioW32(g_MdpVa, UKE_DPU_INTR_CLEAR, after & pending);
+                after = MmioR32(g_MdpVa, UKE_DPU_INTR_STATUS);
+            }
+            sticky = after & pending;
+        }
+        for (ULONG target = 0; target < RTL_NUMBER_OF(g_WaveTarget); ++target) {
+            ULONG bit = kWaveIrq[target];
+            if (!(pending & bit)) {
+                continue;
+            }
+            A740_VBLANK *v = &g_WaveTarget[target];
+            A740_VBLANK_MODE before = v->mode;
+            ULONG reason = WaveNoFailure;
+            if (sticky & bit) {
+                (void)A740VblankFail(v);
+                reason = WaveStickyLevel;
+            } else {
+                ULONG frame = MmioR32(g_MdpVa, kWaveFrame[target]);
+                if (A740VblankPulse(v, frame, now, (uint64_t)g_WaveQpcFrequency * A740_VBLANK_WATCH_MS / 1000u)) {
+                    InterlockedOr(&g_WaveNotifyMask, (LONG)(1u << target));
+                    notify = TRUE;
+                }
+                if (v->mode == A740_VBLANK_FAILED) {
+                    reason = v->repeated >= 3u ? WaveRepeatedFrame : WaveTimeout;
+                }
+            }
+            if (v->mode == A740_VBLANK_FAILED) {
+                DispWaveReleaseIrqLocked(bit, TRUE);
+            }
+            if (v->mode != before) {
+                DispWavePublishLocked(target, reason);
+                changed = TRUE;
+            }
+        }
+    }
+    if (changed) {
+        KeInsertQueueDpc(&g_WaveWakeDpc, NULL, NULL);
+    }
+    if (notify) {
+        KeInsertQueueDpc(&g_WaveDpc, NULL, NULL);
+    }
+    DispWaveUnlock(irql);
+    return pending != 0u;
+}
+
+/* g_VsyncLock serializes timer cancellation/arming against the software
+ * callbacks and against topology/power changes. The ISR only publishes modes. */
+static VOID DispWaveApplyTimersLocked(BOOLEAN Rearm)
+{
+    PEX_TIMER timers[] = { g_VsyncTimer, g_DpVsyncTimer };
+    volatile LONG *flags[] = { &g_VsyncEnabled, &g_DpVsyncEnabled };
+    for (ULONG target = 0; target < RTL_NUMBER_OF(timers); ++target) {
+        A740_VBLANK_MODE mode = (A740_VBLANK_MODE)InterlockedCompareExchange(&g_WaveMode[target], 0, 0);
+        BOOLEAN software = A740VblankUsesSoftware(mode) != 0;
+        LONG was = InterlockedExchange(flags[target], software ? 1 : 0);
+        if (!software) {
+            if (was) {
+                (void)ExCancelTimer(timers[target], NULL);
+            }
+        } else if (!was || Rearm) {
+            EXT_SET_PARAMETERS params;
+            LONGLONG delay = mode == A740_VBLANK_FAILED ? 1 :
+                (target == 0 ? DispComputeNextVsyncDelay100ns(g_TargetHz, TRUE) :
+                               DispComputeNextDpVsyncDelay100ns(TRUE));
+            ExInitializeSetTimerParameters(&params);
+            params.NoWakeTolerance = 0;
+            (void)ExSetTimer(timers[target], -delay, 0, &params);
+        }
+    }
+}
+
+static VOID DispWaveConfigureLocked(ULONG Requested, BOOLEAN Rearm)
+{
+    uint64_t now = (uint64_t)KeQueryPerformanceCounter(NULL).QuadPart;
+    KIRQL irql = DispWaveLock();
+    BOOLEAN ready = DispWaveMmioReady();
+    ULONG eligible = (g_IntfTimingValid ? 1u : 0u) | (g_DpActive != 0 ? 2u : 0u);
+    DispWaveReleaseIrqLocked(0, ready);
+    for (ULONG target = 0; target < RTL_NUMBER_OF(g_WaveTarget); ++target) {
+        ULONG mask = 1u << target;
+        A740_VBLANK *v = &g_WaveTarget[target];
+        ULONG reason = WaveNoFailure;
+        if (!(Requested & mask)) {
+            if (v->mode == A740_VBLANK_OFF) {
+                continue;
+            }
+            DispWaveReleaseIrqLocked(kWaveIrq[target], ready);
+            A740VblankStop(v);
+        } else if (v->mode == A740_VBLANK_OFF || ((eligible ^ g_WaveEligible) & mask)) {
+            DispWaveReleaseIrqLocked(kWaveIrq[target], ready);
+            ULONG enabled = ready && (eligible & mask) ? MmioR32(g_MdpVa, UKE_DPU_INTR_ENABLE) : MAXULONG;
+            BOOLEAN arm = enabled != MAXULONG && !(enabled & kWaveIrq[target]);
+            A740VblankStart(v, arm, now, (uint64_t)g_WaveQpcFrequency * A740_VBLANK_PROBE_MS / 1000u);
+            if (arm) {
+                g_WaveOwned |= kWaveIrq[target];
+                MmioW32(g_MdpVa, UKE_DPU_INTR_CLEAR, kWaveIrq[target]);
+                MmioW32(g_MdpVa, UKE_DPU_INTR_ENABLE, enabled | kWaveIrq[target]);
+                (void)MmioR32(g_MdpVa, UKE_DPU_INTR_ENABLE);
+            } else {
+                reason = WaveRegisterUnavailable;
+            }
+        } else {
+            continue;
+        }
+        DispWavePublishLocked(target, reason);
+    }
+    g_WaveEligible = eligible;
+    DispWaveUnlock(irql);
+    DispWaveApplyTimersLocked(Rearm);
+    KeSetEvent(&g_WaveWake, IO_NO_INCREMENT, FALSE);
+}
+
+static KSTART_ROUTINE DispWaveThread;
+static VOID DispWaveThread(PVOID Context)
+{
+    PVOID waits[] = { &g_WaveStop, &g_WaveWake };
+    A740_VBLANK_MODE logged[2] = { A740_VBLANK_OFF, A740_VBLANK_OFF };
+    UNREFERENCED_PARAMETER(Context);
+
+    while (KeReadStateEvent(&g_WaveStop) == 0) {
+        uint64_t deadline = 0;
+        A740_VBLANK_MODE modes[2];
+        uint64_t counts[2];
+        ULONG reasons[2];
+        KIRQL vsIrql;
+        KeAcquireSpinLock(&g_VsyncLock, &vsIrql);
+        uint64_t now = (uint64_t)KeQueryPerformanceCounter(NULL).QuadPart;
+        KIRQL irql = DispWaveLock();
+        if (g_WaveDeferredMask != 0u && g_WaveVblank && !g_WaveStopping && !g_DispLowPower) {
+            DispWaveReleaseIrqLocked(0, DispWaveMmioReady());
+        }
+        for (ULONG target = 0; target < RTL_NUMBER_OF(g_WaveTarget); ++target) {
+            A740_VBLANK *v = &g_WaveTarget[target];
+            if (A740VblankExpire(v, now)) {
+                DispWaveReleaseIrqLocked(kWaveIrq[target], DispWaveMmioReady());
+                DispWavePublishLocked(target, WaveTimeout);
+            }
+            if (v->deadline != 0 && (deadline == 0 || v->deadline < deadline)) {
+                deadline = v->deadline;
+            }
+            modes[target] = v->mode;
+            counts[target] = v->count;
+            reasons[target] = g_WaveReason[target];
+        }
+        DispWaveUnlock(irql);
+        if (g_WaveVblank) {
+            DispWaveApplyTimersLocked(FALSE);
+        }
+        KeReleaseSpinLock(&g_VsyncLock, vsIrql);
+
+        for (ULONG target = 0; target < RTL_NUMBER_OF(logged); ++target) {
+            if (logged[target] != modes[target]) {
+                LogPrint("disp: DPU VBlank target=%u mode=%s hw-count=%llu reason=%s\n", target,
+                         kWaveModeName[modes[target]], counts[target], kWaveReasonName[reasons[target]]);
+                logged[target] = modes[target];
+            }
+        }
+        BOOLEAN precision = A740VblankNeedsPrecision(modes[0], modes[1]) != 0;
+        if (precision != g_TimerResSet) {
+            ULONG actual = ExSetTimerResolution(5000u, precision);
+            g_TimerResSet = precision;
+            LogPrint("disp: DPU VBlank 0.5 ms request %s; platform=%u (100ns)\n",
+                     precision ? "acquired" : "released", actual);
+        }
+        LARGE_INTEGER timeout = { 0 };
+        if (deadline != 0) {
+            now = (uint64_t)KeQueryPerformanceCounter(NULL).QuadPart;
+            if (deadline > now) {
+                timeout.QuadPart = -(LONGLONG)((deadline - now) * 10000000ULL / (uint64_t)g_WaveQpcFrequency);
+            }
+        }
+        (void)KeWaitForMultipleObjects(RTL_NUMBER_OF(waits), waits, WaitAny, Executive, KernelMode,
+                                       FALSE, deadline != 0 ? &timeout : NULL, NULL);
+    }
+    if (g_TimerResSet) {
+        ULONG actual = ExSetTimerResolution(5000u, FALSE);
+        g_TimerResSet = FALSE;
+        LogPrint("disp: DPU VBlank 0.5 ms request released at stop; platform=%u (100ns)\n", actual);
+    }
+    PsTerminateSystemThread(STATUS_SUCCESS);
+}
+
+static VOID DispWaveStart(BOOLEAN DpuLine)
+{
+    LARGE_INTEGER freq;
+    OBJECT_ATTRIBUTES oa;
+    if (!DpuLine || g_DispDxgk.DxgkCbSynchronizeExecution == NULL) {
+        return;
+    }
+    (void)KeQueryPerformanceCounter(&freq);
+    if (freq.QuadPart <= 0) {
+        return;
+    }
+    g_WaveQpcFrequency = freq.QuadPart;
+    g_WaveEligible = g_WaveOwned = g_WaveDeferredMask = 0;
+    g_WavePanelOff = 0;
+    g_WaveStopping = FALSE;
+    g_WaveNotifyMask = 0;
+    RtlZeroMemory(g_WaveTarget, sizeof(g_WaveTarget));
+    RtlZeroMemory((PVOID)g_WaveMode, sizeof(g_WaveMode));
+    RtlZeroMemory(g_WaveReason, sizeof(g_WaveReason));
+    RtlZeroMemory(g_WaveLastNotify, sizeof(g_WaveLastNotify));
+    KeInitializeDpc(&g_WaveDpc, DispWaveDpc, NULL);
+    KeInitializeDpc(&g_WaveWakeDpc, DispWaveWakeDpc, NULL);
+    KeInitializeEvent(&g_WaveWake, SynchronizationEvent, FALSE);
+    KeInitializeEvent(&g_WaveStop, NotificationEvent, FALSE);
+    InitializeObjectAttributes(&oa, NULL, OBJ_KERNEL_HANDLE, NULL, NULL);
+    NTSTATUS status = PsCreateSystemThread(&g_WaveThread, SYNCHRONIZE, &oa, NULL, NULL, DispWaveThread, NULL);
+    if (NT_SUCCESS(status)) {
+        InterlockedExchange(&g_WaveVblank, 1);
+    }
+    LogPrint("disp: DPU VBlank backend=%u worker-status=0x%08x\n", g_WaveVblank ? 1u : 0u, status);
+}
+
+static VOID DispWaveJoin(VOID)
+{
+    if (g_WaveThread != NULL) {
+        KeSetEvent(&g_WaveStop, IO_NO_INCREMENT, FALSE);
+        (void)ZwWaitForSingleObject(g_WaveThread, FALSE, NULL);
+        ZwClose(g_WaveThread);
+        g_WaveThread = NULL;
+        LogPrint("disp: DPU VBlank final hw-count target0=%llu target1=%llu\n",
+                 g_WaveTarget[0].count, g_WaveTarget[1].count);
+    }
+}
+#else
+BOOLEAN DispVblankIsr(VOID)
+{
+    return FALSE;
+}
+#endif
+
+static BOOLEAN DispSoftwareVsyncNotify0(PVOID Context)
+{
+#ifdef ADRENO_TARGET_UKE
+    if (g_WaveVblank) {
+        return DispWaveDeliver(0, FALSE);
+    }
+#endif
+    return VsyncNotifyRoutine(Context);
+}
+
+static BOOLEAN DispSoftwareVsyncNotify1(PVOID Context)
+{
+#ifdef ADRENO_TARGET_UKE
+    if (g_WaveVblank) {
+        return DispWaveDeliver(1, FALSE);
+    }
+#endif
+    return DpVsyncNotifyRoutine(Context);
+}
+
 static PVOID g_DispPowerCbReg = NULL;
 /* Shared internal-panel / external-DP state broadcast -> NovatekTouch (\Callback\WinShengPanelState):
  * bits [31:24] = 0x50 ('P') magic, bit 0 = internal panel ON, bit 1 = external DP active.
@@ -1608,7 +2036,7 @@ static NTSTATUS DispConsoleDisplayCb(LPCGUID SettingGuid, PVOID Value, ULONG Val
 
 static BOOLEAN DispReleaseMappings(VOID);
 
-NTSTATUS DispStart(PDXGKRNL_INTERFACE Dxgk)
+NTSTATUS DispStart(PDXGKRNL_INTERFACE Dxgk, BOOLEAN DpuLine)
 {
     NTSTATUS st;
 
@@ -1851,9 +2279,18 @@ NTSTATUS DispStart(PDXGKRNL_INTERFACE Dxgk)
         return STATUS_INSUFFICIENT_RESOURCES;
     }
     KeInitializeDpc(&g_ScanDpc, ScanDpc, NULL);
+#ifdef ADRENO_TARGET_UKE
+    DispWaveStart(DpuLine);
+#else
+    UNREFERENCED_PARAMETER(DpuLine);
+#endif
     g_DispStarted = TRUE;
 
-    if (!g_TimerResSet) {
+    if (!g_TimerResSet
+#ifdef ADRENO_TARGET_UKE
+        && !g_WaveVblank
+#endif
+        ) {
         ULONG actualRes = ExSetTimerResolution(5000u, TRUE);
         g_TimerResSet = TRUE;
         LogPrint("disp: ExSetTimerResolution(5000, TRUE) -> %u (100ns)\n", actualRes);
@@ -1955,9 +2392,24 @@ VOID DispStop(VOID)
         ObDereferenceObject(g_PanelStateCbObj);
         g_PanelStateCbObj = NULL;
     }
+#ifdef ADRENO_TARGET_UKE
+    KeAcquireSpinLock(&g_VsyncLock, &irql);
+    if (g_WaveVblank) {
+        g_WaveStopping = TRUE;
+        DispWaveConfigureLocked(0, FALSE);
+    }
+    KeReleaseSpinLock(&g_VsyncLock, irql);
+#endif
     DpStop();
     KeAcquireSpinLock(&g_VsyncLock, &irql);
     g_DispStarted = FALSE;
+#ifdef ADRENO_TARGET_UKE
+    if (g_WaveVblank) {
+        KIRQL irqIrql = DispWaveLock();
+        InterlockedExchange(&g_WaveVblank, 0);
+        DispWaveUnlock(irqIrql);
+    }
+#endif
     InterlockedExchange(&g_ChildRelationsReady, 0);
     InterlockedExchange(&g_DpResyncRequested, 0);
     InterlockedExchange(&g_ActiveRotation, (LONG)A740_ROT_IDENTITY);
@@ -1976,6 +2428,10 @@ VOID DispStop(VOID)
         (void)ExCancelTimer(dvt, NULL);
     }
     KeReleaseSpinLock(&g_VsyncLock, irql);
+
+#ifdef ADRENO_TARGET_UKE
+    DispWaveJoin();
+#endif
 
     if (vt != NULL) {
         (void)ExDeleteTimer(vt, TRUE, TRUE, NULL);
@@ -2004,7 +2460,7 @@ VOID DispStop(VOID)
     KeFlushQueuedDpcs();
 
     if (g_TimerResSet) {
-        (void)ExSetTimerResolution(0u, FALSE);
+        (void)ExSetTimerResolution(5000u, FALSE);
         g_TimerResSet = FALSE;
     }
 
@@ -2113,6 +2569,16 @@ static VOID DispVsyncRecomputeLocked(BOOLEAN RearmIfRunning)
                              InterlockedCompareExchange(&g_VsyncEnabledSrc[t0Src], 0, 0) != 0);
     BOOLEAN t1En = (BOOLEAN)(t1Src >= 0 && t1Src < 2 &&
                              InterlockedCompareExchange(&g_VsyncEnabledSrc[t1Src], 0, 0) != 0);
+#ifdef ADRENO_TARGET_UKE
+    if (g_WaveVblank) {
+        ULONG requested = 0;
+        if (!g_DispLowPower && !g_WaveStopping) {
+            requested = (t0En && !g_WavePanelOff ? 1u : 0u) | (t1En ? 2u : 0u);
+        }
+        DispWaveConfigureLocked(requested, RearmIfRunning);
+        return;
+    }
+#endif
     LONG wasT0 = InterlockedExchange(&g_VsyncEnabled, t0En ? 1 : 0);
     LONG wasT1 = InterlockedExchange(&g_DpVsyncEnabled, t1En ? 1 : 0);
 
@@ -2140,6 +2606,27 @@ static VOID DispVsyncRecomputeLocked(BOOLEAN RearmIfRunning)
         }
     }
 }
+
+#ifdef ADRENO_TARGET_UKE
+static VOID DispWaveRefresh(VOID)
+{
+    KIRQL irql;
+    if (g_WaveVblank) {
+        KeAcquireSpinLock(&g_VsyncLock, &irql);
+        if (g_WaveVblank) {
+            DispVsyncRecomputeLocked(FALSE);
+        }
+        KeReleaseSpinLock(&g_VsyncLock, irql);
+    }
+}
+
+static VOID DispWavePanelPower(BOOLEAN Off)
+{
+    if (g_WaveVblank && InterlockedExchange(&g_WavePanelOff, Off ? 1 : 0) != (Off ? 1 : 0)) {
+        DispWaveRefresh();
+    }
+}
+#endif
 
 VOID DispVsyncEnableSource(UINT SrcId, BOOLEAN Enable)
 {
@@ -3537,6 +4024,9 @@ static BOOLEAN DispDpPipelineDisable(VOID)
         }
         g_DpLastDirectPa = 0ULL;
         InterlockedExchange(&g_DpDirectFlipBusy, 0);
+#ifdef ADRENO_TARGET_UKE
+        DispWaveRefresh();
+#endif
         DispDpMakeMdpIo(&io);
         a740_dpu9_dp_disable(&io);
         LogPrint("disp: DPU9 INTF_0 (DP) pipeline disabled (intfSt=0x%x)\n",
@@ -4125,6 +4615,13 @@ static VOID DispEnterLowPower(VOID)
     if (InterlockedExchange(&g_DispLowPower, 1) != 0) {
         return;
     }
+#ifdef ADRENO_TARGET_UKE
+    if (g_WaveVblank) {
+        DispWaveRefresh();
+        EngNotifyFState(2u);
+        return;
+    }
+#endif
     KeAcquireSpinLock(&g_VsyncLock, &irql);
     {
         LONG mask = (InterlockedCompareExchange(&g_VsyncEnabledSrc[0], 0, 0) ? 1 : 0) |
@@ -4157,6 +4654,12 @@ static VOID DispExitLowPower(VOID)
         return;
     }
     EngNotifyFState(0u);
+#ifdef ADRENO_TARGET_UKE
+    if (g_WaveVblank) {
+        DispWaveRefresh();
+        return;
+    }
+#endif
     if (KeGetCurrentIrql() == PASSIVE_LEVEL && !g_TimerResSet) {
         (VOID)ExSetTimerResolution(5000u, TRUE);
         g_TimerResSet = TRUE;
@@ -4214,6 +4717,9 @@ NTSTATUS DispSetPowerState(ULONG Uid, DEVICE_POWER_STATE Ps, POWER_ACTION Action
     if (Uid == 0u || Uid == DISPLAY_ADAPTER_HW_ID) {
         if (Ps != PowerDeviceD0) {
             InterlockedExchange(&g_DisplayBlank, 1);
+#ifdef ADRENO_TARGET_UKE
+            DispWavePanelPower(TRUE);
+#endif
             InterlockedExchange(&g_TargetDbv, 0);
 #ifdef ADRENO_TARGET_UKE
             systemDown = systemDown || g_UkeSystemPowerDown != 0;
@@ -4256,6 +4762,9 @@ NTSTATUS DispSetPowerState(ULONG Uid, DEVICE_POWER_STATE Ps, POWER_ACTION Action
             USHORT dbv = g_PctToDbv[pct];
             DispExitLowPower();
             InterlockedExchange(&g_DisplayBlank, 0);
+#ifdef ADRENO_TARGET_UKE
+            DispWavePanelPower(FALSE);
+#endif
             InterlockedExchange(&g_TargetDbv, (LONG)dbv);
             g_ShadowDirty = TRUE;
             DispKickScanout();
@@ -4802,6 +5311,9 @@ NTSTATUS DispCommitVidPn(PDXGKRNL_INTERFACE Dxgk, const DXGKARG_COMMITVIDPN *A)
 
     /* Target 0 (Internal Dual-DSI Panel): blank framebuffer & power off KTZ8866 backlight when
      * removed from active topology (e.g. "Second screen only") or powered off; restore when back! */
+#ifdef ADRENO_TARGET_UKE
+    DispWavePanelPower(!hasTgt0 || A->Flags.PathPoweredOff);
+#endif
     if (!hasTgt0 || A->Flags.PathPoweredOff) {
         if (prevTgt0Src >= 0 || InterlockedCompareExchange(&g_AppliedDbv, 0, 0) != 0) {
             InterlockedExchange(&g_DisplayBlank, 1);

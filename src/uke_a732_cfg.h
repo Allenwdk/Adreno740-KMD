@@ -13,6 +13,17 @@
 
 #ifdef ADRENO_TARGET_UKE
 
+/* GPU0 _CRS order and SM7675 DPU 10.1 MDP_SSPP_TOP0_INTR (MDP base 0x0ae01000).
+ * The catalog's INTF_1 VSync is bit 27. INTF_0 follows the SM8650/SM8550 TOP0
+ * layout at bit 25; verify it against advancing INTF_0 frames before handoff. */
+#define UKE_KGSL_GSI            0x14Cu
+#define UKE_DPU_GSI             0x073u
+#define UKE_DPU_INTR_ENABLE     0x010u
+#define UKE_DPU_INTR_STATUS     0x014u
+#define UKE_DPU_INTR_CLEAR      0x018u
+#define UKE_DPU_INTF0_VSYNC     (1u << 25)
+#define UKE_DPU_INTF1_VSYNC     (1u << 27)
+
 #define UKE_A732_CHIP_ID        0x43030B00ULL
 #define UKE_A732_GPU_ID         732ULL
 #define UKE_A732_GMU_CHIP_ID    0x070B0000U

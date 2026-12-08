@@ -187,6 +187,7 @@ typedef struct _A740_ADAPTER {
     PDEVICE_OBJECT    Pdo;
     DXGKRNL_INTERFACE Dxgk;
     BOOLEAN           Started;
+    BOOLEAN           DpuLine;
     ULONG             LastSubmittedFence[A740_NUM_NODES];
     ULONG             LastCompletedFence[A740_NUM_NODES];
 } A740_ADAPTER;
@@ -279,7 +280,7 @@ UINT      HwCurrentFState(VOID);
 ULONGLONG HwCurrentFreqHz(VOID);
 BOOLEAN   HwIfpcEnabled(VOID);
 VOID      HwRecordInterruptEntry(VOID);
-BOOLEAN   HwIsr(PBOOLEAN QueueDpc);
+BOOLEAN   HwIsr(PBOOLEAN QueueDpc, BOOLEAN RequirePending);
 VOID      HwDpc(VOID);
 ULONG     HwIrqCount(VOID);
 ULONGLONG HwReadGpuBusyCycles(VOID);
@@ -371,7 +372,8 @@ VOID     EngKickScanout(VOID);
 VOID     EngNotifyFState(UINT FState);
 
 /* disp.c */
-NTSTATUS DispStart(PDXGKRNL_INTERFACE Dxgk);
+NTSTATUS DispStart(PDXGKRNL_INTERFACE Dxgk, BOOLEAN DpuLine);
+BOOLEAN  DispVblankIsr(VOID);
 VOID     DispStop(VOID);
 VOID     DispGetPostInfo(DXGK_DISPLAY_INFORMATION *Info);
 VOID     DispAllocDestroyed(A740_ALLOCATION *Al);
