@@ -97,4 +97,23 @@ static inline int a740_mpo3_validate_single_plane(
     return 1;
 }
 
+/* Target-aware abort predicate for DispWaitFlipFence():
+ * Target 0 (internal DSI) checks tgt0_blank; Target 1 (external DP) checks dp_active/dp_visible
+ * and MUST NEVER abort when Target 0 is blanked in Second-screen-only mode! */
+static inline int a740_disp_flip_wait_aborted(
+    int disp_started,
+    int is_dp_target,
+    int tgt0_blank,
+    int dp_active,
+    int dp_visible
+) {
+    if (!disp_started) {
+        return 1;
+    }
+    if (is_dp_target) {
+        return (!dp_active || !dp_visible) ? 1 : 0;
+    }
+    return tgt0_blank ? 1 : 0;
+}
+
 #endif /* A740_DISP_FLIP_SYNC_H */

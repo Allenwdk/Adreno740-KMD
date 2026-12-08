@@ -2960,6 +2960,7 @@ static BOOLEAN DispTryImmediateDirectFlip(A740_ALLOCATION *Al, PHYSICAL_ADDRESS 
 static BOOLEAN DispWaitFlipFence(A740_ALLOCATION *Al,
                                  PVOID volatile *ActiveFlipPtr,
                                  ULONG WaitFence,
+                                 BOOLEAN IsDpTarget,
                                  BOOLEAN *OutSuperseded)
 {
     const ULONG sliceMs   = 50u;
@@ -2973,7 +2974,12 @@ static BOOLEAN DispWaitFlipFence(A740_ALLOCATION *Al,
         return TRUE;
     }
     while (waitedMs < maxWaitMs) {
-        if (!g_DispStarted || InterlockedCompareExchange(&g_DisplayBlank, 0, 0) != 0) {
+        if (a740_disp_flip_wait_aborted(
+                g_DispStarted ? 1 : 0,
+                IsDpTarget ? 1 : 0,
+                InterlockedCompareExchange(&g_DisplayBlank, 0, 0) != 0 ? 1 : 0,
+                InterlockedCompareExchange(&g_DpActive, 0, 0) != 0 ? 1 : 0,
+                InterlockedCompareExchange(&g_DpVisible, 0, 0) != 0 ? 1 : 0)) {
             return FALSE;
         }
         if (ActiveFlipPtr != NULL &&
@@ -3027,7 +3033,7 @@ VOID DispScanoutWork(VOID)
             ULONG waitFence = MsmBoMaxInFlightFence(al->Bo);
             if (waitFence != 0u) {
                 BOOLEAN superseded = FALSE;
-                if (!DispWaitFlipFence(al, (PVOID volatile *)&g_FlipAlloc, waitFence, &superseded)) {
+                if (!DispWaitFlipFence(al, (PVOID volatile *)&g_FlipAlloc, waitFence, FALSE, &superseded)) {
                     if (!superseded) {
                         /* Never flip an unrendered stale backbuffer (prevents frame rollback/twitch);
                          * keep current valid frame on panel while acknowledging DWM PresentId cleanly. */
@@ -3954,7 +3960,7 @@ static VOID DispDpScanoutWork(VOID)
             ULONG waitFence = MsmBoMaxInFlightFence(al->Bo);
             if (waitFence != 0u) {
                 BOOLEAN superseded = FALSE;
-                if (!DispWaitFlipFence(al, (PVOID volatile *)&g_DpFlipAlloc, waitFence, &superseded)) {
+                if (!DispWaitFlipFence(al, (PVOID volatile *)&g_DpFlipAlloc, waitFence, TRUE, &superseded)) {
                     if (!superseded) {
                         g_DpCommittedAddr = addr;
                         if (dpPendingId != 0) {
