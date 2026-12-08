@@ -416,7 +416,7 @@ static NTSTATUS QueryAdapterInfoInner(const A740_ADAPTER *A, const DXGKARG_QUERY
         c->SupportPerEngineTDR = FALSE;
         c->SupportDirectFlip = TRUE;
         c->SupportMultiPlaneOverlay = TRUE;
-        c->SupportMultiPlaneOverlayImmediateFlip = TRUE;
+        c->SupportMultiPlaneOverlayImmediateFlip = FALSE; /* DPU9 Video-Mode DSI CTL_FLUSH latches strictly on VBlank; FALSE prevents early front-buffer release */
         c->MaxOverlayPlanes = DPU9_MPO_MAX_PLANES;
         c->GpuEngineTopology.NbAsymetricProcessingNodes = A740_NUM_NODES;
         c->GammaRampCaps.Gamma_Rgb256x3x16 = 1;

@@ -156,6 +156,8 @@ static volatile LONG            g_MpoActive = 0;
 #define DPU_INTF_TIMING_EN          0x000u
 #define DPU_INTF_HSYNC_CTL          0x008u
 #define DPU_INTF_VSYNC_PERIOD_F0    0x00Cu
+#define DPU_INTF_UNDERFLOW_COLOR    0x018u
+#define DPU_INTF_FRAME_UNDERRUN_CNT 0x03Cu
 #define DPU_INTF_FRAME_LINE_CNT_EN  0x0A8u
 #define DPU_INTF_FRAME_COUNT_REG    0x0ACu
 #define DPU_INTF_LINE_COUNT_REG     0x0B0u
@@ -198,6 +200,7 @@ typedef struct _A740_MPO_LAYER_STATE {
     ULONG            AlphaBlend;
     ULONG            FlipFlags;
     ULONG            ColorSpace;
+    ULONG            InputFlags;
 } A740_MPO_LAYER_STATE;
 
 typedef struct _A740_MPO_LAYER_LATCH {
@@ -2040,11 +2043,22 @@ NTSTATUS DispStart(PDXGKRNL_INTERFACE Dxgk)
                     ULONG lFmt   = MmioR32(g_MdpVa, leftOff + DPU9_MPO_SSPP_SRC_FORMAT);
                     ULONG lm0Sz  = MmioR32(g_MdpVa, DPU9_MPO_LM0_OFF + DPU9_MPO_LM_OUT_SIZE);
                     ULONG lm1Sz  = MmioR32(g_MdpVa, DPU9_MPO_LM1_OFF + DPU9_MPO_LM_OUT_SIZE);
+                    ULONG ablOp  = MmioR32(g_MdpVa, leftOff + DPU9_MPO_SSPP_SRC_OP_MODE);
+                    ULONG ablDng = MmioR32(g_MdpVa, leftOff + DPU9_MPO_SSPP_DANGER_LUT);
+                    ULONG ablSaf = MmioR32(g_MdpVa, leftOff + DPU9_MPO_SSPP_SAFE_LUT);
+                    ULONG ablCq0 = MmioR32(g_MdpVa, leftOff + DPU9_MPO_SSPP_CREQ_LUT_0);
+                    ULONG ablCq1 = MmioR32(g_MdpVa, leftOff + DPU9_MPO_SSPP_CREQ_LUT_1);
+                    ULONG ablQos = MmioR32(g_MdpVa, leftOff + DPU9_MPO_SSPP_QOS_CTRL);
+                    ULONG ablCdp = MmioR32(g_MdpVa, leftOff + DPU9_MPO_SSPP_CDP_CNTL);
+                    ULONG ablUfc = MmioR32(g_MdpVa, DPU_INTF1_OFFSET + DPU_INTF_UNDERFLOW_COLOR);
+                    ULONG ablUdr = MmioR32(g_MdpVa, DPU_INTF1_OFFSET + DPU_INTF_FRAME_UNDERRUN_CNT);
                     LogPrint("disp: DPU9 pipes discovered left=0x%x right=0x%x xyMode=%u ctl=0x%x fetch=0x%x unpack=0x%08x/0x%08x zeroCopy=deferred\n",
                              leftOff, rightOff, rightUsesSrcXy ? 1u : 0u, ctlOff, fetchAct,
                              g_OrigLeftUnpack, g_OrigRightUnpack);
                     LogPrint("disp: DPU9 ABL state ctlLm=0x%08x/0x%08x lmOp=0x%08x/0x%08x lmSz=0x%08x/0x%08x outXy=0x%08x/0x%08x fmt=0x%08x\n",
                              ctlLm0, ctlLm1, g_OrigLm0Op, g_OrigLm1Op, lm0Sz, lm1Sz, lOutXy, rOutXy, lFmt);
+                    LogPrint("disp: DPU9 ABL qos op=0x%x dng=0x%x saf=0x%x cq=0x%x/0x%x qos=0x%x cdp=0x%x ufCol=0x%x udr=%u\n",
+                             ablOp, ablDng, ablSaf, ablCq0, ablCq1, ablQos, ablCdp, ablUfc, ablUdr);
                 }
             } else {
                 LogPrint("disp: DPU9 probe fb=0x%x/0x%x -> left=0x%x right=0x%x xyMode=%u ctl=0x%x fetch=0x%x (using safe copy)\n",
@@ -6819,11 +6833,27 @@ static VOID DispMpoCommitPlanLocked(
     if (IsPassive &&
         (g_MpoHwCommitCount <= 12u ||
          (Plan->stage_count >= 2u && g_MpoMultiPlaneCommitCount <= 16u) ||
+         (Plan->stage_count >= 2u && g_MpoMultiPlaneCommitCount >= 200u && g_MpoMultiPlaneCommitCount <= 225u) ||
          (g_MpoHwCommitCount % 300u) == 0u)) {
-        LogPrint("disp: MPO3 HW commit #%u stages=%u pipes=%u iflip=%u(tot=%u) reconfig=%u multiTot=%u fetch=0x%x flush=0x%x\n",
+        ULONG udrCnt = (g_MdpVa != NULL) ? MmioR32(g_MdpVa, DPU_INTF1_OFFSET + DPU_INTF_FRAME_UNDERRUN_CNT) : 0u;
+        ULONG lineNow = g_IntfTimingValid ? MmioR32(g_MdpVa, DPU_INTF1_OFFSET + DPU_INTF_LINE_COUNT_REG) : 0u;
+        ULONG l1Addr = 0u, l0Addr = 0u;
+        for (ULONG pi = 0u; pi < Plan->pipe_count; pi++) {
+            if (Plan->pipes[pi].layer_index == 0u && l0Addr == 0u) l0Addr = Plan->pipes[pi].src0_addr;
+            if (Plan->pipes[pi].layer_index == 1u && l1Addr == 0u) l1Addr = Plan->pipes[pi].src0_addr;
+        }
+        ULONG l1BoF = (Layers[1].Alloc && Layers[1].Alloc->Bo) ? Layers[1].Alloc->Bo->LastFence : 0u;
+        ULONG l1FastF = (Layers[1].Alloc && Layers[1].Alloc->Bo) ? MsmBoLastFenceFast(Layers[1].Alloc->Bo) : 0u;
+        ULONG hwDone = HwCompletedFence();
+        LogPrint("disp: MPO3 HW commit #%u stages=%u pipes=%u iflip=%u(tot=%u) reconfig=%u multiTot=%u fetch=0x%x flush=0x%x udr=%u fr=%u ln=%u flB=0x%x L0=(%llu,0x%x) L1=(%llu,0x%x,in=0x%x,bf=%u,ff=%u,dn=%u,lat=%lld,seq=%ld)\n",
                  g_MpoHwCommitCount, Plan->stage_count, Plan->pipe_count,
                  cRes.fast_iflip, g_MpoFastIflipCount, cRes.full_reconfig,
-                 g_MpoMultiPlaneCommitCount, Plan->fetch_pipe_active, cRes.flush_written);
+                 g_MpoMultiPlaneCommitCount, Plan->fetch_pipe_active, cRes.flush_written,
+                 udrCnt, frameBefore, lineNow, ctlFlushBefore,
+                 Layers[0].PresentId, l0Addr,
+                 Layers[1].PresentId, l1Addr, Layers[1].InputFlags, l1BoF, l1FastF, hwDone,
+                 InterlockedCompareExchange64(&g_MpoLayerLatch[1].LatchedPresentId, 0, 0),
+                 InterlockedCompareExchange(&g_MpoLayerLatch[1].FlushPendingSeq, 0, 0));
     }
 }
 
@@ -7019,18 +7049,17 @@ NTSTATUS DispGetMultiPlaneOverlayCaps(DXGKARG_GETMULTIPLANEOVERLAYCAPS *A)
         A->MaxPlanes = 1u;
         A->MaxRGBPlanes = 1u;
         A->MaxYUVPlanes = 0u;
-        A->OverlayCaps.Immediate = 1u;
         A->MaxStretchFactor = 1.0f;
         A->MaxShrinkFactor = 1.0f;
     } else {
-        /* Target 0 (Internal 3K Dual-DSI on VIG0+VIG1 + DMA0..5): full 4-plane MPO3 + iFlip */
+        /* Target 0 (Internal 3K Dual-DSI on VIG0+VIG1 + DMA0..5): full 4-plane MPO3 + VSync iFlip.
+         * Leave OverlayCaps.Immediate=0 because DPU9 Video-Mode DSI CTL_FLUSH latches strictly on VBlank! */
         A->MaxPlanes = DPU9_MPO_MAX_PLANES;
         A->MaxRGBPlanes = DPU9_MPO_MAX_PLANES;
         A->MaxYUVPlanes = 1u; /* VIG0+VIG1 NV12 CSC10 + QSEED4 */
         A->OverlayCaps.StretchRGB = 1u;
         A->OverlayCaps.StretchYUV = 1u;
         A->OverlayCaps.BilinearFilter = 1u;
-        A->OverlayCaps.Immediate = 1u;
         A->MaxStretchFactor = 8.0f;
         A->MaxShrinkFactor = 0.25f;
     }
@@ -7299,6 +7328,7 @@ NTSTATUS DispSetVidPnSourceAddressWithMultiPlaneOverlay3(DXGKARG_SETVIDPNSOURCEA
             A740_MPO_LAYER_STATE *ls = &g_MpoLayers[p->LayerIndex];
             ls->Touched = TRUE;
             ls->PresentId = p->PresentId; /* Preserve disable PresentId too (required by WDDM MPO3!) */
+            ls->InputFlags = p->InputFlags.Value;
             if (!p->InputFlags.Enabled) {
                 ls->Enabled = FALSE;
                 ls->Alloc = NULL;
