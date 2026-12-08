@@ -1070,3 +1070,30 @@ uint64_t A740GicPickHealRouter(uint64_t cur_router, uint64_t cur_mpidr)
     (void)cur_mpidr;
     return 0ULL;
 }
+
+int A740HangcheckShouldExtend(uint32_t prev_done_fence, uint32_t cur_done_fence,
+                              uint32_t prev_rptr, uint32_t cur_rptr,
+                              uint64_t prev_ib1_base, uint64_t cur_ib1_base,
+                              uint32_t prev_ib1_rem, uint32_t cur_ib1_rem,
+                              uint64_t prev_busy_cycles, uint64_t cur_busy_cycles,
+                              uint32_t rbbm_status, uint32_t rbbm_int0, uint32_t cp_int,
+                              uint32_t retries_used)
+{
+    if (retries_used >= A740_HANGCHECK_PROGRESS_RETRIES) {
+        return 0;
+    }
+    if (cp_int != 0u || (rbbm_int0 & A740_RBBM_INT_0_FAULT_MASK) != 0u) {
+        return 0;
+    }
+    if (cur_done_fence != prev_done_fence) {
+        return 1;
+    }
+    if (cur_rptr != prev_rptr || cur_ib1_base != prev_ib1_base || cur_ib1_rem != prev_ib1_rem) {
+        return 1;
+    }
+    if ((rbbm_status & A740_RBBM_STATUS_SHADER_ACTIVE_MASK) != 0u &&
+        cur_busy_cycles > prev_busy_cycles) {
+        return 1;
+    }
+    return 0;
+}
