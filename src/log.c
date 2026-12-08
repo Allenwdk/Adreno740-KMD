@@ -3,6 +3,7 @@
  * LogPrint() copies into a 256 KiB non-paged circular buffer under a microsecond spinlock
  * (safe at PASSIVE_LEVEL and DISPATCH_LEVEL) and wakes a low-priority background flusher. */
 #include "adreno740.h"
+#include "a740_idle_wait.h"
 #include <stdarg.h>
 
 #define A740_LOG_MAX_BYTES   (4u * 1024u * 1024u)
@@ -21,7 +22,9 @@ static volatile LONG  g_LogDropped = 0;
 static KEVENT         g_LogWakeEvent;
 static KEVENT         g_LogFlushEvent;
 static KEVENT         g_LogStopEvent;
+static KMUTEX         g_LogFlushLock;
 static volatile LONG  g_LogFlushRequested = 0;
+static volatile LONG  g_LogFlushCompleted = 0;
 static PETHREAD       g_LogThread = NULL;
 
 static ULONG LogRingDrainChunk(PUCHAR Dst, ULONG Cap)
@@ -51,24 +54,26 @@ static ULONG LogRingDrainChunk(PUCHAR Dst, ULONG Cap)
     return take;
 }
 
-static VOID LogWriteFileBytes(const UCHAR *Buf, ULONG Len)
+static BOOLEAN LogWriteFileBytes(const UCHAR *Buf, ULONG Len)
 {
     IO_STATUS_BLOCK iosb;
     LARGE_INTEGER off;
 
     if (g_File == NULL || Len == 0u || g_LogBytes >= A740_LOG_MAX_BYTES) {
-        return;
+        return FALSE;
     }
     if (g_LogBytes + Len > A740_LOG_MAX_BYTES) {
         Len = (ULONG)(A740_LOG_MAX_BYTES - g_LogBytes);
         if (Len == 0u) {
-            return;
+            return FALSE;
         }
     }
     off.QuadPart = (LONGLONG)g_LogBytes;
     if (NT_SUCCESS(ZwWriteFile(g_File, NULL, NULL, NULL, &iosb, (PVOID)Buf, Len, &off, NULL))) {
         g_LogBytes += iosb.Information;
+        return iosb.Information != 0;
     }
+    return FALSE;
 }
 
 static KSTART_ROUTINE LogWriterThread;
@@ -77,8 +82,7 @@ static VOID LogWriterThread(PVOID Ctx)
     PUCHAR chunk;
     PVOID waits[2];
     LARGE_INTEGER timeout;
-    LARGE_INTEGER lastFlush, freq;
-    BOOLEAN dirty = FALSE;
+    LONGLONG deadline = 0;
 
     UNREFERENCED_PARAMETER(Ctx);
     chunk = (PUCHAR)ExAllocatePool2(POOL_FLAG_NON_PAGED, A740_LOG_CHUNK_BYTES, A740_POOL_TAG);
@@ -89,50 +93,40 @@ static VOID LogWriterThread(PVOID Ctx)
 
     waits[0] = &g_LogStopEvent;
     waits[1] = &g_LogWakeEvent;
-    freq.QuadPart = 0;
-    lastFlush = KeQueryPerformanceCounter(&freq);
-
     for (;;) {
-        ULONG got;
-        while ((got = LogRingDrainChunk(chunk, A740_LOG_CHUNK_BYTES)) > 0u) {
-            LogWriteFileBytes(chunk, got);
-            dirty = TRUE;
-        }
+        LONG request = InterlockedCompareExchange(&g_LogFlushRequested, 0, 0);
+        BOOLEAN explicitFlush = request != InterlockedCompareExchange(&g_LogFlushCompleted, 0, 0);
+        BOOLEAN stopping = KeReadStateEvent(&g_LogStopEvent) != 0;
+        ULONG got = 0;
+        ULONG budget = A740_LOG_RING_BYTES;
 
-        BOOLEAN explicitFlush = (InterlockedExchange(&g_LogFlushRequested, 0) != 0);
-        LARGE_INTEGER now = KeQueryPerformanceCounter(NULL);
-        BOOLEAN periodicFlush = (dirty && freq.QuadPart > 0 &&
-                                 (now.QuadPart - lastFlush.QuadPart) >= freq.QuadPart * 2LL);
-        if (g_File != NULL && (explicitFlush || periodicFlush)) {
+        /* A full ring bounds the work before checking the dirty deadline again. */
+        while (budget != 0 && (got = LogRingDrainChunk(chunk, A740_LOG_CHUNK_BYTES)) != 0u) {
+            budget = got < budget ? budget - got : 0;
+            if (LogWriteFileBytes(chunk, got) && deadline == 0) {
+                deadline = A740LogMarkDirty(deadline, (LONGLONG)KeQueryInterruptTime());
+            }
+        }
+        LONGLONG remaining = A740LogFlushRemaining(deadline, (LONGLONG)KeQueryInterruptTime());
+        if (explicitFlush || remaining == 0 || (stopping && deadline != 0)) {
             IO_STATUS_BLOCK iosb;
             (void)ZwFlushBuffersFile(g_File, &iosb);
-            lastFlush = now;
-            dirty = FALSE;
+            deadline = 0;
+            remaining = -1;
         }
         if (explicitFlush) {
+            InterlockedExchange(&g_LogFlushCompleted, request);
             KeSetEvent(&g_LogFlushEvent, 0, FALSE);
         }
-
-        if (KeReadStateEvent(&g_LogStopEvent) != 0) {
+        if (budget == 0) {
+            continue;
+        }
+        if (stopping) {
             break;
         }
-
-        timeout.QuadPart = -10000000LL; /* 1000 ms */
-        (void)KeWaitForMultipleObjects(2u, waits, WaitAny, Executive, KernelMode, FALSE, &timeout, NULL);
-    }
-
-    /* Final drain on driver unload */
-    for (;;) {
-        ULONG got = LogRingDrainChunk(chunk, A740_LOG_CHUNK_BYTES);
-        if (got == 0u) {
-            break;
-        }
-        LogWriteFileBytes(chunk, got);
-        dirty = TRUE;
-    }
-    if (g_File != NULL && dirty) {
-        IO_STATUS_BLOCK iosb;
-        (void)ZwFlushBuffersFile(g_File, &iosb);
+        timeout.QuadPart = -remaining;
+        (void)KeWaitForMultipleObjects(2u, waits, WaitAny, Executive, KernelMode, FALSE,
+                                       remaining < 0 ? NULL : &timeout, NULL);
     }
     ExFreePoolWithTag(chunk, A740_POOL_TAG);
     PsTerminateSystemThread(STATUS_SUCCESS);
@@ -146,6 +140,7 @@ VOID LogOpen(VOID)
     HANDLE th = NULL;
 
     KeInitializeSpinLock(&g_RingLock);
+    KeInitializeMutex(&g_LogFlushLock, 0);
     KeInitializeEvent(&g_LogWakeEvent, SynchronizationEvent, FALSE);
     KeInitializeEvent(&g_LogFlushEvent, SynchronizationEvent, FALSE);
     KeInitializeEvent(&g_LogStopEvent, NotificationEvent, FALSE);
@@ -154,6 +149,7 @@ VOID LogOpen(VOID)
     g_RingTail = 0;
     g_LogDropped = 0;
     g_LogFlushRequested = 0;
+    g_LogFlushCompleted = 0;
 
     g_RingBuf = (PUCHAR)ExAllocatePool2(POOL_FLAG_NON_PAGED, A740_LOG_RING_BYTES, A740_POOL_TAG);
 #ifdef ADRENO_TARGET_UKE
@@ -212,18 +208,30 @@ VOID LogFlush(VOID)
     if (!g_LogInit || g_LogThread == NULL || KeGetCurrentIrql() != PASSIVE_LEVEL) {
         return;
     }
+    KeWaitForSingleObject(&g_LogFlushLock, Executive, KernelMode, FALSE, NULL);
     KeClearEvent(&g_LogFlushEvent);
-    InterlockedExchange(&g_LogFlushRequested, 1);
+    LONG request = InterlockedIncrement(&g_LogFlushRequested);
     KeSetEvent(&g_LogWakeEvent, 0, FALSE);
-    timeout.QuadPart = -5000000LL; /* 500 ms max */
-    (void)KeWaitForSingleObject(&g_LogFlushEvent, Executive, KernelMode, FALSE, &timeout);
+    LONGLONG deadline = (LONGLONG)KeQueryInterruptTime() + 5000000LL;
+    do {
+        timeout.QuadPart = (LONGLONG)KeQueryInterruptTime() - deadline;
+        if (timeout.QuadPart >= 0 ||
+            KeWaitForSingleObject(&g_LogFlushEvent, Executive, KernelMode, FALSE, &timeout) == STATUS_TIMEOUT) {
+            break;
+        }
+    } while (request != InterlockedCompareExchange(&g_LogFlushCompleted, 0, 0));
+    KeReleaseMutex(&g_LogFlushLock, FALSE);
 }
 
 VOID LogClose(VOID)
 {
+    KIRQL irql;
     if (!g_LogInit) {
         return;
     }
+    KeAcquireSpinLock(&g_RingLock, &irql);
+    g_LogInit = FALSE;
+    KeReleaseSpinLock(&g_RingLock, irql);
     if (g_LogThread != NULL) {
         KeSetEvent(&g_LogStopEvent, 0, FALSE);
         KeSetEvent(&g_LogWakeEvent, 0, FALSE);
@@ -237,7 +245,6 @@ VOID LogClose(VOID)
         KeAcquireSpinLock(&g_RingLock, &oldIrql);
         ring = g_RingBuf;
         g_RingBuf = NULL;
-        g_LogInit = FALSE;
         KeReleaseSpinLock(&g_RingLock, oldIrql);
         if (ring != NULL) {
             ExFreePoolWithTag(ring, A740_POOL_TAG);
@@ -271,7 +278,7 @@ VOID LogPrint(_In_z_ _Printf_format_string_ PCSTR Fmt, ...)
     }
 
     KeAcquireSpinLock(&g_RingLock, &oldIrql);
-    if (g_RingBuf != NULL) {
+    if (g_LogInit && g_RingBuf != NULL) {
         ULONG used = (g_RingTail - g_RingHead) & A740_LOG_RING_MASK;
         ULONG freeSpace = (A740_LOG_RING_BYTES - 1u) - used;
         if (length <= freeSpace) {
@@ -284,13 +291,12 @@ VOID LogPrint(_In_z_ _Printf_format_string_ PCSTR Fmt, ...)
                 RtlCopyMemory(g_RingBuf, text + first, (ULONG)length - first);
             }
             g_RingTail = (g_RingTail + (ULONG)length) & A740_LOG_RING_MASK;
+            if (used == 0u && g_LogThread != NULL) {
+                KeSetEvent(&g_LogWakeEvent, IO_NO_INCREMENT, FALSE);
+            }
         } else {
             InterlockedIncrement(&g_LogDropped);
         }
     }
     KeReleaseSpinLock(&g_RingLock, oldIrql);
-
-    if (g_LogThread != NULL) {
-        KeSetEvent(&g_LogWakeEvent, 0, FALSE);
-    }
 }

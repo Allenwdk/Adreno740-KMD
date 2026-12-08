@@ -350,6 +350,7 @@ PVOID    MsmBoMapKernelVa(A740_BO *Bo);
 ULONG    MsmBoMaxInFlightFence(A740_BO *Bo);
 ULONG    MsmBoLastFenceFast(A740_BO *Bo);
 SIZE_T   MsmShrinkPurge(SIZE_T TargetBytes);
+VOID     MsmShrinkerFenceProgress(VOID);
 VOID     MsmGetMemoryStats(PULONG OutBoCount, PULONGLONG OutBoBytes, PULONGLONG OutDontNeedBytes);
 ULONG    MsmReadIovaDwords(ULONGLONG Ttbr0Pa, ULONGLONG Iova, PULONG OutDwords, ULONG MaxDwords);
 

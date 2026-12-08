@@ -134,7 +134,7 @@ static __inline ULONG UkeReadLe32(const UCHAR *P)
 }
 
 /* Exact AdrenoHfiArcVotes() logic from UniXNU/kits/AdrenoFirmware/AdrenoHfiVotes.c */
-static BOOLEAN UkeComputeArcVotes(const ULONG *Levels, ULONG Count,
+static __inline BOOLEAN UkeComputeArcVotes(const ULONG *Levels, ULONG Count,
                                   const UKE_CMDDB_RAW_ENTRY *Primary,
                                   const UKE_CMDDB_RAW_ENTRY *Secondary,
                                   ULONG *OutVotes)
@@ -182,7 +182,7 @@ typedef struct _UKE_BCM_POLICY {
 } UKE_BCM_POLICY;
 
 /* Exact AdrenoHfiBuildBandwidth() logic from UniXNU/kits/AdrenoFirmware/AdrenoHfiVotes.c */
-static BOOLEAN UkeBuildBcmPolicy(const volatile UCHAR *CmdDb, SIZE_T CmdDbSize,
+static __inline BOOLEAN UkeBuildBcmPolicy(const volatile UCHAR *CmdDb, SIZE_T CmdDbSize,
                                  PCSTR Name, ULONG BusWidth, ULONG Fixed,
                                  ULONG PerfMode, ULONG PerfModeKbps,
                                  UKE_BCM_POLICY *Out)

@@ -8,6 +8,7 @@
 #include "adreno740.h"
 #include "a740_llcc.h"
 #include "a740_preempt.h"
+#include "a740_idle_wait.h"
 
 /* Physical MMIO & carveout bases */
 #define PA_GCC            0x00100000ULL
@@ -327,6 +328,8 @@ static LIST_ENTRY        g_FenceWaiterList;
 static BOOLEAN           g_FenceEventInit = FALSE;
 static KEVENT            g_DcvsStopEvent;
 static KEVENT            g_DcvsWakeEvent;
+static KDPC              g_DcvsWakeDpc;
+static volatile LONG     g_DcvsSubmits = 0;
 static volatile LONG     g_DcvsWakeBoostPending = 0;
 static BOOLEAN           g_DcvsStopInit = FALSE;
 static PETHREAD          g_DcvsThread = NULL;
@@ -3473,9 +3476,31 @@ VOID HwBindInterruptLock(PDXGKRNL_INTERFACE Dxgk)
     }
 }
 
+static KDEFERRED_ROUTINE HwDcvsWakeDpc;
+static VOID HwDcvsWakeDpc(PKDPC Dpc, PVOID Context, PVOID Arg1, PVOID Arg2)
+{
+    UNREFERENCED_PARAMETER(Dpc);
+    UNREFERENCED_PARAMETER(Context);
+    UNREFERENCED_PARAMETER(Arg1);
+    UNREFERENCED_PARAMETER(Arg2);
+    KeSetEvent(&g_DcvsWakeEvent, IO_NO_INCREMENT, FALSE);
+}
+
+static VOID HwDcvsWake(VOID)
+{
+    if (g_DcvsStopInit) {
+        if (KeGetCurrentIrql() <= DISPATCH_LEVEL) {
+            KeSetEvent(&g_DcvsWakeEvent, IO_NO_INCREMENT, FALSE);
+        } else {
+            KeInsertQueueDpc(&g_DcvsWakeDpc, NULL, NULL);
+        }
+    }
+}
+
 VOID HwBeginStop(VOID)
 {
     InterlockedExchange(&g_HwStopping, 1);
+    HwDcvsWake();
     KeWaitForSingleObject(&g_HwLock, Executive, KernelMode, FALSE, NULL);
     KeReleaseMutex(&g_HwLock, FALSE);
 }
@@ -3570,6 +3595,7 @@ VOID HwInit(VOID)
     g_LastCheckedIrqCount = 0u;
     KeInitializeEvent(&g_DcvsStopEvent, NotificationEvent, FALSE);
     KeInitializeEvent(&g_DcvsWakeEvent, SynchronizationEvent, FALSE);
+    KeInitializeDpc(&g_DcvsWakeDpc, HwDcvsWakeDpc, NULL);
     g_DcvsWakeBoostPending = 0;
     g_DcvsStopInit = TRUE;
     g_DcvsThread = NULL;
@@ -3769,6 +3795,7 @@ static VOID HwFaultPreemptDirql(VOID)
     if (g_PreemptState != A740_PREEMPT_FAULTED) {
         g_CurRing = A740_NO_RING;
         InterlockedExchange(&g_PreemptState, A740_PREEMPT_FAULTED);
+        HwDcvsWake();
         InterlockedIncrement(&g_PreemptFaults);
         InterlockedOr((volatile LONG *)&g_PendingErrStatus, A740_RBBM_INT_CP_SW);
         InterlockedExchange(&g_PreemptRecoveryPending, 1);
@@ -3856,6 +3883,7 @@ static BOOLEAN HwCheckPreemptDirql(ULONG Generation, A740_TRACE_SOURCE Source)
         g_CurRing = dst;
         InterlockedExchange64(&g_PreemptDeadlineQpc, 0);
         InterlockedExchange(&g_PreemptState, A740_PREEMPT_NONE);
+        HwDcvsWake();
         InterlockedIncrement(&g_PreemptCount);
         HwTracePreemptDirql(A740_TRACE_COMPLETE, sample, dst, 0u, (ULONG)Source);
         if (KgslR32(A740_CP_RB_WPTR) == g_RingWptr[dst]) {
@@ -3944,6 +3972,7 @@ static VOID HwPreemptTriggerDirql(VOID)
     HwTracePreemptDirql(A740_TRACE_TRIGGER, sample, next, 0u, 0u);
     g_CurRing = A740_NO_RING;
     InterlockedExchange(&g_PreemptState, A740_PREEMPT_START);
+    HwDcvsWake();
 
     A740_CP_SMMU_INFO *sinfo = (A740_CP_SMMU_INFO *)((PUCHAR)g_PreemptSmmuVa + (SIZE_T)next * PAGE_SIZE);
     ULONG slot = MEMPTRS_RING(next) + MEMPTRS_OFF_TTBR0_LO;
@@ -4090,6 +4119,7 @@ BOOLEAN HwIsr(PBOOLEAN QueueDpc)
             }
             if (status & A740_RBBM_INT_FENCE_BITS) {
                 InterlockedIncrement(&g_FenceIrqCount);
+                HwDcvsWake();
                 if (HwAnyOtherRingPendingDirql()) {
                     HwPreemptTriggerDirql();
                 }
@@ -4203,6 +4233,7 @@ VOID HwDpc(VOID)
     if (HwEnterRuntime()) {
         HwWakeFenceWaiters(FALSE);
         HwLeaveRuntime();
+        MsmShrinkerFenceProgress();
     }
 }
 
@@ -5001,12 +5032,10 @@ static VOID HwDcvsOnSubmitFast(VOID)
     if (prevQpc > 0 && now.QuadPart > prevQpc && freq.QuadPart > 0) {
         idleGapMs = ((ULONGLONG)(now.QuadPart - prevQpc) * 1000ULL) / (ULONGLONG)freq.QuadPart;
     }
-    if (g_DcvsStopInit &&
-        A740DcvsShouldWakeBoost((int)inactive, curOpp, idleGapMs, A740_DEVFREQ_POLL_MS)) {
-        if (InterlockedExchange(&g_DcvsWakeBoostPending, 1) == 0) {
-            KeSetEvent(&g_DcvsWakeEvent, IO_VIDEO_INCREMENT, FALSE);
-        }
+    if (A740DcvsShouldWakeBoost((int)inactive, curOpp, idleGapMs, A740_DEVFREQ_POLL_MS)) {
+        InterlockedExchange(&g_DcvsWakeBoostPending, 1);
     }
+    HwDcvsWake();
 }
 
 /* Executes under g_DcvsLock on HwDcvsThread (decoupled from g_HwLock submit mutex!) */
@@ -5041,6 +5070,27 @@ static VOID HwDcvsApplyWakeBoostLocked(VOID)
     g_DcvsLastBusy = HwReadGpuBusyCycles();
 }
 
+/* g_LastSubmittedFence can retire before older work on another priority ring. */
+static BOOLEAN HwDcvsHasWork(VOID)
+{
+    BOOLEAN pending = InterlockedCompareExchange(&g_DcvsSubmits, 0, 0) != 0;
+    if (!pending && HwEnterRuntime()) {
+        if (g_MemptrsVa != NULL) {
+            DmbSy();
+            for (ULONG ring = 0; ring < g_ActiveRings; ++ring) {
+                LONG submitted = InterlockedCompareExchange((volatile LONG *)&g_RingSubmittedFence[ring], 0, 0);
+                ULONG retired = g_MemptrsVa[MEMPTRS_RING(ring) + MEMPTRS_OFF_FENCE_BR];
+                if ((LONG)((ULONG)submitted - retired) > 0) {
+                    pending = TRUE;
+                    break;
+                }
+            }
+        }
+        HwLeaveRuntime();
+    }
+    return pending;
+}
+
 /* Periodic mainline devfreq simple_ondemand (20 ms) + gpuss thermal (10 ms passive) + idle drop.
  * Guarded strictly by g_DcvsLock (mainline df->lock) — NEVER blocks g_HwLock ring submissions! */
 static BOOLEAN HwDcvsTickLocked(VOID)
@@ -5049,11 +5099,12 @@ static BOOLEAN HwDcvsTickLocked(VOID)
     LONG peakMc = 20000;
     BOOLEAN passiveActive = FALSE;
 
-    if (!g_HwReady || g_HwWedged || g_HfiVa == NULL || g_Gmu == NULL) {
+    if (!g_HwReady || g_HwWedged || g_HfiVa == NULL || g_Gmu == NULL || g_HwStopping) {
         return FALSE;
     }
 
-    if (InterlockedExchange(&g_DcvsWakeBoostPending, 0) != 0) {
+    if (InterlockedExchange(&g_DcvsWakeBoostPending, 0) != 0 ||
+        (g_GpuInactive != 0 && g_Sched.active_fstate == 0u && HwDcvsHasWork())) {
         HwDcvsApplyWakeBoostLocked();
     }
 
@@ -5073,11 +5124,10 @@ static BOOLEAN HwDcvsTickLocked(VOID)
 
     /* Inactive idle drop -> min OPP / bw=1 (ACV=0) when GPU idle >= A740_INACTIVE_PERIOD_MS */
     if (InterlockedCompareExchange(&g_GpuInactive, 0, 0) == 0) {
-        ULONG lastF = HwLastSubmittedFence();
         LONGLONG lastSubQpc = InterlockedCompareExchange64(&g_LastSubmitQpc, 0, 0);
-        if (HwIsFenceDone(lastF) && lastSubQpc > 0 && now.QuadPart > lastSubQpc) {
+        if (lastSubQpc > 0 && now.QuadPart > lastSubQpc) {
             ULONGLONG idleUs = ((ULONGLONG)(now.QuadPart - lastSubQpc) * 1000000ULL) / (ULONGLONG)freq.QuadPart;
-            if (idleUs >= ((ULONGLONG)A740_INACTIVE_PERIOD_MS * 1000ULL)) {
+            if (A740DcvsIdleDue(HwDcvsHasWork(), idleUs, A740_INACTIVE_PERIOD_MS)) {
                 g_IdleSavedOppIdx = curOpp;
 #ifdef ADRENO_TARGET_UKE
                 if (HwDcvsSendVoteLocked(1u, 1u, 255000000ULL, "DCVS_IDLE")) {
@@ -5171,11 +5221,30 @@ static KSTART_ROUTINE HwDcvsThread;
 static VOID HwDcvsThread(PVOID Ctx)
 {
     PVOID waits[2] = { &g_DcvsStopEvent, &g_DcvsWakeEvent };
+    BOOLEAN resetSample = TRUE;
+    BOOLEAN thermal = FALSE;
+    LONGLONG nextSample = 0;
+    LONGLONG samplePeriod = (LONGLONG)A740_DEVFREQ_POLL_MS * 10000LL;
+
     UNREFERENCED_PARAMETER(Ctx);
     for (;;) {
-        BOOLEAN passive = FALSE;
+        BOOLEAN poll;
+        LONGLONG now = (LONGLONG)KeQueryInterruptTime();
         KeWaitForSingleObject(&g_DcvsLock, Executive, KernelMode, FALSE, NULL);
-        passive = HwDcvsTickLocked();
+        if (resetSample || now >= nextSample || g_DcvsWakeBoostPending != 0) {
+            if (resetSample && g_HwReady && !g_HwWedged && !g_HwStopping &&
+                g_Sched.active_fstate == 0u) {
+                g_DcvsLastQpc = KeQueryPerformanceCounter(NULL).QuadPart;
+                g_DcvsLastBusy = HwReadGpuBusyCycles();
+            }
+            thermal = HwDcvsTickLocked() || g_GpuThermState.trip0_active ||
+                      g_GpuThermState.trip1_active || g_GpuCoolState != 0u;
+            nextSample = now + samplePeriod;
+        }
+        poll = A740DcvsNeedsSample(g_HwReady && !g_HwWedged && !g_HwStopping,
+                                  g_Sched.active_fstate == 0u, g_GpuInactive != 0,
+                                  HwDcvsHasWork(), g_PreemptState != A740_PREEMPT_NONE ||
+                                  g_PreemptRecoveryPending != 0, thermal);
         KeReleaseMutex(&g_DcvsLock, FALSE);
 
         if (g_HwReady && !g_HwStopping && g_PreemptState != A740_PREEMPT_NONE) {
@@ -5186,15 +5255,16 @@ static VOID HwDcvsThread(PVOID Ctx)
                 (void)HwRecoverInternal(TRUE, 0u, 0u);
             }
         }
+        MsmShrinkerFenceProgress();
         LARGE_INTEGER delay;
-        /* Always poll devfreq at A740_DEVFREQ_POLL_MS (20 ms); A740GpuThermalStep internally
-         * enforces A740_THERMAL_PASSIVE_POLL_MS (100 ms) so thermal inertia never slows devfreq. */
-        UNREFERENCED_PARAMETER(passive);
-        delay.QuadPart = -((LONGLONG)A740_DEVFREQ_POLL_MS * 10000LL);
-        NTSTATUS wt = KeWaitForMultipleObjects(2, waits, WaitAny, Executive, KernelMode, FALSE, &delay, NULL);
+        LONGLONG remaining = nextSample - (LONGLONG)KeQueryInterruptTime();
+        delay.QuadPart = remaining > 0 ? -remaining : 0;
+        NTSTATUS wt = KeWaitForMultipleObjects(2, waits, WaitAny, Executive, KernelMode, FALSE,
+                                               poll ? &delay : NULL, NULL);
         if (wt == STATUS_WAIT_0) {
             break;
         }
+        resetSample = !poll;
     }
     PsTerminateSystemThread(STATUS_SUCCESS);
 }
@@ -5309,6 +5379,7 @@ NTSTATUS HwSetPowerFState(UINT FState)
         }
         KeReleaseMutex(&g_HwLock, FALSE);
     }
+    HwDcvsWake();
     return STATUS_SUCCESS;
 }
 
@@ -5483,7 +5554,7 @@ VOID HwTriggerPreempt(ULONG TargetRing)
     }
 }
 
-NTSTATUS HwSubmitPrioEx(ULONG Prio, A740_AS *As, const ULONGLONG *IbIova, const ULONG *IbDwords,
+static NTSTATUS HwSubmitPrioInternal(ULONG Prio, A740_AS *As, const ULONGLONG *IbIova, const ULONG *IbDwords,
                         const BOOLEAN *IbIsCtxRestore, ULONG Count, PULONG Fence)
 {
     ULONG ring;
@@ -5726,6 +5797,16 @@ retry_context:
 submit_failed:
     (void)HwKeepaliveVote(FALSE);
     KeReleaseMutex(&g_HwLock, FALSE);
+    return status;
+}
+
+NTSTATUS HwSubmitPrioEx(ULONG Prio, A740_AS *As, const ULONGLONG *IbIova, const ULONG *IbDwords,
+                       const BOOLEAN *IbIsCtxRestore, ULONG Count, PULONG Fence)
+{
+    InterlockedIncrement(&g_DcvsSubmits);
+    NTSTATUS status = HwSubmitPrioInternal(Prio, As, IbIova, IbDwords, IbIsCtxRestore, Count, Fence);
+    InterlockedDecrement(&g_DcvsSubmits);
+    HwDcvsWake();
     return status;
 }
 
