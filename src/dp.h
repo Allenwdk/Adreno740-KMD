@@ -567,5 +567,5 @@ NTSTATUS DpAudioConfigure(uint32_t sample_rate_hz, uint32_t channels,
 
 /* Hotplug & safe pre-clock-gate INTF_0 quiesce callbacks exposed by disp.c for dp.c */
 VOID DispNotifyDpHotplug(BOOLEAN Connected);
-VOID DispDpQuiescePipelineBeforeClockGate(VOID);
+BOOLEAN DispDpQuiescePipelineBeforeClockGate(VOID);
 #endif

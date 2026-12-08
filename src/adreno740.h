@@ -385,7 +385,14 @@ VOID     DispSystemWrite(PVOID Src, UINT W, UINT H, UINT Stride, UINT X, UINT Y)
 NTSTATUS DispSetSourceAddress(const DXGKARG_SETVIDPNSOURCEADDRESS *A);
 NTSTATUS DispSetVisibility(const DXGKARG_SETVIDPNSOURCEVISIBILITY *A);
 UINT     DispGetSourceRefreshHz(UINT SrcId);
-NTSTATUS DispSetPowerState(ULONG Uid, DEVICE_POWER_STATE Ps);
+#ifdef ADRENO_TARGET_UKE
+/* Both endpoints use METHOD_BUFFERED. Each endpoint serializes requests. */
+typedef enum { A740_IOCTL_BACKLIGHT, A740_IOCTL_DP_AUX } A740_IOCTL_ENDPOINT;
+NTSTATUS A740BoundedIoctl(A740_IOCTL_ENDPOINT Endpoint, PCUNICODE_STRING DeviceName,
+                          ACCESS_MASK Access, ULONG Code, const VOID *Input, ULONG InputBytes,
+                          PVOID Output, ULONG OutputBytes, PULONG BytesReturned);
+#endif
+NTSTATUS DispSetPowerState(ULONG Uid, DEVICE_POWER_STATE Ps, POWER_ACTION Action);
 NTSTATUS DispCommitVidPn(PDXGKRNL_INTERFACE Dxgk, const DXGKARG_COMMITVIDPN *A);
 UINT     DispGetCurrentRefreshHz(VOID);
 D3DDDI_ROTATION DispGetCurrentRotation(VOID);

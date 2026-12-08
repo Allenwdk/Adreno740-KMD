@@ -1112,6 +1112,7 @@ static VOID DpKernelIoClose(DP_KERNEL_IO_CTX *k)
     k->QmpClockLive = FALSE;
 }
 
+#ifndef ADRENO_TARGET_UKE
 static BOOLEAN DpConfigureFsa4480(A740_DP_ORIENTATION orient, A740_DP_PIN_ASSIGN pin)
 {
     UCHAR curEn = 0, en = FSA4480_ENABLE_DEVICE | FSA4480_ENABLE_USB;
@@ -1180,6 +1181,8 @@ static VOID DpEnsurePs5169Init(const A740_DP_HW_IO *io)
                  r40, r8d, r90, ra0, ra1);
     }
 }
+
+#endif
 
 static BOOLEAN DpEnsureQmpGccClocks(DP_KERNEL_IO_CTX *k)
 {
@@ -1256,10 +1259,6 @@ static BOOLEAN UkeUsbPhyRouteDpAux(LONG Lane)
 {
     PZZWSTR symList = NULL;
     UNICODE_STRING devName;
-    OBJECT_ATTRIBUTES oa;
-    IO_STATUS_BLOCK iosb;
-    HANDLE hFile = NULL;
-    LONG inLane = Lane;
     ULONG obs407 = 0U;
     NTSTATUS st = STATUS_OBJECT_NAME_NOT_FOUND;
     ULONG attempt;
@@ -1287,29 +1286,13 @@ static BOOLEAN UkeUsbPhyRouteDpAux(LONG Lane)
     }
 
     RtlInitUnicodeString(&devName, symList);
-    InitializeObjectAttributes(&oa, &devName, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, NULL, NULL);
-    st = ZwCreateFile(&hFile, GENERIC_READ | GENERIC_WRITE | SYNCHRONIZE, &oa, &iosb,
-                      NULL, 0, FILE_SHARE_READ | FILE_SHARE_WRITE, FILE_OPEN,
-                      FILE_SYNCHRONOUS_IO_NONALERT, NULL, 0);
+    st = A740BoundedIoctl(A740_IOCTL_DP_AUX, &devName, GENERIC_READ | GENERIC_WRITE,
+                          UKE_IOCTL_USB_PHY_SET_DP_AUX, &Lane, sizeof(Lane), &obs407, sizeof(obs407), NULL);
     ExFreePool((PVOID)symList);
-    if (!NT_SUCCESS(st) || hFile == NULL) {
-        LogPrint("dp: uke_usb_phy ZwCreateFile failed (lane=%d st=0x%08x)\n", (int)Lane, st);
-        return FALSE;
+    if (st != STATUS_IO_TIMEOUT) {
+        LogPrint("dp: WCD939x DP AUX route lane=%d -> st=0x%08x reg407=0x%02x\n",
+                 (int)Lane, st, obs407 & 0xFFU);
     }
-
-    RtlZeroMemory(&iosb, sizeof(iosb));
-    st = ZwDeviceIoControlFile(hFile, NULL, NULL, NULL, &iosb,
-                               UKE_IOCTL_USB_PHY_SET_DP_AUX,
-                               &inLane, sizeof(inLane),
-                               &obs407, sizeof(obs407));
-    if (st == STATUS_PENDING) {
-        (VOID)ZwWaitForSingleObject(hFile, FALSE, NULL);
-        st = iosb.Status;
-    }
-    ZwClose(hFile);
-
-    LogPrint("dp: WCD939x DP AUX route lane=%d -> st=0x%08x reg407=0x%02x\n",
-             (int)Lane, st, obs407 & 0xFFU);
     return NT_SUCCESS(st) ? TRUE : FALSE;
 }
 #endif
@@ -1339,8 +1322,8 @@ static VOID DpProcessAltModeEvent(const A740_DP_ALTMODE_EVENT *ev)
      * Also done OUTSIDE g_DpLock to preserve lock order (g_ScanLock never nested under g_DpLock). */
     BOOLEAN isShortIrq = (ev->hpd_state != 0U && pin != A740_DP_PIN_NONE &&
                           ev->hpd_irq != 0U && g_DpState.connected != 0U && g_DpState.link_trained != 0U);
-    if (!isShortIrq) {
-        DispDpQuiescePipelineBeforeClockGate();
+    if (!isShortIrq && !DispDpQuiescePipelineBeforeClockGate()) {
+        return;
     }
 
     KeWaitForSingleObject(&g_DpLock, Executive, KernelMode, FALSE, NULL);
@@ -1378,7 +1361,9 @@ static VOID DpProcessAltModeEvent(const A740_DP_ALTMODE_EVENT *ev)
             DpKernelIoClose(&kctx);
             KeReleaseMutex(&g_DpLock, FALSE);
 
-            DispDpQuiescePipelineBeforeClockGate();
+            if (!DispDpQuiescePipelineBeforeClockGate()) {
+                return;
+            }
 
             KeWaitForSingleObject(&g_DpLock, Executive, KernelMode, FALSE, NULL);
             DpKernelIoOpen(&kctx, &io);
@@ -2097,8 +2082,8 @@ VOID DpStop(VOID)
         g_DpWorkerThread = NULL;
     }
 
-    if (KeGetCurrentIrql() == PASSIVE_LEVEL && g_DpLockInit) {
-        DispDpQuiescePipelineBeforeClockGate();
+    if (KeGetCurrentIrql() == PASSIVE_LEVEL && g_DpLockInit &&
+        DispDpQuiescePipelineBeforeClockGate()) {
         if (g_DpState.audio_enabled) {
             (VOID)DpAudioConfigure(0U, 0U, 0U, FALSE);
         }

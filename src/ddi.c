@@ -3,6 +3,7 @@
  *         with Per-Process 39-bit GpuMmu Virtual Address Isolation & WSL2 GPU-PV Support
  */
 #include "adreno740.h"
+#include "a740_power_ioctl.h"
 
 /* Official WDK 10.0.26100 structs from d3dkmdt.h (DXGK_NODE_PERFDATA, DXGK_ADAPTER_PERFDATA,
  * DXGK_ADAPTER_PERFDATACAPS, DXGK_GPUVERSION) — zero hand-packed layout mismatches! */
@@ -341,11 +342,204 @@ static VOID TgDpcRoutine(const PVOID Ctx)
     }
 }
 
+#ifdef ADRENO_TARGET_UKE
+/* WDK 26100's ARM64 ntoskrnl.lib exports this routine. An exact IOSB match
+ * prevents a timed-out request from canceling an unrelated operation. */
+NTSYSAPI NTSTATUS NTAPI ZwCancelIoFileEx(HANDLE FileHandle, PIO_STATUS_BLOCK Request,
+                                       PIO_STATUS_BLOCK Result);
+
+typedef struct {
+    KEVENT Available;
+    volatile LONG64 LastTimeout;
+} A740_IOCTL_SLOT;
+
+typedef struct {
+    volatile LONG Owners;
+    A740_IOCTL_SLOT *Slot;
+    KEVENT Finished;
+    KEVENT Abandoned;
+    IO_STATUS_BLOCK IoStatus;
+    IO_STATUS_BLOCK CancelStatus;
+    UNICODE_STRING Name;
+    ACCESS_MASK Access;
+    NTSTATUS Status;
+    ULONG Code;
+    ULONG InputBytes;
+    ULONG OutputBytes;
+    UCHAR Data[ANYSIZE_ARRAY];
+} A740_IOCTL_REQUEST;
+
+static A740_IOCTL_SLOT g_IoctlSlots[2];
+static PDRIVER_OBJECT g_IoctlDriver;
+
+static VOID A740IoctlRelease(A740_IOCTL_REQUEST *Request, LONG Owner)
+{
+    LONG previous = InterlockedAnd(&Request->Owners, ~Owner);
+    if (A740IoctlLastOwner((unsigned)previous, (unsigned)Owner)) {
+        ExFreePoolWithTag(Request, A740_POOL_TAG);
+    }
+}
+
+/* An I/O-manager-owned event signals completion of the asynchronous request.
+ * The worker owns every address exposed to the lower stack until that signal.
+ * IoCreateSystemThread keeps the KMD resident until the worker returns. */
+static NTSTATUS A740IoctlRun(A740_IOCTL_REQUEST *Request)
+{
+    OBJECT_ATTRIBUTES oa;
+    HANDLE file = NULL;
+    HANDLE completed = NULL;
+    PKEVENT lowerDone = NULL;
+    NTSTATUS status;
+
+    if (KeReadStateEvent(&Request->Abandoned)) {
+        return STATUS_CANCELLED;
+    }
+    InitializeObjectAttributes(&oa, &Request->Name, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, NULL, NULL);
+    status = ZwCreateFile(&file, Request->Access | SYNCHRONIZE, &oa, &Request->IoStatus, NULL,
+                          FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ | FILE_SHARE_WRITE, FILE_OPEN, 0, NULL, 0);
+    if (!NT_SUCCESS(status)) {
+        return status;
+    }
+
+    InitializeObjectAttributes(&oa, NULL, OBJ_KERNEL_HANDLE, NULL, NULL);
+    status = ZwCreateEvent(&completed, EVENT_MODIFY_STATE | SYNCHRONIZE, &oa, NotificationEvent, FALSE);
+    if (NT_SUCCESS(status)) {
+        status = ObReferenceObjectByHandle(completed, SYNCHRONIZE, *ExEventObjectType, KernelMode,
+                                           (PVOID *)&lowerDone, NULL);
+        if (NT_SUCCESS(status)) {
+            if (KeReadStateEvent(&Request->Abandoned)) {
+                status = STATUS_CANCELLED;
+            } else {
+                status = ZwDeviceIoControlFile(file, completed, NULL, NULL, &Request->IoStatus,
+                                               Request->Code, Request->InputBytes ? Request->Data : NULL, Request->InputBytes,
+                                               Request->OutputBytes ? Request->Data : NULL, Request->OutputBytes);
+                if (status == STATUS_PENDING) {
+                    PVOID waits[] = { lowerDone, &Request->Abandoned };
+                    if (KeWaitForMultipleObjects(RTL_NUMBER_OF(waits), waits, WaitAny, Executive, KernelMode,
+                                                 FALSE, NULL, NULL) == STATUS_WAIT_1) {
+                        (void)ZwCancelIoFileEx(file, &Request->IoStatus, &Request->CancelStatus);
+                        (void)KeWaitForSingleObject(lowerDone, Executive, KernelMode, FALSE, NULL);
+                    }
+                    status = Request->IoStatus.Status;
+                }
+            }
+            ObDereferenceObject(lowerDone);
+        }
+        ZwClose(completed);
+    }
+    ZwClose(file);
+    return status;
+}
+
+static KSTART_ROUTINE A740IoctlWorker;
+static VOID A740IoctlWorker(PVOID Context)
+{
+    A740_IOCTL_REQUEST *request = (A740_IOCTL_REQUEST *)Context;
+    request->Status = A740IoctlRun(request);
+    KeSetEvent(&request->Slot->Available, IO_NO_INCREMENT, FALSE);
+    KeSetEvent(&request->Finished, IO_NO_INCREMENT, FALSE);
+    A740IoctlRelease(request, A740_IOCTL_WORKER);
+}
+
+static ULONGLONG A740IoctlNow(VOID)
+{
+    ULONGLONG qpc;
+    return KeQueryInterruptTimePrecise(&qpc);
+}
+
+static NTSTATUS A740IoctlWait(PKEVENT Event, ULONGLONG Deadline)
+{
+    ULONGLONG now = A740IoctlNow();
+    LARGE_INTEGER delay;
+    delay.QuadPart = Deadline > now ? -(LONGLONG)(Deadline - now) : 0;
+    return KeWaitForSingleObject(Event, Executive, KernelMode, FALSE, &delay);
+}
+
+NTSTATUS A740BoundedIoctl(A740_IOCTL_ENDPOINT Endpoint, PCUNICODE_STRING DeviceName,
+                          ACCESS_MASK Access, ULONG Code, const VOID *Input, ULONG InputBytes,
+                          PVOID Output, ULONG OutputBytes, PULONG BytesReturned)
+{
+    A740_IOCTL_SLOT *slot = &g_IoctlSlots[Endpoint];
+    ULONG timeoutMs = Endpoint == A740_IOCTL_BACKLIGHT ? 500u : 1000u;
+    ULONGLONG deadline;
+    NTSTATUS status;
+
+    if (BytesReturned != NULL) {
+        *BytesReturned = 0;
+    }
+    if (KeGetCurrentIrql() != PASSIVE_LEVEL || METHOD_FROM_CTL_CODE(Code) != METHOD_BUFFERED) {
+        return STATUS_INVALID_DEVICE_STATE;
+    }
+    deadline = A740IoctlNow() + (ULONGLONG)timeoutMs * 10000u;
+    status = A740IoctlWait(&slot->Available, deadline);
+    if (status == STATUS_SUCCESS) {
+        SIZE_T dataBytes = max(InputBytes, OutputBytes);
+        /* Align the copied Unicode path immediately after the buffered IOCTL payload. */
+        SIZE_T nameOffset = (dataBytes + sizeof(WCHAR) - 1u) & ~(sizeof(WCHAR) - 1u);
+        A740_IOCTL_REQUEST *request = ExAllocatePool2(POOL_FLAG_NON_PAGED,
+            FIELD_OFFSET(A740_IOCTL_REQUEST, Data) + nameOffset + DeviceName->Length, A740_POOL_TAG);
+        if (request == NULL) {
+            KeSetEvent(&slot->Available, IO_NO_INCREMENT, FALSE);
+            return STATUS_INSUFFICIENT_RESOURCES;
+        }
+        request->Owners = A740_IOCTL_OWNERS;
+        request->Slot = slot;
+        request->Name.Buffer = (PWCHAR)(request->Data + nameOffset);
+        request->Name.Length = request->Name.MaximumLength = DeviceName->Length;
+        RtlCopyMemory(request->Name.Buffer, DeviceName->Buffer, DeviceName->Length);
+        request->Access = Access;
+        request->Code = Code;
+        request->InputBytes = InputBytes;
+        request->OutputBytes = OutputBytes;
+        if (InputBytes != 0) {
+            RtlCopyMemory(request->Data, Input, InputBytes);
+        }
+        KeInitializeEvent(&request->Finished, NotificationEvent, FALSE);
+        KeInitializeEvent(&request->Abandoned, NotificationEvent, FALSE);
+
+        OBJECT_ATTRIBUTES oa;
+        HANDLE thread;
+        InitializeObjectAttributes(&oa, NULL, OBJ_KERNEL_HANDLE, NULL, NULL);
+        status = IoCreateSystemThread(g_IoctlDriver, &thread, SYNCHRONIZE, &oa, NULL, NULL,
+                                      A740IoctlWorker, request);
+        if (NT_SUCCESS(status)) {
+            ZwClose(thread);
+            status = A740IoctlWait(&request->Finished, deadline);
+            if (status == STATUS_SUCCESS) {
+                status = request->Status;
+                if (NT_SUCCESS(status) && OutputBytes != 0) {
+                    ULONG returned = (ULONG)min(OutputBytes, request->IoStatus.Information);
+                    RtlCopyMemory(Output, request->Data, returned);
+                    if (BytesReturned != NULL) {
+                        *BytesReturned = returned;
+                    }
+                }
+            } else {
+                KeSetEvent(&request->Abandoned, IO_NO_INCREMENT, FALSE);
+            }
+        } else {
+            KeSetEvent(&slot->Available, IO_NO_INCREMENT, FALSE);
+            A740IoctlRelease(request, A740_IOCTL_WORKER);
+        }
+        A740IoctlRelease(request, A740_IOCTL_CALLER);
+    }
+    if (status == STATUS_TIMEOUT || status == STATUS_IO_TIMEOUT) {
+        LONG64 now = (LONG64)A740IoctlNow();
+        LONG64 last = InterlockedCompareExchange64(&slot->LastTimeout, 0, 0);
+        if ((last == 0 || now - last >= 100000000LL) &&
+            InterlockedCompareExchange64(&slot->LastTimeout, now, last) == last) {
+            LogPrint("ioctl: endpoint=%u code=0x%x timeout budget=%u ms\n", (ULONG)Endpoint, Code, timeoutMs);
+        }
+        return STATUS_IO_TIMEOUT;
+    }
+    return status;
+}
+#endif
+
 static NTSTATUS TgSetPowerState(const PVOID Ctx, ULONG Uid, DEVICE_POWER_STATE Ps, POWER_ACTION Action)
 {
     UNREFERENCED_PARAMETER(Ctx);
-    UNREFERENCED_PARAMETER(Action);
-    return DispSetPowerState(Uid, Ps);
+    return DispSetPowerState(Uid, Ps, Action);
 }
 
 static VOID TgResetDevice(const PVOID Ctx)
@@ -2427,6 +2621,10 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
 
     LogOpen();
 #ifdef ADRENO_TARGET_UKE
+    g_IoctlDriver = DriverObject;
+    for (ULONG i = 0; i < RTL_NUMBER_OF(g_IoctlSlots); ++i) {
+        KeInitializeEvent(&g_IoctlSlots[i].Available, SynchronizationEvent, TRUE);
+    }
     LogPrint("==== Adreno 732 (SM7675 / uke) WDDM 2.7 KMD (SharkyWoA Base) ====\n");
     if (RegistryPath != NULL && RegistryPath->Buffer != NULL) {
         UNICODE_STRING subName, valName;
