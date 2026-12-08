@@ -201,6 +201,9 @@ typedef struct _A740_MPO_LAYER_STATE {
     ULONG            FlipFlags;
     ULONG            ColorSpace;
     ULONG            InputFlags;
+    ULONG            LastCtxCount;
+    ULONG            LastPlaneCount;
+    PVOID            LastInAlloc;
 } A740_MPO_LAYER_STATE;
 
 typedef struct _A740_MPO_LAYER_LATCH {
@@ -222,6 +225,11 @@ static A740_MPO_FRAME_PLAN      g_ActiveMpoPlan;        /* Guarded by g_DirectFl
 static ULONG                    g_MpoHwCommitCount = 0u;
 static ULONG                    g_MpoFastIflipCount = 0u;
 static ULONG                    g_MpoMultiPlaneCommitCount = 0u;
+static volatile LONG            g_DbgL1VsyncCtlFlush = 0;
+static volatile LONG            g_DbgL1VsyncLine = 0;
+static volatile LONG            g_DbgL1VsyncFrame = 0;
+static volatile LONG            g_DbgL1VsyncFlipFrame = 0;
+static volatile LONG            g_DbgL1VsyncTicks = 0;
 static BOOLEAN                  DispIsTarget0CloneMode(VOID);
 static BOOLEAN                  DispTryImmediateMpoCommit(LONG SnapSeq);
 static BOOLEAN                  DispCommitMpoSnapshotPassive(VOID);
@@ -1520,6 +1528,14 @@ static BOOLEAN VsyncNotifyRoutine(PVOID Ctx)
             if (latched) {
                 LONG64 commId = InterlockedCompareExchange64(&st->CommittedPresentId, 0, 0);
                 if (InterlockedCompareExchange(&st->FlushPendingSeq, 0, lSeq) == lSeq) {
+                    if (l == 1u) {
+                        ULONG vLn = hwCanCheck ? MmioR32(g_MdpVa, DPU_INTF1_OFFSET + DPU_INTF_LINE_COUNT_REG) : 0u;
+                        InterlockedExchange(&g_DbgL1VsyncCtlFlush, (LONG)hwCtlFlush);
+                        InterlockedExchange(&g_DbgL1VsyncLine, (LONG)vLn);
+                        InterlockedExchange(&g_DbgL1VsyncFrame, (LONG)hwCurFrame);
+                        InterlockedExchange(&g_DbgL1VsyncFlipFrame, InterlockedCompareExchange(&st->FlushFrameCount, 0, 0));
+                        InterlockedExchange(&g_DbgL1VsyncTicks, ticks);
+                    }
                     InterlockedExchange64(&st->LatchedPresentId, commId);
                     InterlockedExchange(&st->PendingTicks, 0);
                 }
@@ -6792,6 +6808,9 @@ static VOID DispMpoCommitPlanLocked(
 
     DispMpoMakeHwIo(&io);
     a740_mpo_commit_plan(&io, Plan, &g_ActiveMpoPlan, g_OrigLm0Op, g_OrigLm1Op, &cRes);
+    ULONG ctlFlushAfter = g_IntfTimingValid
+                        ? MmioR32(g_MdpVa, g_ActiveCtlOff + DPU_CTL_FLUSH)
+                        : 0u;
     ULONG frameAfter = g_IntfTimingValid
                      ? MmioR32(g_MdpVa, DPU_INTF1_OFFSET + DPU_INTF_FRAME_COUNT_REG)
                      : frameBefore;
@@ -6849,13 +6868,20 @@ static VOID DispMpoCommitPlanLocked(
         ULONG l1BoF = (Layers[1].Alloc && Layers[1].Alloc->Bo) ? Layers[1].Alloc->Bo->LastFence : 0u;
         ULONG l1FastF = (Layers[1].Alloc && Layers[1].Alloc->Bo) ? MsmBoLastFenceFast(Layers[1].Alloc->Bo) : 0u;
         ULONG hwDone = HwCompletedFence();
-        LogPrint("disp: MPO3 HW commit #%u stages=%u pipes=%u iflip=%u(tot=%u) reconfig=%u multiTot=%u fetch=0x%x flush=0x%x udr=%u fr=%u ln=%u flB=0x%x L0=(%llu,0x%x) L1=(%llu,0x%x,in=0x%x,bf=%u,ff=%u,dn=%u,lat=%lld,seq=%ld)\n",
+        LogPrint("disp: MPO3 HW commit #%u stages=%u pipes=%u iflip=%u(tot=%u) reconfig=%u multiTot=%u fetch=0x%x flush=0x%x udr=%u fr=%u/%u ln=%u flB=0x%x flA=0x%x v=(fl=0x%x,ln=%ld,fr=%ld/%ld,tk=%ld) L0=(%llu,0x%x) L1=(%llu,0x%x,in=0x%x,ctx=%u,pC=%u,inAl=%p,bf=%u,ff=%u,dn=%u,lat=%lld,seq=%ld)\n",
                  g_MpoHwCommitCount, Plan->stage_count, Plan->pipe_count,
                  cRes.fast_iflip, g_MpoFastIflipCount, cRes.full_reconfig,
                  g_MpoMultiPlaneCommitCount, Plan->fetch_pipe_active, cRes.flush_written,
-                 udrCnt, frameBefore, lineNow, ctlFlushBefore,
+                 udrCnt, frameBefore, frameAfter, lineNow, ctlFlushBefore, ctlFlushAfter,
+                 (ULONG)InterlockedCompareExchange(&g_DbgL1VsyncCtlFlush, 0, 0),
+                 InterlockedCompareExchange(&g_DbgL1VsyncLine, 0, 0),
+                 InterlockedCompareExchange(&g_DbgL1VsyncFrame, 0, 0),
+                 InterlockedCompareExchange(&g_DbgL1VsyncFlipFrame, 0, 0),
+                 InterlockedCompareExchange(&g_DbgL1VsyncTicks, 0, 0),
                  Layers[0].PresentId, l0Addr,
-                 Layers[1].PresentId, l1Addr, Layers[1].InputFlags, l1BoF, l1FastF, hwDone,
+                 Layers[1].PresentId, l1Addr, Layers[1].InputFlags,
+                 Layers[1].LastCtxCount, Layers[1].LastPlaneCount, Layers[1].LastInAlloc,
+                 l1BoF, l1FastF, hwDone,
                  InterlockedCompareExchange64(&g_MpoLayerLatch[1].LatchedPresentId, 0, 0),
                  InterlockedCompareExchange(&g_MpoLayerLatch[1].FlushPendingSeq, 0, 0));
     }
@@ -7333,6 +7359,10 @@ NTSTATUS DispSetVidPnSourceAddressWithMultiPlaneOverlay3(DXGKARG_SETVIDPNSOURCEA
             ls->Touched = TRUE;
             ls->PresentId = p->PresentId; /* Preserve disable PresentId too (required by WDDM MPO3!) */
             ls->InputFlags = p->InputFlags.Value;
+            ls->LastCtxCount = p->ContextCount;
+            ls->LastPlaneCount = A->PlaneCount;
+            ls->LastInAlloc = (p->ContextCount > 0u && p->ppContextData != NULL && p->ppContextData[0] != NULL)
+                            ? p->ppContextData[0]->hAllocation : NULL;
             if (!p->InputFlags.Enabled) {
                 ls->Enabled = FALSE;
                 ls->Alloc = NULL;
