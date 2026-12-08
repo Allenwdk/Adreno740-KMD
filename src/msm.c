@@ -2681,6 +2681,7 @@ NTSTATUS MsmEscape(struct topazgpu_escape *E, PVOID Owner)
         return STATUS_SUCCESS;
     }
     d = E->data;
+    BcMark("00e.Escape.enter");
     if (!HwStart()) {
         E->ret = -19;
         return STATUS_SUCCESS;

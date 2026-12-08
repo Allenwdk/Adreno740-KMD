@@ -194,6 +194,7 @@ static NTSTATUS TgStartDevice(const PVOID Ctx, PDXGK_START_INFO StartInfo, PDXGK
     NTSTATUS st;
 
     UNREFERENCED_PARAMETER(StartInfo);
+    BcMark("00c.StartDevice.enter");
     MsmEnsureStarted();
     RtlCopyMemory(&a->Dxgk, Dxgk, sizeof(a->Dxgk));
     HwBindInterruptLock(&a->Dxgk);
@@ -217,6 +218,7 @@ static NTSTATUS TgStartDevice(const PVOID Ctx, PDXGK_START_INFO StartInfo, PDXGK
     } else {
         *NumSources = 2;
         *NumChildren = 2;
+        BcMark("00d.DispStart.ok");
     }
     a->Started = TRUE;
 #ifdef ADRENO_TARGET_UKE
@@ -381,13 +383,18 @@ static NTSTATUS QueryAdapterInfoInner(const A740_ADAPTER *A, const DXGKARG_QUERY
         c->GammaRampCaps.Gamma_Rgb256x3x16 = 1;
         c->FlipCaps.FlipOnVSyncMmIo = 1;
         c->MaxQueuedFlipOnVSync = 1;
-        c->MemoryManagementCaps.DedicatedPagingEngine = 0; /* MUST be 0 on WDDM 2.0+ or dxgkrnl rejects user CreateContextVirtual on Copy/Paging node! */
+        c->MemoryManagementCaps.DedicatedPagingEngine = 0;
+        /* UKE-A patch: display-only bring-up. Legacy physical addressing makes
+           dxgkrnl hand SetVidPnSourceAddress/DxgkDdiPresent the physical address
+           of the DWM primary, which the KMD's scanout copy path can map with
+           GartMapVa() even when the allocation has no private BO (dxgmms2-owned
+           primary). GPU MMU/3D stays disabled via Parameters\DisableHw3D=1. */
         c->MemoryManagementCaps.SectionBackedPrimary = 1;
         c->MemoryManagementCaps.CrossAdapterResource = 0;
         c->MemoryManagementCaps.VirtualAddressingSupported = 1;
         c->MemoryManagementCaps.GpuMmuSupported = 1;
-        c->MemoryManagementCaps.IoMmuSupported = 0; /* SM8550 ACPI does not expose Windows HAL IOMMU for KGSL SMMU CB0 */
-        c->MemoryManagementCaps.ParavirtualizationSupported = 1; /* WSL2 / GPU-PV ready */
+        c->MemoryManagementCaps.IoMmuSupported = 0;
+        c->MemoryManagementCaps.ParavirtualizationSupported = 1;
         c->MemoryManagementCaps.PagingNode = A740_NODE_PAGING;
         c->PresentationCaps.NoScreenToScreenBlt = 1;
         c->PresentationCaps.NoOverlapScreenBlt = 1;
@@ -1078,6 +1085,15 @@ static NTSTATUS APIENTRY TgCreateAllocation(const HANDLE hAdapter, DXGKARG_CREAT
             return STATUS_INVALID_PARAMETER;
         }
         al->Size = ROUND_TO_PAGES(al->Desc.size != 0 ? al->Desc.size : PAGE_SIZE);
+        if (al->Desc.bo == 0 && al->Desc.kind == 1 && ai->PrivateDriverDataSize >= sizeof(struct topazgpu_alloc)) {
+            static ULONG dbgAlloc = 0;
+            if (++dbgAlloc <= 16u) {
+                LogPrint("CREATEALLOC-PRIMARY bo=0 kind=%u size=%u pitch=%u wh=%ux%u flags=0x%x segPref=%u\n",
+                         al->Desc.kind, al->Desc.size, al->Desc.pitch, al->Desc.width, al->Desc.height,
+                         ai->Flags.Value, 0u);
+            }
+        }
+
 
         /* GDI texture surfaces (window redirection) get a BO so DWM on the UMD can sample them.
          * Never fabricate a private BO for bo==0 standard PRIMARY allocations created by win32k/dxgkrnl:
@@ -1312,6 +1328,19 @@ static NTSTATUS APIENTRY TgRender(const HANDLE hContext, DXGKARG_RENDER *A)
 
 static NTSTATUS APIENTRY TgPresent(const HANDLE hContext, DXGKARG_PRESENT *A)
 {
+    if (A != NULL && A->pAllocationList != NULL) {
+        static ULONG dbgPres = 0;
+        if (++dbgPres <= 8u) {
+            LogPrint("PRESENT-LIST src phys=0x%llx seg=%u hDev=%p dst phys=0x%llx seg=%u\n",
+                     (unsigned long long)A->pAllocationList[0].PhysicalAddress.QuadPart,
+                     A->pAllocationList[0].SegmentId,
+                     A->pAllocationList[0].hDeviceSpecificAllocation,
+                     (unsigned long long)A->pAllocationList[1].PhysicalAddress.QuadPart,
+                     A->pAllocationList[1].SegmentId);
+        }
+    }
+
+
     static ULONG presLog = 0;
     A740_CONTEXT *ctx = (A740_CONTEXT *)hContext;
     A740_CMD *c = (A740_CMD *)A->pDmaBufferPrivateData;
@@ -2216,6 +2245,17 @@ static NTSTATUS APIENTRY TgCommitVidPn(const HANDLE hAdapter, const DXGKARG_COMM
 static NTSTATUS APIENTRY TgSetVidPnSourceAddress(const HANDLE hAdapter,
                                                  const DXGKARG_SETVIDPNSOURCEADDRESS *A)
 {
+    if (A != NULL) {
+        A740_ALLOCATION *pa = (A740_ALLOCATION *)A->hAllocation;
+        LogPrint("SETADDR alloc=%p addr=0x%llx flags=0x%x pa=%p bo=%p kind=%u size=%u pitch=%u wh=%ux%u\n",
+                 A->hAllocation, (unsigned long long)A->PrimaryAddress.QuadPart,
+                 A->Flags.Value, pa,
+                 pa ? (void*)pa->Bo : (void*)0,
+                 pa ? pa->Desc.kind : 0u, pa ? pa->Desc.size : 0u,
+                 pa ? pa->Desc.pitch : 0u, pa ? pa->Desc.width : 0u, pa ? pa->Desc.height : 0u);
+    }
+
+
     UNREFERENCED_PARAMETER(hAdapter);
     return DispSetSourceAddress(A);
 }
@@ -2352,6 +2392,7 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
     NTSTATUS st;
 
     LogOpen();
+    BcMark("00.DriverEntry");
 #ifdef ADRENO_TARGET_UKE
     LogPrint("==== Adreno 732 (SM7675 / uke) WDDM 2.7 KMD (SharkyWoA Base) ====\n");
     if (RegistryPath != NULL && RegistryPath->Buffer != NULL) {
@@ -2373,6 +2414,33 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
                         ULONG v = *(const ULONG *)kv->Data;
                         HwSetDisableHw3D(v != 0u);
                         LogPrint("DriverEntry: Parameters\\DisableHw3D=%u\n", v);
+                    }
+                }
+                {
+                    ULONG f1 = 0u, f2 = 0u;
+                    RtlInitUnicodeString(&valName, L"SmcSkipFid");
+                    RtlZeroMemory(qBuf, sizeof(qBuf));
+                    if (NT_SUCCESS(ZwQueryValueKey(hParam, &valName, KeyValuePartialInformation, qBuf, sizeof(qBuf), &retLen))) {
+                        const KEY_VALUE_PARTIAL_INFORMATION *kv3 = (const KEY_VALUE_PARTIAL_INFORMATION *)qBuf;
+                        if (kv3->Type == REG_DWORD && kv3->DataLength >= sizeof(ULONG)) f1 = *(const ULONG *)kv3->Data;
+                    }
+                    RtlInitUnicodeString(&valName, L"SmcSkipFid2");
+                    RtlZeroMemory(qBuf, sizeof(qBuf));
+                    if (NT_SUCCESS(ZwQueryValueKey(hParam, &valName, KeyValuePartialInformation, qBuf, sizeof(qBuf), &retLen))) {
+                        const KEY_VALUE_PARTIAL_INFORMATION *kv4 = (const KEY_VALUE_PARTIAL_INFORMATION *)qBuf;
+                        if (kv4->Type == REG_DWORD && kv4->DataLength >= sizeof(ULONG)) f2 = *(const ULONG *)kv4->Data;
+                    }
+                    HwSetSmcSkip(f1, f2);
+                    LogPrint("DriverEntry: SmcSkipFid=%x / %x\n", f1, f2);
+                }
+                RtlInitUnicodeString(&valName, L"HwStopAt");
+                RtlZeroMemory(qBuf, sizeof(qBuf));
+                if (NT_SUCCESS(ZwQueryValueKey(hParam, &valName, KeyValuePartialInformation, qBuf, sizeof(qBuf), &retLen))) {
+                    const KEY_VALUE_PARTIAL_INFORMATION *kv2 = (const KEY_VALUE_PARTIAL_INFORMATION *)qBuf;
+                    if (kv2->Type == REG_DWORD && kv2->DataLength >= sizeof(ULONG)) {
+                        ULONG s = *(const ULONG *)kv2->Data;
+                        BcSetStopAt(s);
+                        LogPrint("DriverEntry: Parameters\\HwStopAt=%u\n", s);
                     }
                 }
                 RtlInitUnicodeString(&valName, L"TryHw3DOnce");

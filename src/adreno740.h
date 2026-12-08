@@ -229,6 +229,11 @@ typedef struct _A740_CMD {
 /* log.c */
 VOID LogOpen(VOID);
 VOID LogFlush(VOID);
+VOID BcMark(PCSTR Tag);
+VOID BcSetStopAt(ULONG v);
+BOOLEAN BcStep(ULONG Step, PCSTR Tag);
+VOID BcMarkHex(PCSTR Tag, ULONG v);
+VOID HwSetSmcSkip(ULONG f1, ULONG f2);
 VOID LogClose(VOID);
 VOID LogPrint(_In_z_ _Printf_format_string_ PCSTR Fmt, ...);
 

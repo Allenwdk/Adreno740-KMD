@@ -475,12 +475,28 @@ static ULONG Pm4Type7(ULONG op, ULONG cnt)
 }
 
 /* SCM call with EBUSY/interrupted retry */
+static ULONG g_SmcSkipFid1;
+static ULONG g_SmcSkipFid2;
+
+VOID HwSetSmcSkip(ULONG f1, ULONG f2) { g_SmcSkipFid1 = f1; g_SmcSkipFid2 = f2; }
+
 static BOOLEAN ScmCall64(ULONGLONG fid, ULONGLONG arginfo,
                          ULONGLONG a0, ULONGLONG a1, ULONGLONG a2, ULONGLONG a3,
                          PULONGLONG r0Out, PULONGLONG r1Out)
 {
     ULONGLONG regs[8];
     ULONG busy = 0;
+
+    /* Registry kill switch: a skipped FID reports "FID echo" (unsupported) to
+       the caller without ever trapping into EL3.  StopIt/SmcSkipFid1..2 let us
+       test one service at a time without rebuilding. */
+    if ((g_SmcSkipFid1 != 0u && fid == (ULONGLONG)g_SmcSkipFid1) ||
+        (g_SmcSkipFid2 != 0u && fid == (ULONGLONG)g_SmcSkipFid2)) {
+        BcMarkHex("scm.skip.fid", (ULONG)fid);
+        if (r0Out) *r0Out = fid;
+        if (r1Out) *r1Out = 0;
+        return TRUE;
+    }
 
     regs[0] = fid; regs[1] = arginfo; regs[2] = a0; regs[3] = a1;
     regs[4] = a2;  regs[5] = a3;      regs[6] = 0;  regs[7] = 0;
@@ -497,6 +513,9 @@ static BOOLEAN ScmCall64(ULONGLONG fid, ULONGLONG arginfo,
             regs[4] = a2;  regs[5] = a3;      regs[6] = 0;  regs[7] = 0;
             continue;
         }
+        BcMarkHex("scm.fid", (ULONG)fid);
+        BcMarkHex("scm.r0", (ULONG)regs[0]);
+        BcMarkHex("scm.r1", (ULONG)regs[1]);
         if (r0Out) *r0Out = regs[0];
         if (r1Out) *r1Out = regs[1];
         return TRUE;
@@ -1449,17 +1468,20 @@ static BOOLEAN BootPowerAndGmuLocked(PUCHAR fwBuf)
     volatile ULONG * hfiVa;
     ULONG hfiMsg[160];
 
+    if (!BcStep(3, "03.BPG.enter")) return FALSE;
     g_CmdDb  = MapIo(PA_CMD_DB, SZ_CMD_DB);
     g_Rsc    = MapIo(PA_APPS_RSC_DRV2, SZ_APPS_RSC_DRV2);
     g_Gcc    = MapIo(PA_GCC, SZ_GCC);
     g_Gpucc  = MapIo(PA_GPUCC, SZ_GPUCC);
     if (!g_CmdDb || !g_Gcc || !g_Gpucc) return FALSE;
 
+    if (!BcStep(4, "04.BPG.maps")) return FALSE;
     if ((R32(g_Gcc, GCC_GPU_BCR) & 1u) != 0) {
         LogPrint("hw: GCC_GPU_BCR asserted!\n");
         return FALSE;
     }
 
+    if (!BcStep(5, "05.BPG.bcr.ok")) return FALSE;
     if (g_Rsc != NULL) {
         if (CmdDbLookupArc("cx.lvl", &cx) && cx.Addr)   (void)RpmhWriteTcs0(cx.Addr, FindArcIdx(&cx, 0x100u));
         if (CmdDbLookupArc("mx.lvl", &mx) && mx.Addr)   (void)RpmhWriteTcs0(mx.Addr, FindArcIdx(&mx, 0x100u));
@@ -1475,7 +1497,9 @@ static BOOLEAN BootPowerAndGmuLocked(PUCHAR fwBuf)
         SleepMs(2u);
     }
 
+    if (!BcStep(6, "06.BPG.rpmh.done")) return FALSE;
     if (!EnableBranch(g_Gcc, GCC_GPU_CFG_AHB_CBCR, TRUE, FALSE)) return FALSE;
+    if (!BcStep(7, "07.BPG.gcc.ahb")) return FALSE;
     if ((R32(g_Gcc, GCC_APCS_GPLL_ENA_VOTE) & 1u) == 0u) {
         W32(g_Gcc, GCC_APCS_GPLL_ENA_VOTE, R32(g_Gcc, GCC_APCS_GPLL_ENA_VOTE) | 1u);
     }
@@ -1486,6 +1510,7 @@ static BOOLEAN BootPowerAndGmuLocked(PUCHAR fwBuf)
         StallUs(10u);
     }
 
+    if (!BcStep(8, "08.BPG.gpll0.vote")) return FALSE;
     cxGds = R32(g_Gpucc, GPUCC_CX_GDSCR);
     if (cxGds & 1u) {
         W32(g_Gpucc, GPUCC_CX_GDSCR, cxGds & ~1u);
@@ -1499,9 +1524,11 @@ static BOOLEAN BootPowerAndGmuLocked(PUCHAR fwBuf)
         return FALSE;
     }
 
+    if (!BcStep(9, "09.BPG.cx.gdsc")) return FALSE;
     (void)EnableBranch(g_Gpucc, GPUCC_HLOS1_VOTE_SMMU_CBCR, FALSE, FALSE);
     (void)EnableBranch(g_Gcc, GCC_GPU_MEMNOC_GFX_CBCR, TRUE, FALSE);
     (void)EnableBranch(g_Gcc, GCC_GPU_SNOC_DVM_GFX_CBCR, FALSE, TRUE);
+    if (!BcStep(10, "10.BPG.gpucc.br")) return FALSE;
     (void)EnableBranch(g_Gcc, GCC_DDRSS_GPU_AXI_CBCR, FALSE, TRUE);
 
     (void)ProgramRcg(g_Gpucc, GPUCC_HUB_RCG_CMD, (5u << 8) | 5u | 0x00100000u);
@@ -1509,28 +1536,35 @@ static BOOLEAN BootPowerAndGmuLocked(PUCHAR fwBuf)
     (void)EnableBranch(g_Gpucc, GPUCC_HUB_CX_INT_CBCR, FALSE, FALSE);
     (void)EnableBranch(g_Gpucc, GPUCC_CRC_AHB_CBCR, FALSE, FALSE);
     (void)EnableBranch(g_Gpucc, GPUCC_AHB_CBCR, FALSE, TRUE);
+    if (!BcStep(11, "11.BPG.hub.rcg")) return FALSE;
     (void)ProgramRcg(g_Gpucc, GPUCC_FF_RCG_CMD, (5u << 8) | 5u | 0x00100000u);
     (void)EnableBranch(g_Gpucc, GPUCC_CX_FF_CBCR, FALSE, FALSE);
     (void)EnableBranch(g_Gpucc, GPUCC_MEMNOC_GFX_CBCR, FALSE, FALSE);
 
+    if (!BcStep(12, "12.BPG.ff.rcg")) return FALSE;
 #ifdef ADRENO_TARGET_UKE
     (void)ConfigLucidPll(GPUCC_PLL0_BASE, 0x1Au, 0x9000u, FALSE);
 #else
     (void)ConfigLucidPll(GPUCC_PLL0_BASE, 0x1Eu, 0xBAAAu, FALSE);
 #endif
+    if (!BcStep(13, "13.BPG.pll0")) return FALSE;
     if (ConfigLucidPll(GPUCC_PLL1_BASE, 0x16u, 0xEAAAu, TRUE)) {
         (void)ProgramRcg(g_Gpucc, GPUCC_GMU_RCG_CMD, (3u << 8) | 3u | 0x00100000u);
     }
+    if (!BcStep(14, "14.BPG.pll1")) return FALSE;
     (void)EnableBranch(g_Gpucc, GPUCC_CXO_AON_CBCR, FALSE, FALSE);
     (void)EnableBranch(g_Gpucc, GPUCC_DEMET_CBCR, FALSE, FALSE);
     (void)EnableBranch(g_Gpucc, GPUCC_CXO_CBCR, FALSE, FALSE);
     (void)EnableBranch(g_Gpucc, GPUCC_CX_GMU_CBCR, FALSE, FALSE);
 
+    if (!BcStep(15, "15.BPG.cxo.br")) return FALSE;
     if ((R32(g_Gpucc, GPUCC_GX_GDSCR) & 1u) == 0u) {
         W32(g_Gpucc, GPUCC_GX_GDSCR, R32(g_Gpucc, GPUCC_GX_GDSCR) | 1u);
         (void)PollReg(g_Gpucc, GPUCC_GX_CFG_GDSCR, 1u << 15, 1u << 15, 3000u);
     }
+    if (!BcStep(16, "16.BPG.gx.gdsc")) return FALSE;
     SleepMs(2u);
+    if (!BcStep(17, "17.BPG.axi.gate")) return FALSE;
     if (!CxAxiGateOpen()) {
         LogPrint("hw: CX AXI gate failed (hub=%08x hubCx=%08x ff=%08x memnoc=%08x cxo=%08x gmu=%08x)\n",
                  R32(g_Gpucc, GPUCC_HUB_AON_CBCR), R32(g_Gpucc, GPUCC_HUB_CX_INT_CBCR),
@@ -1539,12 +1573,14 @@ static BOOLEAN BootPowerAndGmuLocked(PUCHAR fwBuf)
         return FALSE;
     }
 
+    if (!BcStep(18, "18.BPG.axi.ok")) return FALSE;
     g_Gmu    = MapIo(PA_GMU_CORE, SZ_GMU_CORE);
     g_CxMisc = MapIo(PA_CX_MISC, SZ_CX_MISC);
     g_Rscc   = MapIo(PA_RSCC, SZ_RSCC);
     g_Pdc    = MapIo(PA_GMU_PDC, SZ_GMU_PDC);
     g_Smmu   = MapIo(PA_KGSL_SMMU, SZ_KGSL_SMMU);
     g_Tsens2 = MapIo(PA_TSENS2, SZ_TSENS2);
+    if (!BcStep(19, "19.BPG.io.maps")) return FALSE;
     if (!g_Gmu || !g_CxMisc || !g_Rscc || !g_Pdc || !g_Smmu || !g_Tsens2) return FALSE;
     if (R32(g_Gmu, GMU_CM3_SYSRESET) != 1u || (R32(g_Smmu, CB2_OFF) & 1u) != 0) {
         LogPrint("hw: GMU or CB2 not clean at start (rst=%x cb2=%x)\n",
@@ -1686,14 +1722,25 @@ static BOOLEAN BootPowerAndGmuLocked(PUCHAR fwBuf)
 #ifdef ADRENO_TARGET_UKE
     {
         ULONGLONG r0 = ~0ULL, r1 = 0ULL;
+        if (!BcStep(20, "20.BPG.scm.enter")) return FALSE;
+        LogPrint("hw: SCM enter GPU_INIT_REGS fid=%llx\n", (unsigned long long)UKE_QCOM_SCM_GPU_INIT_REGS_FID);
+        LogFlush();
         (void)ScmCall64(UKE_QCOM_SCM_GPU_INIT_REGS_FID, 1ULL,
                         UKE_QCOM_SCM_GPU_ALWAYS_EN_REQ | UKE_QCOM_SCM_GPU_BCL_EN_REQ,
                         0ULL, 0ULL, 0ULL, &r0, &r1);
+        if (!BcStep(21, "21.BPG.scm.ret")) return FALSE;
         LogPrint("hw: QCOM_SCM_SVC_GPU_INIT_REGS(3) r0=%llx r1=%llx\n", r0, r1);
-        if (r0 != 0ULL) return FALSE;
+        /* e768i: this SIP service is not implemented on the platform and the
+           call comes back with the FID (0x42002801) or -1.  The CX/GX votes are
+           already done directly above, so treat it as best-effort and continue
+           instead of aborting the whole bringup. */
+        if (r0 != 0ULL && r0 != UKE_QCOM_SCM_GPU_INIT_REGS_FID &&
+            r0 != (ULONGLONG)(LONGLONG)-1) return FALSE;
+        if (r0 != 0ULL) LogPrint("hw: GPU_INIT_REGS unsupported (r0=%llx) - continuing\n", r0);
     }
 #endif
 
+    if (!BcStep(22, "22.BPG.scm.done")) return FALSE;
     fwVer = R32(g_Gmu, GMU_DTCM_VERSION_OFF);
     W32(g_Gmu, GMU_CM3_FW_INIT_RESULT, 0u);
     W32(g_Gmu, GMU_CM3_BOOT_CONFIG, 2u);
@@ -1715,6 +1762,8 @@ static BOOLEAN BootPowerAndGmuLocked(PUCHAR fwBuf)
         }
     }
 
+    if (!BcStep(23, "23.BPG.cm3.ok")) return FALSE;
+    BcMarkHex("23a.fwver", fwVer);
     /* PDC + RSCC GEN7 ucode */
     W32(g_Pdc, PDC_GPU_SEQ_START_ADDR, 0u);
     W32(g_Pdc, PDC_GPU_ENABLE_PDC, 0x80000001u);
@@ -1732,10 +1781,17 @@ static BOOLEAN BootPowerAndGmuLocked(PUCHAR fwBuf)
         for (ULONG i = 0; i < 5u; i++) W32(g_Rscc, RSCC_SEQ_MEM_0_DRV0 + i * 4u, kRscSeq[i]);
     }
 
+    BcMarkHex("23b.hfi.ctrl", R32(g_Gmu, GMU_HFI_CTRL_STATUS));
+    if (!BcStep(24, "24.BPG.hfi.begin")) return FALSE;
     W32(g_Gmu, GMU_HFI_INIT, 1u);
-    if (!PollReg(g_Gmu, GMU_HFI_CTRL_STATUS, 1u, 1u, 200000u)) {
-        LogPrint("hw: HFI_INIT timeout\n");
-        return FALSE;
+    {
+        BOOLEAN hfiOk = PollReg(g_Gmu, GMU_HFI_CTRL_STATUS, 1u, 1u, 200000u);
+        BcMarkHex(hfiOk ? "24a.hfi.init.ok" : "24a.hfi.init.TIMEOUT",
+                  R32(g_Gmu, GMU_HFI_CTRL_STATUS));
+        if (!hfiOk) {
+            LogPrint("hw: HFI_INIT timeout\n");
+            return FALSE;
+        }
     }
 
 #ifdef ADRENO_TARGET_UKE
@@ -1756,6 +1812,7 @@ static BOOLEAN BootPowerAndGmuLocked(PUCHAR fwBuf)
             (!UkeCmdDbLookupRaw(g_CmdDb, SZ_CMD_DB, "mxc.lvl", &gmxcRaw) || gmxcRaw.AuxLen < 2u)) {
             gmxcRaw = mxRaw;
         }
+        BcMarkHex("24b.cmddb.ok", cn0Raw.Addr);
         for (ULONG i = 0; i < 10u; i++) gxLvls[i] = kUkeGpuOpps[i].Level;
         for (ULONG i = 0; i < 3u; i++)  mvLvls[i] = kUkeGmuOppLvl[i];
         if (!UkeComputeArcVotes(gxLvls, 10u, &gfxRaw, &gmxcRaw, gv) ||
@@ -1763,12 +1820,14 @@ static BOOLEAN BootPowerAndGmuLocked(PUCHAR fwBuf)
             LogPrint("hw: UKE ARC vote compute failed\n");
             return FALSE;
         }
+        BcMarkHex("24c.votes.ok", gv[0]);
         if (!UkeBuildBcmPolicy(g_CmdDb, SZ_CMD_DB, "SH0", 16u, 0u, 0u, 0u, &bcms[0]) ||
             !UkeBuildBcmPolicy(g_CmdDb, SZ_CMD_DB, "MC0", 4u, 0u, 0u, 0u, &bcms[1]) ||
             !UkeBuildBcmPolicy(g_CmdDb, SZ_CMD_DB, "ACV", 0u, 1u, 8u, 16500000u, &bcms[2])) {
             LogPrint("hw: UKE CMD-DB BCM lookup failed\n");
             return FALSE;
         }
+        BcMarkHex("24d.bcm.ok", bcms[0].Address);
         for (ULONG j = 0; j < 3u; j++) {
             if (j + 1u == 3u || bcms[j].Vcd != bcms[j + 1u].Vcd) {
                 ddrWaitMask |= (1u << j);
@@ -1815,10 +1874,12 @@ static BOOLEAN BootPowerAndGmuLocked(PUCHAR fwBuf)
                 hfiMsg[31u + 8u * i + j] = data;
             }
         }
+        BcMark("24e.perf.ok");
         if (!HfiSendWait(hfiVa, 2u, 3u, hfiMsg, 159u, "BW_TBL")) return FALSE;
 
         RtlZeroMemory(hfiMsg, sizeof(hfiMsg));
         hfiMsg[0] = 12u; hfiMsg[1] = 1u; hfiMsg[2] = 0u;
+        BcMark("24f.bw.ok");
         if (!HfiSendWait(hfiVa, 3u, 11u, hfiMsg, 3u, "ACD_ENABLE")) return FALSE;
 
         RtlZeroMemory(hfiMsg, sizeof(hfiMsg));
@@ -1826,17 +1887,23 @@ static BOOLEAN BootPowerAndGmuLocked(PUCHAR fwBuf)
         for (ULONG i = 1; i < 10u; i++) {
             hfiMsg[4u + (i - 1u)] = kUkeGpuOpps[i].AcdVal;
         }
+        BcMark("24g.acd.enable.ok");
         if (!HfiSendWait(hfiVa, 4u, 7u, hfiMsg, 36u, "ACD_TABLE")) return FALSE;
 
         hfiMsg[0] = 0u;
+        BcMark("24h.acd.table.ok");
         if (!HfiSendWait(hfiVa, 5u, 14u, hfiMsg, 1u, "CORE_START")) return FALSE;
+        BcMark("24i.core.start.ok");
         if (!HfiSendWait(hfiVa, 6u, 10u, hfiMsg, 0u, "START")) return FALSE;
         hfiMsg[0] = 1u; hfiMsg[1] = 1u; hfiMsg[2] = 1u;
+        BcMark("24j.start.ok");
         if (!HfiSendWait(hfiVa, 7u, 30u, hfiMsg, 3u, "DCVS_VOTE")) return FALSE;
         hfiMsg[0] = 1u; hfiMsg[1] = 9u; hfiMsg[2] = 6u;
+        BcMark("24k.dcvs.ok");
         if (!HfiSendWait(hfiVa, 8u, 30u, hfiMsg, 3u, "DCVS_VOTE_TURBO")) {
             LogPrint("hw: DCVS_VOTE_TURBO(9,6) failed, keeping initial vote\n");
         }
+        BcMark("24l.dcvs.turbo.ok");
         g_IfpcEnabled = FALSE;
         g_HfiVa = hfiVa;
         g_HfiSeq = 9u;
@@ -1907,17 +1974,20 @@ static BOOLEAN BootPowerAndGmuLocked(PUCHAR fwBuf)
     }
 #endif
 
+    BcMark("28.hfi.done");
     W32(g_Gmu, GMU_H2G_SET, 1u << 30);
     g_OobHeld = TRUE;
     if (!PollReg(g_Gmu, GMU_G2H_INTR_INFO, 1u << 31, 1u << 31, 20000u)) {
         LogPrint("hw: OOB_REQUEST timeout\n");
         return FALSE;
     }
+    BcMark("29.oob.ok");
     W32(g_Gmu, GMU_G2H_INTR_CLEAR, 1u << 31);
     if (!GxAxiGateOpen()) {
         LogPrint("hw: GX AXI gate failed to open after OOB\n");
         return FALSE;
     }
+    BcMark("30.gx.axi.ok");
     g_Kgsl = MapIo(PA_KGSL, SZ_KGSL);
     return g_Kgsl != NULL;
 }
@@ -2082,6 +2152,7 @@ static BOOLEAN ProgramA740AndStartCpLocked(PUCHAR fwBuf)
     KgslW32(0x0808u, 1u);
     DmbSy();
 
+    if (!BcStep(31, "25.CP.meinit.begin")) return FALSE;
     /* CP_ME_INIT (mainline a6xx_gpu.c:944-958 mask = 0x0000014B) -> fence 1 */
     volatile ULONG *r0va = g_RingVa[0];
     r0va[0]  = Pm4Type7(0x17u, 1u); r0va[1]  = 1u << 27;
@@ -2106,15 +2177,20 @@ static BOOLEAN ProgramA740AndStartCpLocked(PUCHAR fwBuf)
         return FALSE;
     }
 
+    if (!BcStep(32, "26.CP.aperture.begin")) return FALSE;
     /* Security transition: APERTURE(CB0) + ZAP PAS13 + CP_SET_SECURE_MODE(0) */
     {
         ULONGLONG r0 = ~0ULL, r1 = 0ULL;
         (void)ScmCall64(0x42000C1BULL, 4ULL, 0xFFFF0000ULL, 0xFFFFFFFFULL,
                         0xFFFFFFFFULL, 0xFFFFFFFFULL, &r0, &r1);
         LogPrint("hw: CP_SMMU_APERTURE(CB0) r0=%llx r1=%llx\n", r0, r1);
-        if (r0 != 0 || r1 != 0) return FALSE;
+        /* e768i: same story - unimplemented SIP returns FID/-1, do not abort. */
+        if ((r0 != 0 || r1 != 0) && r0 != 0x42000C1BULL && r0 != (ULONGLONG)(LONGLONG)-1)
+            return FALSE;
+        if (r0 != 0 || r1 != 0) LogPrint("hw: CP_SMMU_APERTURE unsupported - continuing\n");
     }
 
+    if (!BcStep(33, "27.CP.zap.check")) return FALSE;
     if (KgslR32(0xF400u) != 0u) {
 #ifdef ADRENO_TARGET_UKE
         if (!ReadFwPair(L"\\??\\C:\\Windows\\System32\\drivers\\adreno732\\gen71100_zap.mbn",
@@ -2766,6 +2842,7 @@ static BOOLEAN HwStartLocked(VOID)
     BOOLEAN ok = FALSE;
     ULONGLONG ecatsPa = 0ULL;
 
+    if (!BcStep(2, "02.HwStartLocked")) return FALSE;
     if (g_HwReady) return TRUE;
     g_CpHalted = FALSE;
     g_Cb0SafeFree = TRUE;
@@ -2790,6 +2867,7 @@ static BOOLEAN HwStartLocked(VOID)
     }
 #endif
     sqePayload = sqeLen - 4u;
+    BcMarkHex("30a.sqe.ok", sqeLen);
 
     g_SqePoolVa     = AllocContig36(SQE_POOL_PAGES * PAGE_SIZE, &g_SqePoolPa);
     g_SysPoolVa     = (volatile ULONG *)AllocContig36(SYS_POOL_PAGES * PAGE_SIZE, &g_SysPoolPa);
@@ -2809,6 +2887,7 @@ static BOOLEAN HwStartLocked(VOID)
         g_DefaultAs = HwAsCreate(A740_ASID_KERNEL_CB0, 0u);
     }
     if (!g_SqePoolVa || !g_SysPoolVa || !g_PreemptSmmuVa || !g_Cb0KernL1Va || !g_DefaultAs) goto fail;
+    BcMark("30b.pools.ok");
 
     RtlCopyMemory(g_SqePoolVa, fwBuf + 4, sqePayload);
     DmbSy();
@@ -2858,7 +2937,9 @@ static BOOLEAN HwStartLocked(VOID)
         }
     }
 
+    BcMark("30c.before.cb0");
     if (!ProgramCb0Locked(TRUE)) goto fail;
+    BcMark("30d.cb0.ok");
 
     /* Hardware-verify TTBR1 translation via QTB ECATS; gracefully fall back to legacy TTBR0 if needed */
     if (QtbEcatsVerifyLocked(A740_TTBR1_BASE + A740_OFF_SQE, g_SqePoolPa, &ecatsPa)) {
@@ -2887,6 +2968,7 @@ static BOOLEAN HwStartLocked(VOID)
         LogPrint("hw: QTB ECATS legacy MATCH PA=%llx\n", g_SqePoolPa);
     }
 
+    BcMark("30e.ecats.ok");
     /* Initialize 4 per-ring A740 hardware preemption records + SMMU info blocks (exact mainline a6xx_preempt_hw_init) */
     A740SchedInit(&g_Sched);
     {
@@ -2907,6 +2989,7 @@ static BOOLEAN HwStartLocked(VOID)
 
     {
         BOOLEAN wasPreemptDisabled = g_PreemptSelfTestFailed;
+        BcMark("30f.before.cpstart");
         if (!ProgramA740AndStartCpLocked(fwBuf)) {
             if (!wasPreemptDisabled && g_PreemptSelfTestFailed) {
                 /* Preemption self-test failed: cleanly reset GMU+CP preserving user AS and retry in single-ring mode */
@@ -2948,6 +3031,7 @@ static BOOLEAN HwStartLocked(VOID)
     }
 
 fail:
+    BcMark("98.HwStart.fail");
     if (!ok) HwStopLocked();
     ExFreePoolWithTag(fwBuf, A740_POOL_TAG);
     return ok;
@@ -3465,6 +3549,7 @@ ULONGLONG HwReadGpuBusyCycles(VOID)
 
 BOOLEAN HwStart(VOID)
 {
+    if (!BcStep(1, "01.HwStart.enter")) return FALSE;
     BOOLEAN ok;
     if (g_DisableHw3D) return FALSE;
     if (g_HwReady) return TRUE;

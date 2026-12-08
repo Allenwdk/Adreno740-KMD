@@ -101,8 +101,12 @@ static VOID LogWriterThread(PVOID Ctx)
 
         BOOLEAN explicitFlush = (InterlockedExchange(&g_LogFlushRequested, 0) != 0);
         LARGE_INTEGER now = KeQueryPerformanceCounter(NULL);
-        BOOLEAN periodicFlush = (dirty && freq.QuadPart > 0 &&
-                                 (now.QuadPart - lastFlush.QuadPart) >= freq.QuadPart * 2LL);
+        /* e768j: flush on EVERY chunk.  The previous 2 s gate lost the tail on
+           every platform reset, which is exactly when the log matters most. */
+        BOOLEAN periodicFlush = dirty;
+        UNREFERENCED_PARAMETER(lastFlush);
+        UNREFERENCED_PARAMETER(now);
+        UNREFERENCED_PARAMETER(freq);
         if (g_File != NULL && (explicitFlush || periodicFlush)) {
             IO_STATUS_BLOCK iosb;
             (void)ZwFlushBuffersFile(g_File, &iosb);
@@ -204,6 +208,93 @@ VOID LogOpen(VOID)
             ZwClose(th);
         }
     }
+}
+
+
+/* e768k / e768n: breadcrumb trail v2.
+   v1 wrote to "\??\C:////Windows////Temp////uke_bc.log"; the repeated path
+   separators make ZwCreateFile fail, so not one breadcrumb ever reached disk -
+   which is why the 12/08 11:41 hard reset left no evidence at all.
+   v2: plain path, fixed 64-byte slots at increasing offsets inside a file that
+   is pre-created with "fsutil file createnew ... 65536" (so no directory or
+   size metadata has to be journaled), FILE_WRITE_THROUGH.  Slot layout:
+     [0..3]  "BC01"
+     [4..7]  u32 little-endian sequence
+     [8]     '|'
+     [9..63] tag, zero padded
+   Read it back from Android: dump C:\Windows\Temp\uke_bc.log, 64 bytes/slot. */
+#define A740_BC_SLOTS 512u
+static volatile LONG g_BcSeq;
+static ULONG g_BcStopAt;
+
+VOID BcSetStopAt(ULONG v) { g_BcStopAt = v; }
+
+VOID BcMark(PCSTR Tag)
+{
+    HANDLE h;
+    OBJECT_ATTRIBUTES oa;
+    UNICODE_STRING name;
+    IO_STATUS_BLOCK iosb;
+    LARGE_INTEGER off;
+    char buf[64];
+    ULONG i;
+    LONG seq;
+
+    if (KeGetCurrentIrql() != PASSIVE_LEVEL) return;
+    seq = InterlockedIncrement(&g_BcSeq) - 1;
+    if ((ULONG)seq >= A740_BC_SLOTS) return;
+    RtlZeroMemory(buf, sizeof(buf));
+    buf[0] = 'B'; buf[1] = 'C'; buf[2] = '0'; buf[3] = '1';
+    buf[4] = (char)(seq & 0xFF);
+    buf[5] = (char)((seq >> 8) & 0xFF);
+    buf[6] = (char)((seq >> 16) & 0xFF);
+    buf[7] = (char)((seq >> 24) & 0xFF);
+    buf[8] = '|';
+    if (Tag != NULL) {
+        for (i = 0u; Tag[i] != 0 && i < 54u; i++) buf[9 + i] = Tag[i];
+    }
+    RtlInitUnicodeString(&name, L"\\??\\C:\\Windows\\Temp\\uke_bc.log");
+    InitializeObjectAttributes(&oa, &name, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, NULL, NULL);
+    if (!NT_SUCCESS(ZwCreateFile(&h, FILE_WRITE_DATA | SYNCHRONIZE, &oa, &iosb, NULL,
+                                 FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                                 FILE_OPEN_IF,
+                                 FILE_SYNCHRONOUS_IO_NONALERT | FILE_NON_DIRECTORY_FILE | FILE_WRITE_THROUGH,
+                                 NULL, 0))) {
+        return;
+    }
+    off.QuadPart = (LONGLONG)seq * 64;
+    (void)ZwWriteFile(h, NULL, NULL, NULL, &iosb, buf, 64, &off, NULL);
+    ZwClose(h);
+}
+
+/* BcMarkHex: breadcrumb that carries a 32-bit register value, e.g.
+   "23b.hfi.ctrl=00000001".  Used in the GMU/HFI segment where the interesting
+   information is the register state, not the program counter. */
+VOID BcMarkHex(PCSTR Tag, ULONG v)
+{
+    static const char kHex[] = "0123456789ABCDEF";
+    char s[56];
+    ULONG i = 0u, k;
+    if (Tag == NULL) return;
+    while (Tag[i] != 0 && i < 40u) { s[i] = Tag[i]; i++; }
+    s[i++] = '=';
+    for (k = 0u; k < 8u; k++) s[i + k] = kHex[(v >> ((7u - k) * 4u)) & 0xFu];
+    i += 8u;
+    s[i] = 0;
+    BcMark(s);
+}
+
+/* BcStep: breadcrumb + optional stop.  With Parameters\HwStopAt=N the N-th
+   checkpoint fails the caller instead of executing it, so an unsafe block can
+   be isolated without resetting the machine.  HwStopAt absent/0 = never stop. */
+BOOLEAN BcStep(ULONG Step, PCSTR Tag)
+{
+    BcMark(Tag);
+    if (g_BcStopAt != 0u && Step >= g_BcStopAt) {
+        LogPrint("hw: BcStep STOP step=%u tag=%s (HwStopAt=%u)\n", Step, Tag, g_BcStopAt);
+        return FALSE;
+    }
+    return TRUE;
 }
 
 VOID LogFlush(VOID)
