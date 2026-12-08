@@ -1896,10 +1896,11 @@ static BOOLEAN BootPowerAndGmuLocked(PUCHAR fwBuf)
         g_HfiSeq = 10u;
         InterlockedExchange(&g_CurrentFState, 0);
         InterlockedExchange64(&g_CurrentFreqHz, (LONGLONG)A740_MAX_FREQ_HZ);
-        LogPrint("hw: GMU PLL0 mode=0x%08x L=0x%08x alpha=0x%08x ifpc=%u acd=%u bcm(SH0=%u/%u/%u MC0=%u/%u/%u)\n",
-                 R32(g_Gpucc, GPUCC_PLL0_BASE + 0x00u),
-                 R32(g_Gpucc, GPUCC_PLL0_BASE + 0x04u),
-                 R32(g_Gpucc, GPUCC_PLL0_BASE + 0x08u),
+        LogPrint("hw: GMU PLL0 mode=0x%08x op=0x%08x L=0x%08x alpha=0x%08x ifpc=%u acd=%u bcm(SH0=%u/%u/%u MC0=%u/%u/%u)\n",
+                 R32(g_Gpucc, GPUCC_PLL0_BASE + PLL_OFF_MODE),
+                 R32(g_Gpucc, GPUCC_PLL0_BASE + PLL_OFF_OPMODE),
+                 R32(g_Gpucc, GPUCC_PLL0_BASE + PLL_OFF_L_VAL),
+                 R32(g_Gpucc, GPUCC_PLL0_BASE + PLL_OFF_ALPHA_VAL),
                  g_IfpcEnabled ? 1u : 0u, acdEnabled ? 1u : 0u,
                  sh0Unit, (ULONG)sh0Width, (ULONG)sh0Vcd,
                  mc0Unit, (ULONG)mc0Width, (ULONG)mc0Vcd);
@@ -5178,6 +5179,21 @@ static BOOLEAN HwDcvsTickLocked(VOID)
     }
 
     ULONG targetIdx = HwFreqToOppIdx(desiredHz, maxAllowedOpp);
+    static ULONG s_DcvsLowTicks = 0u;
+    if (targetIdx < curOpp) {
+        /* Down-scaling hysteresis (12 x 20ms = 240ms sustained low busy) prevents
+         * single-frame CPU/GC/Present lulls from cliff-diving 680MHz/bw=9 -> 220MHz/bw=3! */
+        if (++s_DcvsLowTicks < 12u) {
+            targetIdx = curOpp;
+        } else {
+            s_DcvsLowTicks = 0u;
+            if (curOpp > 0u && targetIdx < curOpp - 1u) {
+                targetIdx = curOpp - 1u; /* smooth 1-OPP step-down */
+            }
+        }
+    } else {
+        s_DcvsLowTicks = 0u;
+    }
     if (targetIdx != curOpp) {
         if (HwDcvsSendVoteLocked(g_Sm8550GpuOppLvl[targetIdx], g_Sm8550GpuBwLvl[targetIdx],
                                  g_Sm8550GpuOppHz[targetIdx], "DCVS_GOV")) {
@@ -5185,9 +5201,12 @@ static BOOLEAN HwDcvsTickLocked(VOID)
             g_DcvsVotes++;
             if (g_DcvsVotes <= 16u || (g_DcvsVotes % 64u) == 0u) {
                 ULONGLONG busyPct = (busyUs * 100ULL) / elapsedUs;
-                LogPrint("hw: devfreq simple_ondemand busy=%llu%% Tgpu=%dC cool=%u -> opp=%u (%lluMHz bw=%u) votes=%u\n",
+                ULONG pllL = (g_Gpucc != NULL) ? R32(g_Gpucc, GPUCC_PLL0_BASE + PLL_OFF_L_VAL) : 0u;
+                ULONG pllA = (g_Gpucc != NULL) ? R32(g_Gpucc, GPUCC_PLL0_BASE + PLL_OFF_ALPHA_VAL) : 0u;
+                LogPrint("hw: devfreq simple_ondemand busy=%llu%% Tgpu=%dC cool=%u -> opp=%u (%lluMHz bw=%u pll=0x%x/0x%x) votes=%u\n",
                          busyPct, (int)(peakMc / 1000), g_GpuCoolState, targetIdx,
-                         g_Sm8550GpuOppHz[targetIdx] / 1000000ULL, g_Sm8550GpuBwLvl[targetIdx], g_DcvsVotes);
+                         g_Sm8550GpuOppHz[targetIdx] / 1000000ULL, g_Sm8550GpuBwLvl[targetIdx],
+                         pllL, pllA, g_DcvsVotes);
             }
         }
     }
