@@ -1958,6 +1958,7 @@ static NTSTATUS APIENTRY TgCollectDbgInfo(const HANDLE hAdapter, const DXGKARG_C
     LogPrint("TDR: CollectDbgInfo reason=0x%x block=%s fsr=0x%x far=0x%llx asid=%u bo=%u/%lluKB dn=%lluKB\n",
              A ? A->Reason : 0u, fi.BlockName, fi.Fsr, fi.Far, (ULONG)fi.ActiveAsid,
              boCount, boBytes / 1024ULL, dnBytes / 1024ULL);
+    DispLogMpoState();
     if (A != NULL && A->pBuffer != NULL && A->BufferSize > 0u) {
         CHAR summary[512];
         SIZE_T len = 0;

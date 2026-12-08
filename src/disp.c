@@ -186,6 +186,7 @@ static volatile LONG            g_MpoFlushNeedsHwCheck = 0;
 /* Target 0 Hardware MPO3 + Independent Flip per-layer state (0..3, lock-free DIRQL-safe) */
 typedef struct _A740_MPO_LAYER_STATE {
     BOOLEAN          Enabled;
+    BOOLEAN          Touched;
     A740_ALLOCATION *Alloc;
     PHYSICAL_ADDRESS SegAddr;
     ULONGLONG        PresentId;
@@ -1387,18 +1388,14 @@ static VOID DispMpoRecordLayerCommit(ULONG LayerIdx, ULONGLONG PresentId,
                                          FrameBeforeFlush, prevFrame, 0)) {
                 LONG64 prevCommId = InterlockedCompareExchange64(&st->CommittedPresentId, 0, 0);
                 if (InterlockedCompareExchange(&st->FlushPendingSeq, 0, prevSeq) == prevSeq) {
-                    if (prevCommId != 0LL) {
-                        InterlockedExchange64(&st->LatchedPresentId, prevCommId);
-                    }
+                    InterlockedExchange64(&st->LatchedPresentId, prevCommId);
                     InterlockedExchange(&st->PendingTicks, 0);
                 }
             }
         }
     }
     InterlockedExchange(&st->Active, 1);
-    if (PresentId != 0ULL) {
-        InterlockedExchange64(&st->CommittedPresentId, (LONG64)PresentId);
-    }
+    InterlockedExchange64(&st->CommittedPresentId, (LONG64)PresentId);
     if (HwChanged) {
         LONG seq = InterlockedIncrement(&g_MpoSeqGen);
         if (seq == 0) {
@@ -1411,8 +1408,45 @@ static VOID DispMpoRecordLayerCommit(ULONG LayerIdx, ULONGLONG PresentId,
         KeMemoryBarrier();
         InterlockedExchange(&st->FlushPendingSeq, seq);
     } else if (InterlockedCompareExchange(&st->FlushPendingSeq, 0, 0) == 0) {
-        if (PresentId != 0ULL) {
-            InterlockedExchange64(&st->LatchedPresentId, (LONG64)PresentId);
+        InterlockedExchange64(&st->LatchedPresentId, (LONG64)PresentId);
+    }
+}
+
+static VOID DispMpoSyncTouchedLayers(BOOLEAN HwChanged, ULONG FrameBefore,
+                                     ULONG CtlFlushBefore, ULONG FlushMask, BOOLEAN HwCheck)
+{
+    if (InterlockedCompareExchange(&g_MpoActive, 0, 0) == 0) {
+        return;
+    }
+    for (ULONG l = 0u; l < DPU9_MPO_MAX_PLANES; l++) {
+        if (g_MpoLayers[l].Touched) {
+            DispMpoRecordLayerCommit(l, g_MpoLayers[l].PresentId, HwChanged,
+                                     FrameBefore, CtlFlushBefore, FlushMask, HwCheck);
+        }
+    }
+}
+
+VOID DispLogMpoState(VOID)
+{
+    if (KeGetCurrentIrql() > DISPATCH_LEVEL) {
+        return;
+    }
+    LogPrint("disp: MPO3 state active=%ld commits=%u iflips=%u multi=%u stages=%u pipes=%u vsync0=%ld\n",
+             InterlockedCompareExchange(&g_MpoActive, 0, 0),
+             g_MpoHwCommitCount, g_MpoFastIflipCount, g_MpoMultiPlaneCommitCount,
+             g_ActiveMpoPlan.stage_count, g_ActiveMpoPlan.pipe_count,
+             InterlockedCompareExchange(&g_VsyncEnabledSrc[0], 0, 0));
+    for (ULONG l = 0u; l < DPU9_MPO_MAX_PLANES; l++) {
+        if (g_MpoLayers[l].Touched || InterlockedCompareExchange(&g_MpoLayerLatch[l].Active, 0, 0) != 0) {
+            LogPrint("disp:   L%u en=%u tch=%u pid=%llu latchAct=%ld comm=%lld latch=%lld pendSeq=%ld ticks=%ld mask=0x%lx\n",
+                     l, g_MpoLayers[l].Enabled ? 1u : 0u, g_MpoLayers[l].Touched ? 1u : 0u,
+                     g_MpoLayers[l].PresentId,
+                     InterlockedCompareExchange(&g_MpoLayerLatch[l].Active, 0, 0),
+                     InterlockedCompareExchange64(&g_MpoLayerLatch[l].CommittedPresentId, 0, 0),
+                     InterlockedCompareExchange64(&g_MpoLayerLatch[l].LatchedPresentId, 0, 0),
+                     InterlockedCompareExchange(&g_MpoLayerLatch[l].FlushPendingSeq, 0, 0),
+                     InterlockedCompareExchange(&g_MpoLayerLatch[l].PendingTicks, 0, 0),
+                     InterlockedCompareExchange(&g_MpoLayerLatch[l].FlushMask, 0, 0));
         }
     }
 }
@@ -2335,8 +2369,6 @@ VOID DispAllocDestroyed(A740_ALLOCATION *Al)
         if (g_MpoLayers[l].Alloc == Al) {
             g_MpoLayers[l].Enabled = FALSE;
             g_MpoLayers[l].Alloc = NULL;
-            g_MpoLayers[l].PresentId = 0ULL;
-            InterlockedExchange(&g_MpoLayerLatch[l].Active, 0);
             mpoHit = TRUE;
         }
         if (g_MpoLayers[l].Enabled && g_MpoLayers[l].Alloc != NULL) {
@@ -3402,13 +3434,7 @@ VOID DispScanoutWork(VOID)
             DispRecordCommittedFlip(addr, pendingId, FALSE, 0u, 0u, FALSE);
         }
         if (InterlockedCompareExchange(&g_MpoActive, 0, 0) != 0) {
-            for (ULONG l = 0u; l < DPU9_MPO_MAX_PLANES; l++) {
-                if (g_MpoLayers[l].Enabled) {
-                    DispMpoRecordLayerCommit(l, g_MpoLayers[l].PresentId, FALSE, 0u, 0u, 0u, FALSE);
-                } else {
-                    InterlockedExchange(&g_MpoLayerLatch[l].Active, 0);
-                }
-            }
+            DispMpoSyncTouchedLayers(FALSE, 0u, 0u, 0u, FALSE);
         }
         KeReleaseMutex(&g_ScanLock, FALSE);
         return;
@@ -3434,6 +3460,7 @@ VOID DispScanoutWork(VOID)
                         /* Never flip an unrendered stale backbuffer (prevents frame rollback/twitch);
                          * keep current valid frame on panel while acknowledging DWM PresentId cleanly. */
                         DispRecordCommittedFlip(addr, pendingId, FALSE, 0u, 0u, FALSE);
+                        DispMpoSyncTouchedLayers(FALSE, 0u, 0u, 0u, FALSE);
                     }
                     KeReleaseMutex(&g_ScanLock, FALSE);
                     return;
@@ -3460,6 +3487,7 @@ VOID DispScanoutWork(VOID)
             if (isNativeSize &&
                 DispTryZeroCopyDirectScanout(al, srcPitch, srcW, srcH, &addrChanged, &frameBefore, &ctlFlushBefore)) {
                 DispRecordCommittedFlip(addr, pendingId, addrChanged, frameBefore, ctlFlushBefore, g_IntfTimingValid);
+                DispMpoSyncTouchedLayers(addrChanged, frameBefore, ctlFlushBefore, g_ActiveFlushMask, g_IntfTimingValid);
                 g_ScanCount++;
                 g_ShadowDirty = TRUE;
                 KeReleaseMutex(&g_ScanLock, FALSE);
@@ -3604,6 +3632,7 @@ VOID DispScanoutWork(VOID)
                             DispRevertToSplashFbEx(FALSE, al);
                         }
                         DispRecordCommittedFlip(addr, pendingId, needRevert, revertFrame, revertCtlFlush, g_IntfTimingValid);
+                        DispMpoSyncTouchedLayers(needRevert, revertFrame, revertCtlFlush, g_ActiveFlushMask, g_IntfTimingValid);
                         g_ScanCount++;
                         if (g_ScanCount <= 10u || (g_ScanCount % 120u) == 0u ||
                             InterlockedCompareExchange(&g_PostCommitDiag, 0, 0) > 0) {
@@ -3637,6 +3666,7 @@ VOID DispScanoutWork(VOID)
                             DispRevertToSplashFbEx(FALSE, al);
                         }
                         DispRecordCommittedFlip(addr, pendingId, needRevert, revertFrame, revertCtlFlush, g_IntfTimingValid);
+                        DispMpoSyncTouchedLayers(needRevert, revertFrame, revertCtlFlush, g_ActiveFlushMask, g_IntfTimingValid);
                         g_ScanCount++;
                         if (g_ScanCount <= 10u || (g_ScanCount % 120u) == 0u ||
                             InterlockedCompareExchange(&g_PostCommitDiag, 0, 0) > 0) {
@@ -3719,6 +3749,7 @@ VOID DispScanoutWork(VOID)
                             DispRevertToSplashFbEx(FALSE, al);
                         }
                         DispRecordCommittedFlip(addr, pendingId, needRevert, revertFrame, revertCtlFlush, g_IntfTimingValid);
+                        DispMpoSyncTouchedLayers(needRevert, revertFrame, revertCtlFlush, g_ActiveFlushMask, g_IntfTimingValid);
                         g_ScanCount++;
                         g_ScanWinCount++;
                         g_ScanRowsSum += dirtyRows;
@@ -4616,9 +4647,17 @@ NTSTATUS DispSetSourceAddress(const DXGKARG_SETVIDPNSOURCEADDRESS *A)
         /* Legacy SetVidPnSourceAddress MUST clear g_MpoActive so VsyncNotifyRoutine delivers
          * DXGK_INTERRUPT_CRTC_VSYNC (not stale MPO2 with old PresentId) during Clone/mode switches! */
         InterlockedExchange(&g_MpoActive, 0);
+        InterlockedIncrement(&g_MpoLayerSeq);
+        KeMemoryBarrier();
         for (ULONG l = 0u; l < DPU9_MPO_MAX_PLANES; l++) {
+            g_MpoLayers[l].Enabled = FALSE;
+            g_MpoLayers[l].Touched = FALSE;
+            g_MpoLayers[l].Alloc = NULL;
+            g_MpoLayers[l].PresentId = 0ULL;
             InterlockedExchange(&g_MpoLayerLatch[l].Active, 0);
         }
+        KeMemoryBarrier();
+        InterlockedIncrement(&g_MpoLayerSeq);
         InterlockedIncrement(&g_FlipCount);
         g_FlipAddr = A->PrimaryAddress;
         if (A->hAllocation != NULL) {
@@ -6716,8 +6755,15 @@ static VOID DispMpoCommitPlanLocked(
                 DispRecordCommittedFlip(Layers[0].SegAddr, Layers[0].PresentId,
                                         hwChg, frameBefore, ctlFlushBefore, g_IntfTimingValid);
             }
-        } else {
-            InterlockedExchange(&g_MpoLayerLatch[l].Active, 0);
+        } else if (Layers[l].Touched) {
+            /* CRITICAL WDDM MPO3 RULE: When dxgkrnl disables a plane (Enabled=FALSE), it passes
+             * a disable PresentId and waits for DXGK_INTERRUPT_CRTC_VSYNC_WITH_MULTIPLANE_OVERLAY2
+             * to report that LayerIndex + PresentId once hardware stops scanning the old buffer!
+             * Never clear Active here or dxgkrnl stalls 2000ms and fires TDR 0x117! */
+            BOOLEAN hwChg = (BOOLEAN)(cRes.flush_written != 0u && cRes.full_reconfig != 0u);
+            ULONG fMask = Plan->sspp_flush_mask | DPU9_MPO_FLUSH_CTL;
+            DispMpoRecordLayerCommit(l, Layers[l].PresentId, hwChg,
+                                     frameBefore, ctlFlushBefore, fMask, g_IntfTimingValid);
         }
     }
 
@@ -6868,6 +6914,12 @@ static BOOLEAN DispCommitMpoSnapshotPassive(VOID)
 
     while (InterlockedCompareExchange(&g_DirectFlipBusy, 1, 0) != 0) {
         KeStallExecutionProcessor(1u);
+    }
+    if (InterlockedCompareExchange(&g_MpoLayerSeq, 0, 0) != snapSeq) {
+        /* A newer DIRQL flip arrived while waiting on fence/IOVA mapping; never overwrite
+         * a newer PresentId backwards with a stale snapshot! */
+        InterlockedExchange(&g_DirectFlipBusy, 0);
+        return TRUE;
     }
     BOOLEAN firstHwCommit = (BOOLEAN)(g_MpoHwCommitCount == 0u && g_DirectFlipCount == 0u);
     DispMpoCommitPlanLocked(&plan, snap, TRUE);
@@ -7158,13 +7210,13 @@ NTSTATUS DispSetVidPnSourceAddressWithMultiPlaneOverlay3(DXGKARG_SETVIDPNSOURCEA
             DXGK_MULTIPLANE_OVERLAY_PLANE3 *p = A->ppPlanes[i];
             if (p == NULL || p->LayerIndex >= DPU9_MPO_MAX_PLANES) continue;
             A740_MPO_LAYER_STATE *ls = &g_MpoLayers[p->LayerIndex];
+            ls->Touched = TRUE;
+            ls->PresentId = p->PresentId; /* Preserve disable PresentId too (required by WDDM MPO3!) */
             if (!p->InputFlags.Enabled) {
                 ls->Enabled = FALSE;
                 ls->Alloc = NULL;
-                ls->PresentId = 0ULL;
             } else {
                 ls->Enabled = TRUE;
-                ls->PresentId = p->PresentId;
                 if (p->ContextCount > 0u && p->ppContextData != NULL && p->ppContextData[0] != NULL) {
                     if (p->ppContextData[0]->hAllocation != NULL) {
                         ls->Alloc = (A740_ALLOCATION *)p->ppContextData[0]->hAllocation;
@@ -7207,6 +7259,10 @@ NTSTATUS DispSetVidPnSourceAddressWithMultiPlaneOverlay3(DXGKARG_SETVIDPNSOURCEA
             if (!DispTryImmediateMpoCommit()) {
                 needKick = TRUE;
             }
+        } else {
+            /* All planes disabled: acknowledge every touched layer's disable PresentId so dxgkrnl never stalls */
+            InterlockedExchange(&g_MpoActive, 1);
+            DispMpoSyncTouchedLayers(FALSE, 0u, 0u, 0u, FALSE);
         }
     }
 
