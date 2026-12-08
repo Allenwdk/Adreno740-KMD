@@ -213,12 +213,14 @@ typedef struct _A740_MPO_LAYER_LATCH {
 
 static A740_MPO_LAYER_STATE     g_MpoLayers[DPU9_MPO_MAX_PLANES];
 static volatile LONG            g_MpoLayerSeq = 0;      /* Seqlock: odd=writer active, even=stable */
+static volatile LONG            g_MpoLastCommittedSeq = 0; /* Last g_MpoLayerSeq committed to DPU9 HW */
 static A740_MPO_LAYER_LATCH     g_MpoLayerLatch[DPU9_MPO_MAX_PLANES];
 static A740_MPO_FRAME_PLAN      g_ActiveMpoPlan;        /* Guarded by g_DirectFlipBusy */
 static ULONG                    g_MpoHwCommitCount = 0u;
 static ULONG                    g_MpoFastIflipCount = 0u;
 static ULONG                    g_MpoMultiPlaneCommitCount = 0u;
-static BOOLEAN                  DispTryImmediateMpoCommit(VOID);
+static BOOLEAN                  DispIsTarget0CloneMode(VOID);
+static BOOLEAN                  DispTryImmediateMpoCommit(LONG SnapSeq);
 static BOOLEAN                  DispCommitMpoSnapshotPassive(VOID);
 
 /* Active VidPN topology mapping: which VidPnSourceId drives each VidPnTargetId (-1 = inactive) */
@@ -2377,6 +2379,7 @@ VOID DispAllocDestroyed(A740_ALLOCATION *Al)
     }
     KeMemoryBarrier();
     InterlockedIncrement(&g_MpoLayerSeq);
+    InterlockedExchange(&g_MpoLastCommittedSeq, 0);
 
     if (mpoHit) {
         if (mpoHasRemaining && DispCommitMpoSnapshotPassive()) {
@@ -2643,6 +2646,38 @@ BOOLEAN DispNeedsContiguousScanout(SIZE_T AlignedSize, BOOLEAN ScanoutHint, BOOL
     }
 
     return (BOOLEAN)(allowed && (isNativeT0 || isNativeT1));
+}
+
+/* Mainline-aligned WC scanout classifier for MDSS SMMU Stage-1 + MPO3:
+ * SM8550 MDSS DPU9 (apps_smmu) is NON-COHERENT with Adreno 740 (kgsl_smmu) / CPU L2/LLCC caches
+ * (sm8550.dtsi: &gpu is dma-coherent, &mdss is NOT). Every surface scanned directly by DPU9
+ * (DWM primary 3048x2032, Edge DirectComposition 3048x1936, video overlays, sub-window MPO planes)
+ * MUST be allocated as Write-Combined (GPU NC + MDSS NC) so GPU writes bypass cache directly to
+ * DRAM and never leave stale/white tiles in cache. Because Stage-1 SMMU scatters 4KB WC pages
+ * anywhere in 8..16 GB RAM, this consumes ZERO <4 GiB contiguous RAM! */
+BOOLEAN DispNeedsWcScanout(SIZE_T AlignedSize, BOOLEAN ScanoutHint, BOOLEAN SeenHint, BOOLEAN IsCritical)
+{
+    if (!DispMdssSmmuStage1Active()) {
+        return DispNeedsContiguousScanout(AlignedSize, ScanoutHint, SeenHint, IsCritical);
+    }
+    if (AlignedSize < PAGE_SIZE || AlignedSize > MDSS_IOVA_SLOT_BYTES) {
+        return FALSE;
+    }
+    if (ScanoutHint) {
+        if (DpIsConnected() && DispIsTarget0CloneMode()) {
+            SIZE_T t0Min = ROUND_TO_PAGES((SIZE_T)SHENG_FB_WIDTH * (SIZE_T)SHENG_FB_HEIGHT * 4u);
+            SIZE_T t0Max = 26ULL * 1024ULL * 1024ULL;
+            BOOLEAN isNativeT0 = (BOOLEAN)(AlignedSize >= t0Min && AlignedSize <= t0Max);
+            if (!isNativeT0 && g_FbBytes > 0u && AlignedSize <= g_FbBytes) {
+                return FALSE; /* Clone-mode scaled source: keep MmCached for fast CPU scaling */
+            }
+        }
+        return TRUE;
+    }
+    if (!SeenHint) {
+        return DispNeedsContiguousScanout(AlignedSize, ScanoutHint, SeenHint, IsCritical);
+    }
+    return FALSE;
 }
 
 static VOID DispScaleRow4x(ULONG *RowOut, const ULONG *SrcRow, const ULONG *XMap,
@@ -3267,6 +3302,9 @@ static BOOLEAN DispTryImmediateDirectFlip(A740_ALLOCATION *Al, PHYSICAL_ADDRESS 
             Al->Desc.width, Al->Desc.height,
             g_PostInfo.Width ? g_PostInfo.Width : SHENG_FB_WIDTH,
             g_PostInfo.Height ? g_PostInfo.Height : SHENG_FB_HEIGHT) != 0u) {
+        return FALSE;
+    }
+    if (!BoIsWc(Al->Bo) || Al->Bo->SubmitPins > 0u) {
         return FALSE;
     }
     {
@@ -4658,6 +4696,7 @@ NTSTATUS DispSetSourceAddress(const DXGKARG_SETVIDPNSOURCEADDRESS *A)
         }
         KeMemoryBarrier();
         InterlockedIncrement(&g_MpoLayerSeq);
+        InterlockedExchange(&g_MpoLastCommittedSeq, 0);
         InterlockedIncrement(&g_FlipCount);
         g_FlipAddr = A->PrimaryAddress;
         if (A->hAllocation != NULL) {
@@ -6789,7 +6828,7 @@ static VOID DispMpoCommitPlanLocked(
 }
 
 /* Lock-free ANY-IRQL (including DIRQL!) immediate multi-plane DPU9 commit / Independent Flip */
-static BOOLEAN DispTryImmediateMpoCommit(VOID)
+static BOOLEAN DispTryImmediateMpoCommit(LONG SnapSeq)
 {
     A740_MPO_PLANE_IN inPlanes[DPU9_MPO_MAX_PLANES];
     A740_MPO_FRAME_PLAN plan;
@@ -6813,7 +6852,8 @@ static BOOLEAN DispTryImmediateMpoCommit(VOID)
         const A740_MPO_LAYER_STATE *ls = &g_MpoLayers[l];
         ULONG iova = 0u;
         if (!ls->Enabled) continue;
-        if (ls->Alloc == NULL || ls->Alloc->Bo == NULL || ls->Alloc->Bo->Mdl == NULL) {
+        if (ls->Alloc == NULL || ls->Alloc->Bo == NULL || ls->Alloc->Bo->Mdl == NULL ||
+            !BoIsWc(ls->Alloc->Bo) || ls->Alloc->Bo->SubmitPins > 0u) {
             return FALSE;
         }
         {
@@ -6845,6 +6885,7 @@ static BOOLEAN DispTryImmediateMpoCommit(VOID)
         return FALSE;
     }
     DispMpoCommitPlanLocked(&plan, g_MpoLayers, (BOOLEAN)(KeGetCurrentIrql() == PASSIVE_LEVEL));
+    InterlockedExchange(&g_MpoLastCommittedSeq, SnapSeq);
     InterlockedExchange(&g_DirectFlipBusy, 0);
     return TRUE;
 }
@@ -6866,27 +6907,49 @@ static BOOLEAN DispCommitMpoSnapshotPassive(VOID)
     if ((ULONG)InterlockedCompareExchange(&g_ActiveRotation, 0, 0) != (ULONG)D3DKMDT_VPPR_IDENTITY) {
         return FALSE;
     }
-    if (!DispMpoSnapshotLayers(snap, &snapSeq)) {
-        return FALSE;
-    }
     panelW = g_PostInfo.Width ? g_PostInfo.Width : SHENG_FB_WIDTH;
     panelH = g_PostInfo.Height ? g_PostInfo.Height : SHENG_FB_HEIGHT;
 
-    /* 1. Wait on in-flight GPU fences for ALL enabled planes before scanning out */
-    for (ULONG l = 0u; l < DPU9_MPO_MAX_PLANES; l++) {
-        if (!snap[l].Enabled || snap[l].Alloc == NULL || snap[l].Alloc->Bo == NULL) continue;
-        ULONG waitFence = MsmBoMaxInFlightFence(snap[l].Alloc->Bo);
-        if (waitFence != 0u) {
-            BOOLEAN superseded = FALSE;
-            if (!DispWaitFlipFence(snap[l].Alloc, NULL, waitFence, FALSE, &superseded)) {
-                return FALSE;
+    /* 1. Snapshot + wait on in-flight GPU fences for ALL enabled planes before scanning out.
+     *    If a newer MPO3 flip arrives while waiting, re-snapshot AND restart from l=0 so
+     *    we NEVER commit a newly snapshotted plane whose GPU render is still in flight! */
+    BOOLEAN waitComplete = FALSE;
+    for (ULONG retry = 0u; retry < 8u; retry++) {
+        BOOLEAN restarted = FALSE;
+        if (!DispMpoSnapshotLayers(snap, &snapSeq)) {
+            return FALSE;
+        }
+        if (snapSeq != 0 && InterlockedCompareExchange(&g_MpoLastCommittedSeq, 0, 0) == snapSeq) {
+            return TRUE; /* DIRQL immediate commit already latched this exact snapshot */
+        }
+        for (ULONG l = 0u; l < DPU9_MPO_MAX_PLANES; l++) {
+            if (!snap[l].Enabled || snap[l].Alloc == NULL || snap[l].Alloc->Bo == NULL) continue;
+            if (!BoIsWc(snap[l].Alloc->Bo)) {
+                return FALSE; /* Never scan out a non-WC cached BO on non-coherent DPU9 */
             }
-            if (InterlockedCompareExchange(&g_MpoLayerSeq, 0, 0) != snapSeq) {
-                /* A newer MPO3 flip arrived while waiting; re-snapshot once! */
-                if (!DispMpoSnapshotLayers(snap, &snapSeq)) return FALSE;
+            ULONG waitFence = MsmBoMaxInFlightFence(snap[l].Alloc->Bo);
+            if (waitFence != 0u) {
+                BOOLEAN superseded = FALSE;
+                if (!DispWaitFlipFence(snap[l].Alloc, NULL, waitFence, FALSE, &superseded)) {
+                    return FALSE;
+                }
+                if (InterlockedCompareExchange(&g_MpoLayerSeq, 0, 0) != snapSeq) {
+                    restarted = TRUE;
+                    break;
+                }
+            }
+        }
+        if (!restarted) {
+            if (InterlockedCompareExchange(&g_MpoLayerSeq, 0, 0) == snapSeq) {
+                waitComplete = TRUE;
                 break;
             }
         }
+    }
+    if (!waitComplete) {
+        /* Newer flips kept arriving; re-kick scanout work to commit the latest stable snapshot */
+        DispKickScanout();
+        return TRUE;
     }
 
     /* 2. Map MDSS Stage-1 IOVA for all enabled planes & validate geometry */
@@ -6896,7 +6959,8 @@ static BOOLEAN DispCommitMpoSnapshotPassive(VOID)
     for (ULONG l = 0u; l < DPU9_MPO_MAX_PLANES; l++) {
         ULONG iova = 0u;
         if (!snap[l].Enabled) continue;
-        if (snap[l].Alloc == NULL || !DispMpoResolveAllocIova(snap[l].Alloc, TRUE, &iova)) {
+        if (snap[l].Alloc == NULL || snap[l].Alloc->Bo == NULL || !BoIsWc(snap[l].Alloc->Bo) ||
+            !DispMpoResolveAllocIova(snap[l].Alloc, TRUE, &iova)) {
             return FALSE;
         }
         DispMpoPopulatePlaneIn(l, snap[l].Alloc,
@@ -6915,14 +6979,15 @@ static BOOLEAN DispCommitMpoSnapshotPassive(VOID)
     while (InterlockedCompareExchange(&g_DirectFlipBusy, 1, 0) != 0) {
         KeStallExecutionProcessor(1u);
     }
-    if (InterlockedCompareExchange(&g_MpoLayerSeq, 0, 0) != snapSeq) {
-        /* A newer DIRQL flip arrived while waiting on fence/IOVA mapping; never overwrite
-         * a newer PresentId backwards with a stale snapshot! */
+    if (InterlockedCompareExchange(&g_MpoLayerSeq, 0, 0) != snapSeq ||
+        (snapSeq != 0 && InterlockedCompareExchange(&g_MpoLastCommittedSeq, 0, 0) == snapSeq)) {
+        /* A newer DIRQL flip arrived or already committed this exact snapshot; never overwrite! */
         InterlockedExchange(&g_DirectFlipBusy, 0);
         return TRUE;
     }
     BOOLEAN firstHwCommit = (BOOLEAN)(g_MpoHwCommitCount == 0u && g_DirectFlipCount == 0u);
     DispMpoCommitPlanLocked(&plan, snap, TRUE);
+    InterlockedExchange(&g_MpoLastCommittedSeq, snapSeq);
     InterlockedExchange(&g_DirectFlipBusy, 0);
 
     if (firstHwCommit && g_AppsSmmuVa != NULL && g_MdssSmmuCbOff != 0u) {
@@ -7093,6 +7158,24 @@ NTSTATUS DispCheckMultiPlaneOverlaySupport3(DXGKARG_CHECKMULTIPLANEOVERLAYSUPPOR
                 return STATUS_SUCCESS;
             }
         } else {
+            /* Safety net: SM8550 DPU9 (apps_smmu) is non-coherent with GPU/CPU caches, so
+             * NEVER promote a non-WC (MmCached) BO onto a hardware multi-plane MPO overlay. */
+            if (t0Cnt >= 2u) {
+                for (ULONG k = 0u; k < t0Cnt; k++) {
+                    const DXGK_MULTIPLANE_OVERLAY_PLANE_WITH_SOURCE2 *pk = A->ppPlanes[t0OrigIdx[k]];
+                    const A740_ALLOCATION *alk = (const A740_ALLOCATION *)pk->hAllocation;
+                    if (alk != NULL && alk->Bo != NULL && !BoIsWc(alk->Bo)) {
+                        static LONG s_NonWcRejLog = 0;
+                        if (InterlockedIncrement(&s_NonWcRejLog) <= 16) {
+                            LogPrint("disp: CheckMPO3 REJECT non-WC BO cnt=%u L%u %ux%u boSz=%llu\n",
+                                     t0Cnt, pk->LayerIndex, alk->Desc.width, alk->Desc.height,
+                                     (ULONGLONG)alk->Bo->Size);
+                        }
+                        A->ReturnInfo.FailingPlane = t0OrigIdx[k];
+                        return STATUS_SUCCESS;
+                    }
+                }
+            }
             if (!a740_mpo_plan_frame(t0In, t0Cnt, t0PanelW, t0PanelH,
                                      activeRot, g_LutActive ? 1u : 0u,
                                      DispIsTarget0CloneMode() ? 1u : 0u,
@@ -7113,10 +7196,14 @@ NTSTATUS DispCheckMultiPlaneOverlaySupport3(DXGKARG_CHECKMULTIPLANEOVERLAYSUPPOR
             if (t0Cnt >= 2u) {
                 static LONG s_MpoAccLog = 0;
                 if (InterlockedIncrement(&s_MpoAccLog) <= 24) {
-                    LogPrint("disp: CheckMPO3 ACCEPT multi-plane cnt=%u L0=(%d,%d,%d,%d fmt=0x%x a=%u) L1=(%d,%d,%d,%d fmt=0x%x a=%u)\n",
+                    const A740_ALLOCATION *a0 = (const A740_ALLOCATION *)A->ppPlanes[t0OrigIdx[0]]->hAllocation;
+                    const A740_ALLOCATION *a1 = (const A740_ALLOCATION *)A->ppPlanes[t0OrigIdx[1]]->hAllocation;
+                    LogPrint("disp: CheckMPO3 ACCEPT multi-plane cnt=%u L0=(%d,%d,%d,%d fmt=0x%x a=%u wc=%u) L1=(%d,%d,%d,%d fmt=0x%x a=%u wc=%u)\n",
                              t0Cnt,
                              t0In[0].dst_l, t0In[0].dst_t, t0In[0].dst_r, t0In[0].dst_b, t0In[0].format, t0In[0].alpha_blend,
-                             t0In[1].dst_l, t0In[1].dst_t, t0In[1].dst_r, t0In[1].dst_b, t0In[1].format, t0In[1].alpha_blend);
+                             (a0 && a0->Bo && BoIsWc(a0->Bo)) ? 1u : 0u,
+                             t0In[1].dst_l, t0In[1].dst_t, t0In[1].dst_r, t0In[1].dst_b, t0In[1].format, t0In[1].alpha_blend,
+                             (a1 && a1->Bo && BoIsWc(a1->Bo)) ? 1u : 0u);
                 }
             }
         }
@@ -7238,7 +7325,7 @@ NTSTATUS DispSetVidPnSourceAddressWithMultiPlaneOverlay3(DXGKARG_SETVIDPNSOURCEA
             if (g_MpoLayers[l].Enabled) activeTotal++;
         }
         KeMemoryBarrier();
-        InterlockedIncrement(&g_MpoLayerSeq); /* even = stable */
+        LONG curSeq = InterlockedIncrement(&g_MpoLayerSeq); /* even = stable */
 
         if (activeTotal > 0u) {
             InterlockedExchange(&g_MpoPlaneCount, (LONG)activeTotal);
@@ -7256,7 +7343,7 @@ NTSTATUS DispSetVidPnSourceAddressWithMultiPlaneOverlay3(DXGKARG_SETVIDPNSOURCEA
                 LogPrint("disp: MPO3 flip #%ld src=%u in=%u active=%u alloc=%p pid=%llu\n",
                          mpoFlips, A->VidPnSourceId, A->PlaneCount, activeTotal, primaryAlloc, primaryPresentId);
             }
-            if (!DispTryImmediateMpoCommit()) {
+            if (!DispTryImmediateMpoCommit(curSeq)) {
                 needKick = TRUE;
             }
         } else {
