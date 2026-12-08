@@ -10,6 +10,7 @@
 #include "a740_preempt.h"
 #include "a740_busy.h"
 #include "a740_idle_wait.h"
+#include "a740_smc_policy.h"
 
 /* Physical MMIO & carveout bases */
 #define PA_GCC            0x00100000ULL
@@ -635,30 +636,31 @@ static ULONG Pm4Type7(ULONG op, ULONG cnt)
            ((op & 0x7Fu) << 16) | (Pm4Parity(op) << 23);
 }
 
-/* SCM call with EBUSY/interrupted retry and optional registry FID skip list */
-static ULONG g_SmcSkipFid1 = 0u;
-static ULONG g_SmcSkipFid2 = 0u;
+#ifdef ADRENO_TARGET_UKE
+/* Written once by DriverEntry before the WDDM callbacks are registered. */
+static ULONG g_SmcSkipFid1;
+static ULONG g_SmcSkipFid2;
 
 VOID HwSetSmcSkip(ULONG Fid1, ULONG Fid2)
 {
-    g_SmcSkipFid1 = Fid1;
-    g_SmcSkipFid2 = Fid2;
+    g_SmcSkipFid1 = A740ScmSkipAllowed(Fid1) ? Fid1 : 0u;
+    g_SmcSkipFid2 = A740ScmSkipAllowed(Fid2) ? Fid2 : 0u;
+    if (Fid1 != g_SmcSkipFid1) {
+        LogPrint("DriverEntry: warning: ignoring unsupported SmcSkipFid=0x%08x\n", Fid1);
+    }
+    if (Fid2 != g_SmcSkipFid2) {
+        LogPrint("DriverEntry: warning: ignoring unsupported SmcSkipFid2=0x%08x\n", Fid2);
+    }
 }
+#endif
 
+/* SCM call with EBUSY/interrupted retry */
 static BOOLEAN ScmCall64(ULONGLONG fid, ULONGLONG arginfo,
                          ULONGLONG a0, ULONGLONG a1, ULONGLONG a2, ULONGLONG a3,
                          PULONGLONG r0Out, PULONGLONG r1Out)
 {
     ULONGLONG regs[8];
     ULONG busy = 0;
-
-    if ((g_SmcSkipFid1 != 0u && fid == (ULONGLONG)g_SmcSkipFid1) ||
-        (g_SmcSkipFid2 != 0u && fid == (ULONGLONG)g_SmcSkipFid2)) {
-        LogPrint("hw: SCM skip fid=0x%llx\n", fid);
-        if (r0Out) *r0Out = fid;
-        if (r1Out) *r1Out = 0ULL;
-        return TRUE;
-    }
 
     regs[0] = fid; regs[1] = arginfo; regs[2] = a0; regs[3] = a1;
     regs[4] = a2;  regs[5] = a3;      regs[6] = 0;  regs[7] = 0;
@@ -2021,13 +2023,15 @@ static BOOLEAN BootPowerAndGmuLocked(PUCHAR fwBuf)
     W32(g_Gmu, GMU_DCACHE_CONFIG, 1u);
 
 #ifdef ADRENO_TARGET_UKE
-    {
+    if (A740ScmShouldSkip(A740_SCM_GPU_INIT_REGS_FID, g_SmcSkipFid1, g_SmcSkipFid2)) {
+        LogPrint("hw: GPU_INIT_REGS (0x42002801) explicitly skipped by service configuration\n");
+    } else {
         ULONGLONG r0 = ~0ULL, r1 = 0ULL;
-        (void)ScmCall64(UKE_QCOM_SCM_GPU_INIT_REGS_FID, 1ULL,
-                        UKE_QCOM_SCM_GPU_ALWAYS_EN_REQ | UKE_QCOM_SCM_GPU_BCL_EN_REQ,
-                        0ULL, 0ULL, 0ULL, &r0, &r1);
+        BOOLEAN completed = ScmCall64(A740_SCM_GPU_INIT_REGS_FID, 1ULL,
+                                      UKE_QCOM_SCM_GPU_ALWAYS_EN_REQ | UKE_QCOM_SCM_GPU_BCL_EN_REQ,
+                                      0ULL, 0ULL, 0ULL, &r0, &r1);
         LogPrint("hw: QCOM_SCM_SVC_GPU_INIT_REGS(3) r0=%llx r1=%llx\n", r0, r1);
-        if (r0 != 0ULL) return FALSE;
+        if (!completed || r0 != 0ULL) return FALSE;
     }
 #endif
 
@@ -2602,18 +2606,20 @@ static BOOLEAN ProgramA740AndStartCpLocked(PUCHAR fwBuf)
     }
 
     /* Security transition: APERTURE(CB0) + ZAP PAS13 + CP_SET_SECURE_MODE(0) */
+#ifdef ADRENO_TARGET_UKE
+    if (A740ScmShouldSkip(A740_SCM_CP_APERTURE_FID, g_SmcSkipFid1, g_SmcSkipFid2)) {
+        LogPrint("hw: CP_SMMU_APERTURE(CB0) (0x42000C1B) explicitly skipped by service configuration\n");
+    } else
+#endif
     {
         ULONGLONG r0 = ~0ULL, r1 = 0ULL;
-        (void)ScmCall64(0x42000C1BULL, 4ULL, 0xFFFF0000ULL, 0xFFFFFFFFULL,
-                        0xFFFFFFFFULL, 0xFFFFFFFFULL, &r0, &r1);
+        BOOLEAN completed = ScmCall64(A740_SCM_CP_APERTURE_FID, 4ULL, 0xFFFF0000ULL, 0xFFFFFFFFULL,
+                                      0xFFFFFFFFULL, 0xFFFFFFFFULL, &r0, &r1);
+        A740_SCM_APERTURE_RESULT result = A740ScmApertureResult(completed, r0, r1);
         LogPrint("hw: CP_SMMU_APERTURE(CB0) r0=%llx r1=%llx\n", r0, r1);
-        if ((r0 != 0 || r1 != 0) &&
-            r0 != 0x42000C1BULL &&
-            r0 != (ULONGLONG)(LONGLONG)-1) {
-            return FALSE;
-        }
-        if (r0 != 0 || r1 != 0) {
-            LogPrint("hw: CP_SMMU_APERTURE unsupported - continuing\n");
+        if (result == A740_SCM_APERTURE_FAILED) return FALSE;
+        if (result == A740_SCM_APERTURE_UNSUPPORTED) {
+            LogPrint("hw: CP_SMMU_APERTURE(CB0) returned SMCCC NOT_SUPPORTED - continuing\n");
         }
     }
 

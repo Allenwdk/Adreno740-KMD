@@ -8,8 +8,8 @@
 
     The real SMCCC entry point must be assembled with armasm64: the GNU-syntax
     src/smc_arm64.S in the tree is not accepted by armasm64, and a no-op SMC makes every
-    ScmCall64() look like a failure, which blocks GPU bring-up. This script emits the
-    ARMASM translation and links it in.
+    ScmCall64() look like a failure, which blocks GPU bring-up. This script preprocesses
+    its matching ARMASM template with the SDK unwind macros and links it in.
 
 .PARAMETER OutDir
     Output directory. Defaults to <repo>/out.
@@ -21,7 +21,7 @@
     SHA-1 thumbprint of the test certificate in the local certificate store.
 
 .EXAMPLE
-    powershell -ExecutionPolicy Bypass -File scripts/build_kmd_arm64.ps1 -OutDir out -Sign
+    powershell -ExecutionPolicy Bypass -File scripts/build_kmd_arm64.ps1 -OutDir out
 #>
 param(
     [string]$KitsRoot = 'C:\Program Files (x86)\Windows Kits\10',
@@ -47,20 +47,26 @@ $link = Join-Path $msvc 'bin\Hostx64\arm64\link.exe'
 $armasm = Join-Path $msvc 'bin\Hostx64\arm64\armasm64.exe'
 $wdkInc = Join-Path $KitsRoot "Include\$WdkVersion"
 $wdkLib = Join-Path $KitsRoot "Lib\$WdkVersion"
+$rc = Join-Path $KitsRoot "bin\$WdkVersion\x64\rc.exe"
 if (-not (Test-Path $wdkInc)) { throw "WDK headers not found: $wdkInc" }
+if (-not (Test-Path $rc)) { throw "SDK resource compiler not found: $rc" }
 
 $defs = @(
     '/utf-8', '/D_ARM64_=1', '/DARM64=1', '/D_WIN64=1', '/DWINNT=1',
-    '/D_WIN32_WINNT=0x0A00', '/DNTDDI_VERSION=0x0A000010', '/DADRENO_TARGET_UKE=1'
+    '/D_WIN32_WINNT=0x0A00', '/DNTDDI_VERSION=0x0A00000F', '/DADRENO_TARGET_UKE=1',
+    '/DPOOL_ZERO_DOWN_LEVEL_SUPPORT=1', '/D_NO_CRT_STDIO_INLINE'
 )
-$inc = @("/I$wdkInc\km", "/I$wdkInc\km\crt", "/I$wdkInc\shared", "/I$wdkInc\ucrt", "/I$msvc\include", "/I$src", "/I$srcRoot")
+$inc = @("/external:I$wdkInc\km", "/external:I$wdkInc\km\crt",
+         "/external:I$wdkInc\shared", "/external:I$wdkInc\ucrt",
+         "/external:I$msvc\include", "/I$src", "/I$srcRoot")
 
+$asmInput = Join-Path $OutDir 'smc_arm64.asm.c'
 $asm = Join-Path $OutDir 'smc_arm64.asm'
 @'
-        AREA    |.text|, CODE, READONLY, ALIGN=4
-        EXPORT  A740SmcCall
-A740SmcCall
-        STP     x19, lr, [sp, #-16]!
+#include <kxarm64.h>
+        NESTED_ENTRY A740SmcCall
+        PROLOG_SAVE_REG_PAIR fp, lr, #-32!
+        PROLOG_SAVE_REG x19, #16
         MOV     x19, x0
         LDP     x0, x1, [x19, #0]
         LDP     x2, x3, [x19, #16]
@@ -71,23 +77,32 @@ A740SmcCall
         STP     x2, x3, [x19, #16]
         STP     x4, x5, [x19, #32]
         STP     x6, x7, [x19, #48]
-        LDP     x19, lr, [sp], #16
-        RET
+        EPILOG_RESTORE_REG x19, #16
+        EPILOG_RESTORE_REG_PAIR fp, lr, #32!
+        EPILOG_RETURN
+        NESTED_END A740SmcCall
         END
-'@ | Set-Content -Path $asm -Encoding ASCII
+'@ | Set-Content -Path $asmInput -Encoding ASCII
+& $cl /nologo /TC /P /EP /WX "/I$wdkInc\shared" "/Fi$asm" $asmInput
+if ($LASTEXITCODE) { throw "SMC preprocessing failed rc=$LASTEXITCODE" }
 
 $objs = @()
 $files = @('a740_sched.c', 'ddi.c', 'disp.c', 'dp.c', 'eng.c', 'hw.c', 'log.c', 'msm.c')
 foreach ($f in $files) {
     $o = Join-Path $OutDir ($f -replace '\.c$', '.obj')
     Write-Host "compile $f"
-    & $cl /nologo /c /kernel /Zl /GS /W3 /Oi /O2 /Zi @defs @inc "/Fo$o" "/Fd$OutDir\ext.pdb" (Join-Path $src $f)
+    & $cl /nologo /c /kernel /Zl /GS /W3 /WX /external:W0 /Oi /O2 /Zi @defs @inc "/Fo$o" "/Fd$OutDir\ext.pdb" (Join-Path $src $f)
     if ($LASTEXITCODE) { throw "cl failed $f rc=$LASTEXITCODE" }
     $objs += $o
 }
 & $armasm -nologo -o (Join-Path $OutDir 'smc_arm64.obj') $asm
 if ($LASTEXITCODE) { throw "armasm64 failed rc=$LASTEXITCODE" }
 $objs += (Join-Path $OutDir 'smc_arm64.obj')
+
+$res = Join-Path $OutDir 'adreno732.res'
+& $rc /nologo /fo $res (Join-Path $src 'adreno732.rc')
+if ($LASTEXITCODE) { throw "rc failed rc=$LASTEXITCODE" }
+$objs += $res
 
 $libs = @(
     (Join-Path $wdkLib 'km\arm64\ntoskrnl.lib'),
@@ -99,7 +114,7 @@ $libs = @(
     (Join-Path $wdkLib 'km\arm64\wdm.lib')
 )
 $sys = Join-Path $OutDir 'Adreno732.sys'
-& $link /NOLOGO /NODEFAULTLIB /DRIVER /SUBSYSTEM:NATIVE,10.00 /MACHINE:ARM64 /ENTRY:GsDriverEntry /TSAWARE:NO /RELEASE /OPT:REF /OPT:ICF "/MAP:$OutDir\ext.map" "/OUT:$sys" @objs @libs
+& $link /NOLOGO /WX /NODEFAULTLIB /DRIVER /SUBSYSTEM:NATIVE,10.00 /MACHINE:ARM64 /ENTRY:GsDriverEntry /TSAWARE:NO /INTEGRITYCHECK /RELEASE /OPT:REF /OPT:ICF "/MAP:$OutDir\ext.map" "/OUT:$sys" @objs @libs
 if ($LASTEXITCODE) { throw "link failed rc=$LASTEXITCODE" }
 Write-Host ("built {0} bytes" -f (Get-Item $sys).Length)
 

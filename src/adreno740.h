@@ -253,7 +253,9 @@ VOID A740SmcCall(ULONGLONG Regs[8]);
 VOID      HwInit(VOID);
 VOID      HwSetDisableHw3D(BOOLEAN Disable);
 BOOLEAN   HwIsDisableHw3D(VOID);
+#ifdef ADRENO_TARGET_UKE
 VOID      HwSetSmcSkip(ULONG Fid1, ULONG Fid2);
+#endif
 VOID      HwBindInterruptLock(PDXGKRNL_INTERFACE Dxgk);
 VOID      HwBeginStop(VOID);
 BOOLEAN   HwStart(VOID);

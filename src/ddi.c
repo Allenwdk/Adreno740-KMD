@@ -2710,6 +2710,29 @@ static VOID TgSystemDisplayWrite(PVOID Ctx, PVOID Src, UINT W, UINT H, UINT Stri
     DispSystemWrite(Src, W, H, Stride, X, Y);
 }
 
+#ifdef ADRENO_TARGET_UKE
+static BOOLEAN QueryServiceDword(HANDLE Key, PCWSTR Name, PULONG Value)
+{
+    union {
+        KEY_VALUE_PARTIAL_INFORMATION Info;
+        UCHAR Bytes[64];
+    } query;
+    const ULONG dataOffset = FIELD_OFFSET(KEY_VALUE_PARTIAL_INFORMATION, Data);
+    UNICODE_STRING name;
+    ULONG retLen = 0u;
+
+    RtlInitUnicodeString(&name, Name);
+    if (!NT_SUCCESS(ZwQueryValueKey(Key, &name, KeyValuePartialInformation,
+                                    query.Bytes, sizeof(query.Bytes), &retLen)) ||
+        retLen < dataOffset + sizeof(*Value) || retLen > sizeof(query.Bytes) ||
+        query.Info.Type != REG_DWORD || query.Info.DataLength != sizeof(*Value)) {
+        return FALSE;
+    }
+    RtlCopyMemory(Value, query.Bytes + dataOffset, sizeof(*Value));
+    return TRUE;
+}
+#endif
+
 DRIVER_INITIALIZE DriverEntry;
 
 NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
@@ -2725,64 +2748,37 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
     }
     LogPrint("==== Adreno 732 (SM7675 / uke) WDDM 2.7 KMD (SharkyWoA Base) ====\n");
     if (RegistryPath != NULL && RegistryPath->Buffer != NULL) {
-        UNICODE_STRING subName, valName;
+        UNICODE_STRING subName;
         OBJECT_ATTRIBUTES oaSvc, oaParam;
         HANDLE hSvc = NULL, hParam = NULL;
-        UCHAR qBuf[64];
-        ULONG retLen = 0u;
         InitializeObjectAttributes(&oaSvc, RegistryPath, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, NULL, NULL);
-        if (NT_SUCCESS(ZwOpenKey(&hSvc, KEY_READ, &oaSvc)) && hSvc != NULL) {
+        if (NT_SUCCESS(ZwOpenKey(&hSvc, KEY_QUERY_VALUE, &oaSvc)) && hSvc != NULL) {
             RtlInitUnicodeString(&subName, L"Parameters");
             InitializeObjectAttributes(&oaParam, &subName, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, hSvc, NULL);
-            if (NT_SUCCESS(ZwOpenKey(&hParam, KEY_READ | KEY_SET_VALUE, &oaParam)) && hParam != NULL) {
-                RtlInitUnicodeString(&valName, L"DisableHw3D");
-                RtlZeroMemory(qBuf, sizeof(qBuf));
-                if (NT_SUCCESS(ZwQueryValueKey(hParam, &valName, KeyValuePartialInformation, qBuf, sizeof(qBuf), &retLen))) {
-                    const KEY_VALUE_PARTIAL_INFORMATION *kv = (const KEY_VALUE_PARTIAL_INFORMATION *)qBuf;
-                    if (kv->Type == REG_DWORD && kv->DataLength >= sizeof(ULONG)) {
-                        ULONG v = *(const ULONG *)kv->Data;
-                        HwSetDisableHw3D(v != 0u);
-                        LogPrint("DriverEntry: Parameters\\DisableHw3D=%u\n", v);
-                    }
+            st = ZwOpenKey(&hParam, KEY_QUERY_VALUE | KEY_SET_VALUE, &oaParam);
+            BOOLEAN canSet = NT_SUCCESS(st);
+            if (!canSet) {
+                st = ZwOpenKey(&hParam, KEY_QUERY_VALUE, &oaParam);
+            }
+            if (NT_SUCCESS(st) && hParam != NULL) {
+                ULONG disable, tryOnce;
+                ULONG skip1 = 0u, skip2 = 0u;
+                if (QueryServiceDword(hParam, L"DisableHw3D", &disable)) {
+                    HwSetDisableHw3D(disable != 0u);
+                    LogPrint("DriverEntry: Parameters\\DisableHw3D=%u\n", disable);
                 }
-                RtlInitUnicodeString(&valName, L"TryHw3DOnce");
-                RtlZeroMemory(qBuf, sizeof(qBuf));
-                if (NT_SUCCESS(ZwQueryValueKey(hParam, &valName, KeyValuePartialInformation, qBuf, sizeof(qBuf), &retLen))) {
-                    const KEY_VALUE_PARTIAL_INFORMATION *kv = (const KEY_VALUE_PARTIAL_INFORMATION *)qBuf;
-                    if (kv->Type == REG_DWORD && kv->DataLength >= sizeof(ULONG)) {
-                        ULONG t = *(const ULONG *)kv->Data;
-                        if (t != 0u) {
-                            ULONG zero = 0u;
-                            (void)ZwSetValueKey(hParam, &valName, 0u, REG_DWORD, &zero, sizeof(zero));
-                            (void)ZwFlushKey(hParam);
-                            HwSetDisableHw3D(FALSE);
-                            LogPrint("DriverEntry: TryHw3DOnce consumed -> Hw3D enabled for this load\n");
-                        }
-                    }
+                if (canSet && QueryServiceDword(hParam, L"TryHw3DOnce", &tryOnce) && tryOnce != 0u) {
+                    UNICODE_STRING valName;
+                    ULONG zero = 0u;
+                    RtlInitUnicodeString(&valName, L"TryHw3DOnce");
+                    (void)ZwSetValueKey(hParam, &valName, 0u, REG_DWORD, &zero, sizeof(zero));
+                    (void)ZwFlushKey(hParam);
+                    HwSetDisableHw3D(FALSE);
+                    LogPrint("DriverEntry: TryHw3DOnce consumed -> Hw3D enabled for this load\n");
                 }
-                {
-                    ULONG skip1 = 0u, skip2 = 0u;
-                    RtlInitUnicodeString(&valName, L"SmcSkipFid");
-                    RtlZeroMemory(qBuf, sizeof(qBuf));
-                    if (NT_SUCCESS(ZwQueryValueKey(hParam, &valName, KeyValuePartialInformation, qBuf, sizeof(qBuf), &retLen))) {
-                        const KEY_VALUE_PARTIAL_INFORMATION *kv = (const KEY_VALUE_PARTIAL_INFORMATION *)qBuf;
-                        if (kv->Type == REG_DWORD && kv->DataLength >= sizeof(ULONG)) {
-                            skip1 = *(const ULONG *)kv->Data;
-                        }
-                    }
-                    RtlInitUnicodeString(&valName, L"SmcSkipFid2");
-                    RtlZeroMemory(qBuf, sizeof(qBuf));
-                    if (NT_SUCCESS(ZwQueryValueKey(hParam, &valName, KeyValuePartialInformation, qBuf, sizeof(qBuf), &retLen))) {
-                        const KEY_VALUE_PARTIAL_INFORMATION *kv = (const KEY_VALUE_PARTIAL_INFORMATION *)qBuf;
-                        if (kv->Type == REG_DWORD && kv->DataLength >= sizeof(ULONG)) {
-                            skip2 = *(const ULONG *)kv->Data;
-                        }
-                    }
-                    if (skip1 != 0u || skip2 != 0u) {
-                        HwSetSmcSkip(skip1, skip2);
-                        LogPrint("DriverEntry: Parameters\\SmcSkipFid=0x%08x SmcSkipFid2=0x%08x\n", skip1, skip2);
-                    }
-                }
+                (void)QueryServiceDword(hParam, L"SmcSkipFid", &skip1);
+                (void)QueryServiceDword(hParam, L"SmcSkipFid2", &skip2);
+                HwSetSmcSkip(skip1, skip2);
                 ZwClose(hParam);
             }
             ZwClose(hSvc);
