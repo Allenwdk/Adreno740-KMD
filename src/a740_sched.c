@@ -1047,6 +1047,23 @@ int A740GpuThermalStep(A740_GPU_THERMAL_STATE *st, int32_t peak_mc,
     return (st->trip0_active || st->cool_state > 0u) ? 1 : 0;
 }
 
+uint32_t A740DcvsComputeWaitMs(int hw_ready, int hw_wedged, uint32_t active_fstate,
+                               int gpu_inactive, uint32_t gpu_cool_state, int wake_boost_pending)
+{
+    if (wake_boost_pending != 0) {
+        return 0u;
+    }
+    if (!hw_ready || hw_wedged || active_fstate != 0u || gpu_inactive != 0) {
+        /* If GPU is cooling down from thermal throttling while healthy, check every 500 ms until cool=0;
+         * otherwise sleep indefinitely (0 Hz wakeups) until next submission or F0 resume wakes g_DcvsWakeEvent! */
+        if (hw_ready && !hw_wedged && gpu_cool_state > 0u) {
+            return A740_DCVS_COOLDOWN_POLL_MS;
+        }
+        return A740_DCVS_WAIT_INFINITE;
+    }
+    return A740_DEVFREQ_POLL_MS;
+}
+
 uint64_t A740GicPickHealRouter(uint64_t cur_router, uint64_t cur_mpidr)
 {
     (void)cur_router;

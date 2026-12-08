@@ -4978,9 +4978,12 @@ static VOID HwDcvsOnSubmitFast(VOID)
     if (prevQpc > 0 && now.QuadPart > prevQpc && freq.QuadPart > 0) {
         idleGapMs = ((ULONGLONG)(now.QuadPart - prevQpc) * 1000ULL) / (ULONGLONG)freq.QuadPart;
     }
-    if (g_DcvsStopInit &&
-        A740DcvsShouldWakeBoost((int)inactive, curOpp, idleGapMs, A740_DEVFREQ_POLL_MS)) {
-        if (InterlockedExchange(&g_DcvsWakeBoostPending, 1) == 0) {
+    if (g_DcvsStopInit) {
+        if (A740DcvsShouldWakeBoost((int)inactive, curOpp, idleGapMs, A740_DEVFREQ_POLL_MS)) {
+            if (InterlockedExchange(&g_DcvsWakeBoostPending, 1) == 0) {
+                KeSetEvent(&g_DcvsWakeEvent, IO_VIDEO_INCREMENT, FALSE);
+            }
+        } else if (inactive != 0) {
             KeSetEvent(&g_DcvsWakeEvent, IO_VIDEO_INCREMENT, FALSE);
         }
     }
@@ -5143,17 +5146,28 @@ static VOID HwDcvsThread(PVOID Ctx)
     PVOID waits[2] = { &g_DcvsStopEvent, &g_DcvsWakeEvent };
     UNREFERENCED_PARAMETER(Ctx);
     for (;;) {
-        BOOLEAN passive = FALSE;
+        uint32_t waitMs = A740_DEVFREQ_POLL_MS;
         KeWaitForSingleObject(&g_DcvsLock, Executive, KernelMode, FALSE, NULL);
-        passive = HwDcvsTickLocked();
+        (void)HwDcvsTickLocked();
+        waitMs = A740DcvsComputeWaitMs(
+            g_HwReady ? 1 : 0,
+            g_HwWedged ? 1 : 0,
+            g_Sched.active_fstate,
+            (InterlockedCompareExchange(&g_GpuInactive, 0, 0) != 0) ? 1 : 0,
+            g_GpuCoolState,
+            (InterlockedCompareExchange(&g_DcvsWakeBoostPending, 0, 0) != 0) ? 1 : 0);
         KeReleaseMutex(&g_DcvsLock, FALSE);
 
+        if (waitMs == 0u) {
+            continue;
+        }
         LARGE_INTEGER delay;
-        /* Always poll devfreq at A740_DEVFREQ_POLL_MS (20 ms); A740GpuThermalStep internally
-         * enforces A740_THERMAL_PASSIVE_POLL_MS (100 ms) so thermal inertia never slows devfreq. */
-        UNREFERENCED_PARAMETER(passive);
-        delay.QuadPart = -((LONGLONG)A740_DEVFREQ_POLL_MS * 10000LL);
-        NTSTATUS wt = KeWaitForMultipleObjects(2, waits, WaitAny, Executive, KernelMode, FALSE, &delay, NULL);
+        PLARGE_INTEGER pDelay = NULL;
+        if (waitMs != A740_DCVS_WAIT_INFINITE) {
+            delay.QuadPart = -((LONGLONG)waitMs * 10000LL);
+            pDelay = &delay;
+        }
+        NTSTATUS wt = KeWaitForMultipleObjects(2, waits, WaitAny, Executive, KernelMode, FALSE, pDelay, NULL);
         if (wt == STATUS_WAIT_0) {
             break;
         }
@@ -5257,6 +5271,9 @@ NTSTATUS HwSetPowerFState(UINT FState)
         InterlockedExchange64(&g_CurrentFreqHz, (LONGLONG)freqHz);
     }
     KeReleaseMutex(&g_DcvsLock, FALSE);
+    if (clamped == 0u && g_DcvsStopInit) {
+        KeSetEvent(&g_DcvsWakeEvent, IO_VIDEO_INCREMENT, FALSE);
+    }
 
     /* On S0ix resume (F2/F1 -> F0), ensure GX AHB fence is open and base RBBM IRQ mask is armed (DIRQL-synchronized) */
     if (needResumeHw) {

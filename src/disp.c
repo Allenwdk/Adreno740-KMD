@@ -1769,11 +1769,10 @@ NTSTATUS DispStart(PDXGKRNL_INTERFACE Dxgk)
     KeInitializeDpc(&g_ScanDpc, ScanDpc, NULL);
     g_DispStarted = TRUE;
 
-    if (!g_TimerResSet) {
-        ULONG actualRes = ExSetTimerResolution(5000u, TRUE);
-        g_TimerResSet = TRUE;
-        LogPrint("disp: ExSetTimerResolution(5000, TRUE) -> %u (100ns)\n", actualRes);
-    }
+    /* Hardware-backed EX_TIMER_HIGH_RESOLUTION timers (g_VsyncTimer / g_DpVsyncTimer) already deliver
+     * sub-millisecond VSync precision on ARM64 without raising global OS timer tick resolution to 0.5 ms!
+     * Leaving global ExSetTimerResolution at Windows default (15.625 ms) cuts idle timer interrupts dramatically. */
+    g_TimerResSet = FALSE;
 
     {
         HANDLE th = NULL;
@@ -4213,11 +4212,8 @@ static VOID DispExitLowPower(VOID)
         return;
     }
     EngNotifyFState(0u);
-    if (KeGetCurrentIrql() == PASSIVE_LEVEL && !g_TimerResSet) {
-        (VOID)ExSetTimerResolution(5000u, TRUE);
-        g_TimerResSet = TRUE;
-        LogPrint("disp: S0ix resume: GPU->F0, timer res restored\n");
-    }
+    /* No global ExSetTimerResolution(5000, TRUE) needed: EX_TIMER_HIGH_RESOLUTION handles VSync pacing directly. */
+    LogPrint("disp: S0ix resume: GPU->F0\n");
     mask = InterlockedExchange(&g_VsyncSuspended, 0);
     if (mask != 0) {
         KIRQL irql;
