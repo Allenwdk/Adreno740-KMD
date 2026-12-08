@@ -424,7 +424,7 @@ static NTSTATUS QueryAdapterInfoInner(const A740_ADAPTER *A, const DXGKARG_QUERY
         c->FlipCaps.FlipImmediateMmIo = 1;
         c->FlipCaps.FlipIndependent = 1;
         c->MaxQueuedFlipOnVSync = 1;
-        c->MaxQueuedMultiPlaneOverlayFlipVSync = 1;
+        c->MaxQueuedMultiPlaneOverlayFlipVSync = 0; /* Never recycle/overwrite an armed DPU9 MPO backbuffer before VBlank latch! */
         c->MemoryManagementCaps.DedicatedPagingEngine = 0; /* MUST be 0 on WDDM 2.0+ or dxgkrnl rejects user CreateContextVirtual on Copy/Paging node! */
         c->MemoryManagementCaps.SectionBackedPrimary = 1;
         c->MemoryManagementCaps.CrossAdapterResource = 0;

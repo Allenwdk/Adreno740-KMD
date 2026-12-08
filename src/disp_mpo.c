@@ -814,13 +814,13 @@ static void mpo_program_sspp_full(const A740_MPO_HW_IO *io, const A740_MPO_HW_PI
     mpo_wr32(io, off + DPU9_MPO_SSPP_PE_C3_TB,     0U);
     mpo_wr32(io, off + DPU9_MPO_SSPP_PE_C3_REQ,    src_wh);
 
-    /* SM8550 linear QoS LUT + CDP preload (dpu_9_0_sm8550.h + sc7180_qos_linear) */
-    mpo_wr32(io, off + DPU9_MPO_SSPP_DANGER_LUT,   0x0003FFFFU);
-    mpo_wr32(io, off + DPU9_MPO_SSPP_SAFE_LUT,     0x0000FE00U);
-    mpo_wr32(io, off + DPU9_MPO_SSPP_CREQ_LUT_0,   0x22335777U);
-    mpo_wr32(io, off + DPU9_MPO_SSPP_CREQ_LUT_1,   0x00112222U);
+    /* SM8550 ABL-verified linear QoS LUT + CDP preload (live Xiaomi Pad 6S Pro DPU9 baseline) */
+    mpo_wr32(io, off + DPU9_MPO_SSPP_DANGER_LUT,   0x0000FFFFU);
+    mpo_wr32(io, off + DPU9_MPO_SSPP_SAFE_LUT,     0x0000FF00U);
+    mpo_wr32(io, off + DPU9_MPO_SSPP_CREQ_LUT_0,   0x44556666U);
+    mpo_wr32(io, off + DPU9_MPO_SSPP_CREQ_LUT_1,   0x00112233U);
     mpo_wr32(io, off + DPU9_MPO_SSPP_QOS_CTRL,     0x00000001U);
-    mpo_wr32(io, off + DPU9_MPO_SSPP_CDP_CNTL,     0x00000009U); /* CDP_ENABLE | PRELOAD_AHEAD_64 */
+    mpo_wr32(io, off + DPU9_MPO_SSPP_CDP_CNTL,     0x0000000FU);
 
     /* VIG-only QSEED4 scaler & CSC10 (NEVER touch on DMA pipes whose len == 0x344!) */
     if (hp->is_vig) {

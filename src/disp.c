@@ -1375,6 +1375,7 @@ static VOID DispRecordCommittedFlip(PHYSICAL_ADDRESS PrimaryAddr, ULONGLONG Pres
 
 static VOID DispMpoRecordLayerCommit(ULONG LayerIdx, ULONGLONG PresentId,
                                      BOOLEAN HwChanged, ULONG FrameBeforeFlush,
+                                     ULONG FrameAfterFlush,
                                      ULONG CtlFlushBefore, ULONG FlushMask, BOOLEAN HwCheck)
 {
     A740_MPO_LAYER_LATCH *st;
@@ -1406,7 +1407,7 @@ static VOID DispMpoRecordLayerCommit(ULONG LayerIdx, ULONGLONG PresentId,
         if (seq == 0) {
             seq = InterlockedIncrement(&g_MpoSeqGen);
         }
-        InterlockedExchange(&st->FlushFrameCount, (LONG)FrameBeforeFlush);
+        InterlockedExchange(&st->FlushFrameCount, (LONG)FrameAfterFlush);
         InterlockedExchange(&st->FlushMask, (LONG)(FlushMask ? FlushMask : g_ActiveFlushMask));
         InterlockedExchange(&st->NeedsHwCheck, HwCheck ? 1 : 0);
         InterlockedExchange(&st->PendingTicks, 0);
@@ -1426,7 +1427,7 @@ static VOID DispMpoSyncTouchedLayers(BOOLEAN HwChanged, ULONG FrameBefore,
     for (ULONG l = 0u; l < DPU9_MPO_MAX_PLANES; l++) {
         if (g_MpoLayers[l].Touched) {
             DispMpoRecordLayerCommit(l, g_MpoLayers[l].PresentId, HwChanged,
-                                     FrameBefore, CtlFlushBefore, FlushMask, HwCheck);
+                                     FrameBefore, FrameBefore, CtlFlushBefore, FlushMask, HwCheck);
         }
     }
 }
@@ -6791,6 +6792,9 @@ static VOID DispMpoCommitPlanLocked(
 
     DispMpoMakeHwIo(&io);
     a740_mpo_commit_plan(&io, Plan, &g_ActiveMpoPlan, g_OrigLm0Op, g_OrigLm1Op, &cRes);
+    ULONG frameAfter = g_IntfTimingValid
+                     ? MmioR32(g_MdpVa, DPU_INTF1_OFFSET + DPU_INTF_FRAME_COUNT_REG)
+                     : frameBefore;
     g_ActiveMpoPlan = *Plan;
     if (Plan->pipe_count > 0u) {
         g_LastDirectPa = (ULONGLONG)Plan->pipes[0].src0_addr;
@@ -6803,10 +6807,10 @@ static VOID DispMpoCommitPlanLocked(
                                        (cRes.layer_flushed_mask & (1u << l)) != 0u));
             ULONG fMask = Plan->layer_flush_mask[l] ? Plan->layer_flush_mask[l] : cRes.flush_written;
             DispMpoRecordLayerCommit(l, Layers[l].PresentId, hwChg,
-                                     frameBefore, ctlFlushBefore, fMask, g_IntfTimingValid);
+                                     frameBefore, frameAfter, ctlFlushBefore, fMask, g_IntfTimingValid);
             if (l == 0u) {
                 DispRecordCommittedFlip(Layers[0].SegAddr, Layers[0].PresentId,
-                                        hwChg, frameBefore, ctlFlushBefore, g_IntfTimingValid);
+                                        hwChg, frameAfter, ctlFlushBefore, g_IntfTimingValid);
             }
         } else if (Layers[l].Touched) {
             /* CRITICAL WDDM MPO3 RULE: When dxgkrnl disables a plane (Enabled=FALSE), it passes
@@ -6816,7 +6820,7 @@ static VOID DispMpoCommitPlanLocked(
             BOOLEAN hwChg = (BOOLEAN)(cRes.flush_written != 0u && cRes.full_reconfig != 0u);
             ULONG fMask = Plan->sspp_flush_mask | DPU9_MPO_FLUSH_CTL;
             DispMpoRecordLayerCommit(l, Layers[l].PresentId, hwChg,
-                                     frameBefore, ctlFlushBefore, fMask, g_IntfTimingValid);
+                                     frameBefore, frameAfter, ctlFlushBefore, fMask, g_IntfTimingValid);
         }
     }
 
