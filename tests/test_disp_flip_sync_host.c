@@ -128,10 +128,22 @@ static void test_three_stage_flip_protocol(void) {
     printf("[PASS] test_three_stage_flip_protocol\n");
 }
 
+static void test_dp_staging_requires_dma_latch(void)
+{
+    const uint32_t dma0 = 1u << 11;
+    assert(!a740_dp_staging_latched(dma0, dma0, 18u, 17u));
+    assert(!a740_dp_staging_latched(0u, dma0, 17u, 17u));
+    assert(!a740_dp_staging_latched(UINT32_MAX, dma0, 18u, 17u));
+    assert(!a740_dp_staging_latched(0u, dma0, UINT32_MAX, 17u));
+    assert(a740_dp_staging_latched(1u << 2, dma0, 18u, 17u));
+    assert(a740_dp_staging_latched(0u, dma0, 0u, 0xfffffffeu));
+}
+
 int main(void) {
     test_dpu_latch_confirmation();
     test_mpo3_single_plane_validation();
     test_three_stage_flip_protocol();
-    printf("ALL 3 disp_flip_sync HOST SUITES PASSED!\n");
+    test_dp_staging_requires_dma_latch();
+    printf("ALL 4 disp_flip_sync HOST SUITES PASSED!\n");
     return 0;
 }

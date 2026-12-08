@@ -10,6 +10,14 @@
 
 #include <stdint.h>
 
+/* Reusing a DP staging slot requires both independent hardware observations. */
+static inline int a740_dp_staging_latched(uint32_t flush, uint32_t mask,
+                                          uint32_t frame, uint32_t before)
+{
+    return mask != 0 && flush != UINT32_MAX && frame != UINT32_MAX &&
+           (flush & mask) == 0 && frame != before;
+}
+
 /*
  * Determine whether a DPU9 flip programmed via DPU_CTL_FLUSH has been latched
  * by hardware onto the active panel scanout (so the previous front buffer is

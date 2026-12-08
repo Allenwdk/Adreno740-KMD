@@ -144,18 +144,26 @@
 
 /* Responsive 120 Hz DCVS tuning constants (shared between hw.c & host unit tests) */
 #define A740_DEVFREQ_POLL_MS                20u
-#define A740_THERMAL_PASSIVE_POLL_MS        100u
+#define A740_THERMAL_PASSIVE_POLL_MS        250u
+#define A740_THERMAL_HOT_POLL_MS           100u
+#define A740_DCVS_DOWNSCALE_HOLD_TICKS      3u
+#define A740_DCVS_ACTIVE_FLOOR_MS           200u
+#ifdef ADRENO_TARGET_UKE
+#define A740_DCVS_ACTIVE_FLOOR_OPP          2u /* 500 MHz */
+#else
+#define A740_DCVS_ACTIVE_FLOOR_OPP          4u /* 475 MHz */
+#endif
 #define A740_GPU_TRIP0_MC                   85000
 #define A740_GPU_TRIP1_MC                   90000
 #define A740_GPU_TRIP_HYST_MC               2000
-#define A740_GPU_TREND_DEADBAND_MC          500
+#define A740_GPU_TREND_DEADBAND_MC          1000
 #define A740_GPU_TRIP0_MAX_COOL             4u   /* Hold >= 401 MHz floor below 90C hot trip */
 #define A740_GPU_MAX_COOL_STATE             7u   /* Full 220 MHz safety floor at >= 90C hot trip */
 #define A740_INACTIVE_PERIOD_MS             600u
 #define A740_DFSO_UPTHRESHOLD               28ULL
 #define A740_DFSO_DOWNDIFFERENTIAL          10ULL
 #ifdef ADRENO_TARGET_UKE
-#define A740_DCVS_WAKE_BOOST_OPP_IDX        3u   /* OPP3 = 633 MHz floor (~67% of 950 MHz) */
+#define A740_DCVS_WAKE_BOOST_OPP_IDX        A740_DCVS_ACTIVE_FLOOR_OPP /* OPP2 = 500 MHz */
 #else
 #define A740_DCVS_WAKE_BOOST_OPP_IDX        4u   /* OPP4 = 475 MHz floor */
 #endif
@@ -246,6 +254,12 @@ uint32_t A740EmitSetPseudoReg(uint32_t *out_dw,
                               uint32_t postamble_dwords);
 
 /* Account a submission or completion on a given priority ring */
+int A740PreemptCanSwitchCurRing(int need_progress, uint32_t entry_rptr,
+                                uint32_t entry_done, uint32_t cur_rptr,
+                                uint32_t cur_wptr, uint32_t cur_done,
+                                uint32_t min_dwords, uint32_t ring_mask);
+int A740PreemptIsBvYieldHazard(const volatile uint32_t *ring_dw, uint32_t br_rptr,
+                              uint32_t bv_rptr, uint32_t hw_wptr, uint32_t ring_mask);
 void A740SchedOnSubmit(A740_SCHED_STATE *s, uint32_t prio, uint32_t fence);
 void A740SchedOnComplete(A740_SCHED_STATE *s, uint32_t prio, uint32_t fence);
 
@@ -386,3 +400,7 @@ typedef struct _A740_GPU_THERMAL_STATE {
 void A740GpuThermalReset(A740_GPU_THERMAL_STATE *st);
 int  A740GpuThermalStep(A740_GPU_THERMAL_STATE *st, int32_t peak_mc,
                         uint64_t now_ms, uint32_t *out_cool_state);
+
+uint32_t A740DcvsApplyDownscaleHold(uint32_t current, uint32_t requested,
+                                    uint32_t ceiling, uint64_t since_submit_ms,
+                                    uint32_t *down_streak);

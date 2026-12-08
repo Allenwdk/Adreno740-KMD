@@ -98,6 +98,36 @@ static inline A740_SWITCH_RESULT A740CheckSwitch(
     return sample.base == expected_base ? A740_SWITCH_COMPLETE : A740_SWITCH_WAIT;
 }
 
+/* Hardware acknowledgement is sampled again after each STOP write. */
+static inline int A740CanRepairStop(A740_RING_SAMPLE sample, uint64_t expected_base,
+                                   uint32_t errors, uint64_t elapsed_ms,
+                                   uint32_t rptr, uint32_t wptr, uint32_t rbbm)
+{
+    return sample.stable && sample.base == expected_base && expected_base != 0 &&
+           (sample.cntl & (A740_SWITCH_ACTIVE | A740_SWITCH_ERROR)) == A740_SWITCH_STOP &&
+           errors == 0 && elapsed_ms >= 2 && rptr != UINT32_MAX && rptr == wptr &&
+           (rbbm & ~1u) == 0;
+}
+
+/* STOP can be reasserted only after the same source is observed inactive. */
+static inline int A740CanRearmStop(A740_RING_SAMPLE sample, uint64_t source_base)
+{
+    return sample.stable && sample.base == source_base && source_base != 0 &&
+           (sample.cntl & (A740_SWITCH_ACTIVE | A740_SWITCH_ERROR)) == 0;
+}
+
+static inline uint64_t A740FenceRingTag(uint32_t fence, uint32_t ring)
+{
+    return ((uint64_t)fence << 32) | ring;
+}
+
+static inline uint32_t A740FenceTaggedRing(uint64_t tag, uint32_t fence, uint32_t active_rings)
+{
+    uint32_t ring = (uint32_t)tag;
+    return fence != 0 && (uint32_t)(tag >> 32) == fence && ring < active_rings
+           ? ring : A740_NO_RING;
+}
+
 static inline int A740RingIsOwned(A740_RING_SAMPLE sample, uint64_t expected_base,
                                 uint32_t owner, uint32_t ring, int switch_idle)
 {

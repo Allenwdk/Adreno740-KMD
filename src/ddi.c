@@ -1091,6 +1091,8 @@ static NTSTATUS APIENTRY TgCreateContext(const HANDLE hDevice, DXGKARG_CREATECON
     c->Device = dev;
     c->Process = (dev != NULL) ? dev->Process : NULL;
     c->NodeOrdinal = A->NodeOrdinal;
+    c->OwnerPid = c->Process != NULL ? c->Process->OwnerPid :
+        (ULONG)(ULONG_PTR)PsGetProcessId(PsGetCurrentProcess());
     c->VirtualAddressing = (BOOLEAN)(A->Flags.VirtualAddressing != 0u);
     A->hContext = c;
     RtlZeroMemory(&A->ContextInfo, sizeof(A->ContextInfo));
@@ -1618,12 +1620,32 @@ static NTSTATUS APIENTRY TgCloseAllocation(const HANDLE hDevice, const DXGKARG_C
 
 static NTSTATUS APIENTRY TgRender(const HANDLE hContext, DXGKARG_RENDER *A)
 {
-    UNREFERENCED_PARAMETER(hContext);
+    A740_CONTEXT *ctx = (A740_CONTEXT *)hContext;
     if (A == NULL) {
         return STATUS_INVALID_PARAMETER;
     }
     if (A->pDmaBuffer == NULL || A->DmaSize < A->CommandLength) {
         return STATUS_GRAPHICS_INSUFFICIENT_DMA_BUFFER;
+    }
+    if (ctx != NULL && ctx->NodeOrdinal == A740_NODE_3D && ctx->OwnerPid != 0u &&
+        A->pCommand != NULL && A->CommandLength == 8u &&
+        A->pDmaBufferPrivateData != NULL &&
+        A->DmaBufferPrivateDataSize >= sizeof(A740_CMD)) {
+        ULONG magic = 0u;
+        __try {
+            ProbeForRead((PVOID)A->pCommand, 8u, 4u);
+            magic = ((const ULONG *)A->pCommand)[0];
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            magic = 0u;
+        }
+        if (magic == A740_TELEM_MAGIC) {
+            A740_CMD *tc = (A740_CMD *)A->pDmaBufferPrivateData;
+            RtlZeroMemory(tc, sizeof(*tc));
+            tc->Op = A740_CMD_TELEM;
+            tc->Color = ctx->OwnerPid;
+            tc->NumRects = (ctx->Process != NULL && ctx->Process->IsCritical) ? 1u : 0u;
+            A->pDmaBufferPrivateData = tc + 1;
+        }
     }
     A->pDmaBuffer = (PUCHAR)A->pDmaBuffer + A->CommandLength;
     return STATUS_SUCCESS;
@@ -1736,6 +1758,8 @@ static NTSTATUS APIENTRY TgSubmitCommand(const HANDLE hAdapter, const DXGKARG_SU
     A740_ADAPTER *a = (A740_ADAPTER *)hAdapter;
     const UCHAR *cmds = NULL;
     ULONG bytes = 0;
+    ULONG ownerPid = 0u;
+    BOOLEAN isCrit = FALSE;
     BOOLEAN isPaging = (BOOLEAN)(A->Flags.Paging || A->Flags.ContextSwitch ||
                                  A->Flags.NullRendering || A->Flags.Flip);
 
@@ -1745,13 +1769,23 @@ static NTSTATUS APIENTRY TgSubmitCommand(const HANDLE hAdapter, const DXGKARG_SU
         A->DmaBufferPrivateDataSubmissionEndOffset <= A->DmaBufferPrivateDataSize) {
         cmds = (const UCHAR *)A->pDmaBufferPrivateData + A->DmaBufferPrivateDataSubmissionStartOffset;
         bytes = A->DmaBufferPrivateDataSubmissionEndOffset - A->DmaBufferPrivateDataSubmissionStartOffset;
+        if (!isPaging && A->NodeOrdinal == A740_NODE_3D && bytes == sizeof(A740_CMD)) {
+            A740_CMD tc;
+            RtlCopyMemory(&tc, cmds, sizeof(tc));
+            if (tc.Op == A740_CMD_TELEM && tc.Color != 0u) {
+                ownerPid = tc.Color;
+                isCrit = tc.NumRects != 0u;
+                cmds = NULL;
+                bytes = 0u;
+            }
+        }
     }
     ULONG prio = (A->Flags.Paging || A->Flags.ContextSwitch || A->Flags.Flip) ? 0u : 2u;
     ULONG node = (A->NodeOrdinal < A740_NUM_NODES) ? A->NodeOrdinal : 0u;
     if (A->SubmissionFenceId != 0u) {
         a->LastSubmittedFence[node] = A->SubmissionFenceId;
     }
-    if (!NT_SUCCESS(EngSubmitNodePrio(node, cmds, bytes, A->SubmissionFenceId, isPaging, prio))) {
+    if (!NT_SUCCESS(EngSubmitNodePrioEx(node, cmds, bytes, A->SubmissionFenceId, isPaging, prio, ownerPid, isCrit))) {
         CompleteFence(a, node, A->SubmissionFenceId);
     }
     return STATUS_SUCCESS;
@@ -1989,6 +2023,7 @@ static NTSTATUS APIENTRY TgCreateProcess(const HANDLE hAdapter, DXGKARG_CREATEPR
     p->Flags = A->Flags.Value;
     p->Asid = asid;
     p->CtxSeqno = HwNextCtxSeqno();
+    p->OwnerPid = (ULONG)(ULONG_PTR)PsGetProcessId(PsGetCurrentProcess());
     p->As = (asid != 0u) ? HwAsCreate(asid, p->CtxSeqno) : NULL;
     p->Ttbr0Pa = (p->As != NULL) ? HwAsTtbr0Pa(p->As) : 0ULL;
     p->IsCritical = (BOOLEAN)(((A->Flags.Value & 0x3u) != 0u) || DetectCriticalProcess());
@@ -2013,9 +2048,8 @@ static NTSTATUS APIENTRY TgDestroyProcess(const HANDLE hAdapter, const HANDLE hK
     if (p != NULL) {
         if (p->As != NULL) {
             HwAsRelease(p->As);
-            p->As = NULL;
-        }
-        if (p->Asid != 0u) {
+            p->As = NULL; /* The address space owns the ASID through retirement. */
+        } else if (p->Asid != 0u) {
             HwAsidFree(p->Asid);
         }
         ExFreePoolWithTag(p, A740_POOL_TAG);
@@ -2390,8 +2424,10 @@ static NTSTATUS APIENTRY TgCalibrateGpuClock(const HANDLE hAdapter, UINT32 NodeO
         return STATUS_INVALID_PARAMETER;
     }
     cpu = KeQueryPerformanceCounter(&freq);
-    Clock->GpuFrequency = HwReady() ? 19200000ULL : (ULONGLONG)(freq.QuadPart > 0 ? freq.QuadPart : 19200000LL);
-    Clock->GpuClockCounter = HwReady() ? HwTimestamp() : (ULONGLONG)cpu.QuadPart;
+    ULONGLONG gpuTime;
+    BOOLEAN gpuClock = HwReadGpuTimestamp(&gpuTime);
+    Clock->GpuFrequency = gpuClock ? 19200000ULL : (ULONGLONG)(freq.QuadPart > 0 ? freq.QuadPart : 19200000LL);
+    Clock->GpuClockCounter = gpuClock ? gpuTime : (ULONGLONG)cpu.QuadPart;
     Clock->CpuClockCounter = (ULONGLONG)cpu.QuadPart;
     return STATUS_SUCCESS;
 }

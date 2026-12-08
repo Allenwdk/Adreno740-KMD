@@ -323,8 +323,32 @@ static void test_irq_shutdown_order(void)
     assert(mmio.step == 6u && mmio.status == 0u);
 }
 
+static void test_stop_repair_and_ring_tags(void)
+{
+    A740_RING_SAMPLE parked = sample(A740_SWITCH_STOP, RING2, RING2, A740_SWITCH_STOP);
+    assert(!A740CanRepairStop(parked, RING2, 0, 1, 9, 9, 1));
+    assert(!A740CanRepairStop(parked, RING0, 0, 2, 9, 9, 1));
+    assert(!A740CanRepairStop(parked, RING2, 1, 2, 9, 9, 1));
+    assert(!A740CanRepairStop(parked, RING2, 0, 2, 10, 9, 1));
+    assert(!A740CanRepairStop(parked, RING2, 0, 2, 9, 9, 5));
+    assert(A740CanRepairStop(parked, RING2, 0, 2, 9, 9, 1));
+    assert(!A740CanRearmStop(parked, RING2));
+    assert(!A740CanRearmStop(sample(0, RING0, RING2, 0), RING0));
+    assert(!A740CanRearmStop(sample(0, RING2, RING2, 0), RING0));
+    assert(A740CanRearmStop(sample(0, RING0, RING0, 0), RING0));
+    A740_RING_SAMPLE epilogue = sample(A740_SWITCH_BUSY, RING2, RING2, A740_SWITCH_BUSY);
+    assert(!A740CanRepairStop(epilogue, RING2, 0, 2, 9, 9, 1));
+    assert(A740CheckSwitch(epilogue, RING2, 0, 44, 44, true) == A740_SWITCH_ARMED);
+    uint64_t tag = A740FenceRingTag(0xfffff002u, 3u);
+    assert(A740FenceTaggedRing(tag, 0xfffff002u, 4u) == 3u);
+    assert(A740FenceTaggedRing(tag, 2u, 4u) == A740_NO_RING);
+    assert(A740FenceTaggedRing(tag, 0xfffff002u, 2u) == A740_NO_RING);
+    assert(A740FenceTaggedRing(0, 0, 4u) == A740_NO_RING);
+}
+
 int main(void)
 {
+    test_stop_repair_and_ring_tags();
     test_write_before_reconcile_and_stale_irq();
     test_readback_and_base_ordering();
     test_bit4_busy_blocks_early_completion();

@@ -25,8 +25,36 @@ static void test_dcvs_idle_and_wake(void)
     A740GpuThermalReset(&thermal);
     int hot = A740GpuThermalStep(&thermal, 91000, 1000, &cooling);
     assert(cooling > 0 && A740DcvsNeedsSample(1, 1, 1, 0, 0, hot));
-    hot = A740GpuThermalStep(&thermal, 80000, 1100, &cooling);
+    hot = A740GpuThermalStep(&thermal, 80000, 1250, &cooling);
     assert(cooling == 0 && !A740DcvsNeedsSample(1, 1, 1, 0, 0, hot));
+}
+
+static void test_dcvs_downscale_and_hot_trip(void)
+{
+    uint32_t streak = 0u;
+    assert(A740DcvsApplyDownscaleHold(6u, 0u, 8u, 199u, &streak) == 6u);
+    assert(A740DcvsApplyDownscaleHold(6u, 0u, 8u, 199u, &streak) == 6u);
+    uint32_t settled_opp = A740DcvsApplyDownscaleHold(6u, 0u, 8u, 199u, &streak);
+    assert(settled_opp == A740_DCVS_ACTIVE_FLOOR_OPP);
+    assert(A740DcvsShouldWakeBoost(0, settled_opp, 50ULL, A740_DEVFREQ_POLL_MS) == 0);
+    assert(A740DcvsApplyDownscaleHold(7u, 8u, 3u, 50u, &streak) == 3u);
+    assert(streak == 0u);
+    assert(A740DcvsApplyDownscaleHold(0u, 0u, 1u, 199u, &streak) == 1u);
+    assert(A740DcvsApplyDownscaleHold(0u, 0u, 1u, 200u, &streak) == 0u);
+
+    A740_GPU_THERMAL_STATE thermal;
+    uint32_t cooling;
+    A740GpuThermalReset(&thermal);
+    assert(A740GpuThermalStep(&thermal, 85000, 1000, &cooling));
+    assert(cooling == 1u);
+    assert(A740GpuThermalStep(&thermal, 87000, 1249, &cooling));
+    assert(cooling == 1u);
+    assert(A740GpuThermalStep(&thermal, 87000, 1250, &cooling));
+    assert(cooling == 2u);
+    assert(A740GpuThermalStep(&thermal, 90000, 1251, &cooling));
+    assert(cooling == 3u);
+    assert(A740GpuThermalStep(&thermal, 90000, 1351, &cooling));
+    assert(cooling == 4u);
 }
 
 static void test_shrinker_edges(void)
@@ -58,6 +86,7 @@ static void test_log_deadline(void)
 int main(void)
 {
     test_dcvs_idle_and_wake();
+    test_dcvs_downscale_and_hot_trip();
     test_shrinker_edges();
     test_log_deadline();
     puts("PASS: Wave 2 DCVS wait, shrinker triggers and logger deadline");
