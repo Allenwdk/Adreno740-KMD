@@ -163,20 +163,39 @@ static void test_readback_and_base_ordering(void)
     assert(!A740RingIsOwned(target, RING2, 2u, 2u, false));
 }
 
-static void test_bit4_clear_after_completion(void)
+static void test_bit4_busy_blocks_early_completion(void)
 {
-    Queue q = { .generation = 246u, .owner = A740_NO_RING, .state = A740_PREEMPT_START,
+    Queue q = { .generation = 5338u, .owner = A740_NO_RING, .state = A740_PREEMPT_START,
                 .published_wptr = RING2_TAIL, .hardware_wptr = RING0_TAIL, .pending = true };
-    complete(&q, sample(0x11u, RING0, RING0, 0x11u), 246u, true, 0);
-    assert(q.state == A740_PREEMPT_TRIGGERED);
-    complete(&q, sample(0x10u, RING2, RING2, 0x10u), 246u, false, 0);
-    assert(q.state == A740_PREEMPT_NONE && q.owner == 2u && q.completions == 1u);
+    /* Trigger readback sees STOP|BUSY (0x11) on source ring. */
+    complete(&q, sample(0x11u, RING0, RING0, 0x11u), 5338u, true, 0);
+    assert(q.state == A740_PREEMPT_TRIGGERED && q.owner == A740_NO_RING && q.completions == 0u);
 
-    A740_RING_SAMPLE hw = sample(0x10u, RING2, RING2, 0x0u);
-    assert(hw.stable && hw.cntl_before == 0x10u && hw.cntl == 0u);
-    assert(A740RingIsOwned(hw, RING2, q.owner, 2u, true));
-    publish(&q, hw);
-    complete(&q, hw, 246u, false, 0); /* CP_SW arrives after the poll completed. */
+    /* Mid-switch poll sees STOP cleared and CP_RB_BASE already pointing at RING2,
+     * but bit 4 (BUSY=0x10) is still asserted while SQE finishes its epilogue.
+     * Completing here would allow an immediate reverse trigger while SQE is busy. */
+    A740_RING_SAMPLE busy = sample(0x10u, RING2, RING2, 0x10u);
+    assert(busy.stable);
+    complete(&q, busy, 5338u, false, 0);
+    assert(q.state == A740_PREEMPT_TRIGGERED && q.owner == A740_NO_RING && q.completions == 0u);
+    assert(!A740RingIsOwned(busy, RING2, 2u, 2u, true));
+    publish(&q, busy);
+    assert(q.hardware_wptr == RING0_TAIL && q.pending);
+
+    /* Tearing read across BUSY 0x10 -> 0x00 must be rejected as unstable. */
+    A740_RING_SAMPLE tear = sample(0x10u, RING2, RING2, 0x0u);
+    assert(!tear.stable);
+    complete(&q, tear, 5338u, false, 0);
+    assert(q.state == A740_PREEMPT_TRIGGERED && q.owner == A740_NO_RING && q.completions == 0u);
+
+    /* Only once STOP and BUSY are both 0 (cntl == 0x00) may the switch complete. */
+    A740_RING_SAMPLE done = sample(0x0u, RING2, RING2, 0x0u);
+    assert(done.stable);
+    complete(&q, done, 5338u, false, 0);
+    assert(q.state == A740_PREEMPT_NONE && q.owner == 2u && q.completions == 1u);
+    assert(A740RingIsOwned(done, RING2, q.owner, 2u, true));
+    publish(&q, done);
+    complete(&q, done, 5338u, false, 0); /* Late CP_SW after clean poll completion is a no-op. */
     assert(q.hardware_wptr == RING2_TAIL && !q.pending && q.completions == 1u);
 }
 
@@ -184,7 +203,8 @@ static void test_sample_retries(void)
 {
     const RegRead stop_reads[] = {
         RING_READS(0x11u, RING2, RING2, 0x10u),
-        RING_READS(0x10u, RING2, RING2, 0u)
+        RING_READS(0x10u, RING2, RING2, 0u),
+        RING_READS(0u, RING2, RING2, 0u)
     };
     const RegRead base_reads[] = {
         RING_READS(0u, RING0, RING2, 0u),
@@ -307,7 +327,7 @@ int main(void)
 {
     test_write_before_reconcile_and_stale_irq();
     test_readback_and_base_ordering();
-    test_bit4_clear_after_completion();
+    test_bit4_busy_blocks_early_completion();
     test_sample_retries();
     test_sync_failure_and_context_revalidation();
     test_irq_ack_and_smmu_format();

@@ -11,6 +11,8 @@
 #define A740_SWITCH_CNTL   0x08a0u
 #define A740_SWITCH_STOP   0x1u
 #define A740_SWITCH_ERROR  0x2u
+#define A740_SWITCH_BUSY   0x10u
+#define A740_SWITCH_ACTIVE (A740_SWITCH_STOP | A740_SWITCH_BUSY)
 #define A740_RING_SAMPLE_RETRIES 4u
 #define A740_NO_RING       UINT32_MAX
 #define A740_RBBM_INT_CLEAR  0x0037u
@@ -43,7 +45,7 @@ static inline uint32_t A740MaskAndClearRbbm(A740_READ_REG read, A740_WRITE_REG w
 
 static inline A740_RING_SAMPLE A740ReadRingSample(A740_READ_REG read, void *ctx)
 {
-    const uint32_t switch_bits = A740_SWITCH_STOP | A740_SWITCH_ERROR;
+    const uint32_t switch_bits = A740_SWITCH_ACTIVE | A740_SWITCH_ERROR;
     A740_RING_SAMPLE sample;
     for (unsigned attempt = 0; attempt <= A740_RING_SAMPLE_RETRIES; attempt++) {
         uint32_t before = read(ctx, A740_SWITCH_CNTL);
@@ -55,7 +57,7 @@ static inline A740_RING_SAMPLE A740ReadRingSample(A740_READ_REG read, void *ctx)
         sample.base = ((uint64_t)after_hi << 32) | after_lo;
         sample.cntl_before = before;
         sample.cntl = after;
-        /* Firmware can change unrelated status bits after STOP has cleared. */
+        /* SQE keeps bit 4 (BUSY) set after STOP clears until the switch epilogue finishes. */
         sample.stable = before != UINT32_MAX && after != UINT32_MAX &&
                         (before & switch_bits) == (after & switch_bits) &&
                         lo == after_lo && hi == after_hi && sample.base != UINT64_MAX;
@@ -90,7 +92,7 @@ static inline A740_SWITCH_RESULT A740CheckSwitch(
     if (record_error || (sample.cntl & A740_SWITCH_ERROR)) {
         return A740_SWITCH_FAULT;
     }
-    if (sample.cntl & A740_SWITCH_STOP) {
+    if (sample.cntl & A740_SWITCH_ACTIVE) {
         return A740_SWITCH_ARMED;
     }
     return sample.base == expected_base ? A740_SWITCH_COMPLETE : A740_SWITCH_WAIT;
@@ -100,7 +102,7 @@ static inline int A740RingIsOwned(A740_RING_SAMPLE sample, uint64_t expected_bas
                                 uint32_t owner, uint32_t ring, int switch_idle)
 {
     return switch_idle && owner == ring && sample.stable && sample.base == expected_base &&
-           (sample.cntl & (A740_SWITCH_STOP | A740_SWITCH_ERROR)) == 0;
+           (sample.cntl & (A740_SWITCH_ACTIVE | A740_SWITCH_ERROR)) == 0;
 }
 
 static inline int A740ContextStillOwned(uint32_t captured_gen, uint32_t current_gen,

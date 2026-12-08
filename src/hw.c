@@ -2672,7 +2672,7 @@ static BOOLEAN ProgramA740AndStartCpLocked(PUCHAR fwBuf)
         for (ULONG i = 0; i < 200u; i++) {
             DmbSy();
             ULONG cntlNow = KgslR32(REG_A7XX_CP_CONTEXT_SWITCH_CNTL);
-            if ((cntlNow & A7XX_CP_CTX_SW_CNTL_STOP) == 0u &&
+            if ((cntlNow & A740_SWITCH_ACTIVE) == 0u &&
                 g_MemptrsVa[MEMPTRS_RING(2u) + MEMPTRS_OFF_FENCE_BR] >= 3u &&
                 (KgslR32(0x0806u) & KGSL_RING_MASK) == r2Wptr) {
                 swOk = TRUE;
@@ -2753,7 +2753,7 @@ static BOOLEAN ProgramA740AndStartCpLocked(PUCHAR fwBuf)
         for (ULONG i = 0; i < 200u; i++) {
             DmbSy();
             ULONG cntlNow = KgslR32(REG_A7XX_CP_CONTEXT_SWITCH_CNTL);
-            if ((cntlNow & A7XX_CP_CTX_SW_CNTL_STOP) == 0u &&
+            if ((cntlNow & A740_SWITCH_ACTIVE) == 0u &&
                 g_MemptrsVa[MEMPTRS_RING(1u) + MEMPTRS_OFF_FENCE_BR] >= 4u &&
                 (KgslR32(0x0806u) & KGSL_RING_MASK) == r1Wptr) {
                 sw1Ok = TRUE;
@@ -2800,7 +2800,7 @@ static BOOLEAN ProgramA740AndStartCpLocked(PUCHAR fwBuf)
         BOOLEAN swBackOk = FALSE;
         for (ULONG i = 0; i < 200u; i++) {
             DmbSy();
-            if ((KgslR32(REG_A7XX_CP_CONTEXT_SWITCH_CNTL) & A7XX_CP_CTX_SW_CNTL_STOP) == 0u &&
+            if ((KgslR32(REG_A7XX_CP_CONTEXT_SWITCH_CNTL) & A740_SWITCH_ACTIVE) == 0u &&
                 (KgslR32(0x0806u) & KGSL_RING_MASK) == r2Wptr) {
                 swBackOk = TRUE;
                 break;
@@ -2847,7 +2847,7 @@ static BOOLEAN ProgramA740AndStartCpLocked(PUCHAR fwBuf)
         BOOLEAN sw0Ok = FALSE;
         for (ULONG i = 0; i < 200u; i++) {
             DmbSy();
-            if ((KgslR32(REG_A7XX_CP_CONTEXT_SWITCH_CNTL) & A7XX_CP_CTX_SW_CNTL_STOP) == 0u &&
+            if ((KgslR32(REG_A7XX_CP_CONTEXT_SWITCH_CNTL) & A740_SWITCH_ACTIVE) == 0u &&
                 (KgslR32(0x0806u) & KGSL_RING_MASK) == r0Wptr) {
                 sw0Ok = TRUE;
                 break;
@@ -3907,7 +3907,8 @@ static BOOLEAN HwCheckPreemptDirql(ULONG Generation, A740_TRACE_SOURCE Source)
 
     LONGLONG elapsed = KeQueryPerformanceCounter(NULL).QuadPart - g_Preempt.Started;
     if (g_QpcFrequency > 0 && elapsed >= g_QpcFrequency * A740_PREEMPT_IDLE_TIMEOUT_MS / 1000) {
-        BOOLEAN idle = sample.stable &&
+        BOOLEAN busy = sample.stable && (sample.cntl & A740_SWITCH_BUSY) != 0u;
+        BOOLEAN idle = sample.stable && !busy &&
                        ((sample.cntl & A740_SWITCH_STOP) == 0u ||
                         ((KgslR32(A740_CP_RB_RPTR) & KGSL_RING_MASK) ==
                          (KgslR32(A740_CP_RB_WPTR) & KGSL_RING_MASK) &&
