@@ -15,3 +15,7 @@ build-x86/
 build_local/
 out/
 .DS_Store
+
+# local source snapshots taken during bring-up
+src.bc*.bak/
+src.bc*.bak
