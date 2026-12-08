@@ -4728,6 +4728,9 @@ BOOLEAN HwWaitFenceEx(ULONG Fence, ULONG TimeoutMs, BOOLEAN WedgeOnTimeout)
 
     t0 = KeQueryPerformanceCounter(&freq);
     ULONGLONG limitTicks = (freq.QuadPart > 0) ? ((ULONGLONG)TimeoutMs * (ULONGLONG)freq.QuadPart) / 1000ULL : 0ULL;
+    ULONGLONG extStepTicks = (freq.QuadPart > 0)
+        ? ((ULONGLONG)A740_HANGCHECK_DEFAULT_PERIOD_MS * (ULONGLONG)freq.QuadPart) / 1000ULL
+        : 0ULL;
 
     /* Fast-path adaptive micro-spin (up to 120 us): ~80% of Steam/DWM submits retire in <100 us,
      * avoiding thread context-switch & DPC wakeup latency completely. */
@@ -4743,6 +4746,24 @@ BOOLEAN HwWaitFenceEx(ULONG Fence, ULONG TimeoutMs, BOOLEAN WedgeOnTimeout)
                 return TRUE;
             }
         }
+    }
+
+    /* Mainline Linux msm_gpu.c + a6xx_gpu.c (a6xx_progress): capture initial hardware progress
+     * snapshot before blocking so long-running legitimate shaders (e.g. VolumeShaderBM) can
+     * earn up to A740_HANGCHECK_PROGRESS_RETRIES (3 x 500 ms) extensions while truly frozen
+     * or faulted GPUs trigger immediate HwRecover() with zero extra delay. */
+    ULONG prevDoneFence = HwCompletedFence();
+    ULONG prevRptr = 0u, prevIb1Rem = 0u;
+    ULONGLONG prevIb1Base = 0ULL, prevBusyCycles = 0ULL;
+    BOOLEAN hasProgSnap = FALSE;
+    ULONG progRetries = 0u;
+    if (WedgeOnTimeout && g_HwReady && g_Kgsl != NULL && HwKeepaliveVote(TRUE)) {
+        prevRptr       = KgslR32(0x0806u);
+        prevIb1Base    = ((ULONGLONG)KgslR32(0x0929u) << 32) | (ULONGLONG)KgslR32(0x0928u);
+        prevIb1Rem     = KgslR32(0x092Au);
+        prevBusyCycles = HwReadGpuBusyCycles();
+        hasProgSnap    = TRUE;
+        (void)HwKeepaliveVote(FALSE);
     }
 
     if (g_FenceEventInit && KeGetCurrentIrql() == PASSIVE_LEVEL) {
@@ -4775,6 +4796,39 @@ BOOLEAN HwWaitFenceEx(ULONG Fence, ULONG TimeoutMs, BOOLEAN WedgeOnTimeout)
             now = KeQueryPerformanceCounter(NULL);
             ULONGLONG elapsed = (ULONGLONG)(now.QuadPart - t0.QuadPart);
             if (limitTicks > 0ULL && elapsed >= limitTicks) {
+                if (WedgeOnTimeout && hasProgSnap && extStepTicks > 0ULL &&
+                    progRetries < A740_HANGCHECK_PROGRESS_RETRIES &&
+                    g_HwReady && g_Kgsl != NULL && HwKeepaliveVote(TRUE)) {
+                    ULONG curDone      = HwCompletedFence();
+                    ULONG curRptr      = KgslR32(0x0806u);
+                    ULONGLONG curIb1   = ((ULONGLONG)KgslR32(0x0929u) << 32) | (ULONGLONG)KgslR32(0x0928u);
+                    ULONG curIb1Rem    = KgslR32(0x092Au);
+                    ULONGLONG curBusy  = HwReadGpuBusyCycles();
+                    ULONG rbbmStatus   = KgslR32(0x0210u);
+                    ULONG rbbmInt0     = KgslR32(0x0201u);
+                    ULONG cpInt        = KgslR32(0x0823u);
+                    (void)HwKeepaliveVote(FALSE);
+                    if (A740HangcheckShouldExtend(prevDoneFence, curDone,
+                                                  prevRptr, curRptr,
+                                                  prevIb1Base, curIb1,
+                                                  prevIb1Rem, curIb1Rem,
+                                                  prevBusyCycles, curBusy,
+                                                  rbbmStatus, rbbmInt0, cpInt,
+                                                  progRetries)) {
+                        progRetries++;
+                        LogPrint("hw: WAIT_FENCE(%u) mainline progress retry %u/%u (done=%u->%u rptr=%x->%x status=%x busy+%llu)\n",
+                                 Fence, progRetries, A740_HANGCHECK_PROGRESS_RETRIES,
+                                 prevDoneFence, curDone, prevRptr, curRptr, rbbmStatus,
+                                 (curBusy >= prevBusyCycles) ? (curBusy - prevBusyCycles) : 0ULL);
+                        prevDoneFence  = curDone;
+                        prevRptr       = curRptr;
+                        prevIb1Base    = curIb1;
+                        prevIb1Rem     = curIb1Rem;
+                        prevBusyCycles = curBusy;
+                        limitTicks     = elapsed + extStepTicks;
+                        continue;
+                    }
+                }
                 break;
             }
             /* Race-free on-demand one-shot IRQ arm sequence:

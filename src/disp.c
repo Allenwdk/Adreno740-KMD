@@ -2952,6 +2952,45 @@ static BOOLEAN DispTryImmediateDirectFlip(A740_ALLOCATION *Al, PHYSICAL_ADDRESS 
     return TRUE;
 }
 
+/* Mainline Linux drm_atomic_helper_wait_for_fences() equivalent:
+ * Wait in 50ms slices up to 2000ms (matching WDDM TdrDelay / 4x hangcheck) so heavy
+ * frames (>200ms, e.g. VolumeShaderBM) NEVER flip an unrendered stale backbuffer (which
+ * causes visible frame-rollback / twitching), while immediately yielding if superseded by
+ * a newer flip or display blank. */
+static BOOLEAN DispWaitFlipFence(A740_ALLOCATION *Al,
+                                 PVOID volatile *ActiveFlipPtr,
+                                 ULONG WaitFence,
+                                 BOOLEAN *OutSuperseded)
+{
+    const ULONG sliceMs   = 50u;
+    const ULONG maxWaitMs = A740_CROSS_RING_SYNC_TIMEOUT_MS;
+    ULONG waitedMs = 0u;
+
+    if (OutSuperseded != NULL) {
+        *OutSuperseded = FALSE;
+    }
+    if (WaitFence == 0u || HwIsFenceDonePublic(WaitFence)) {
+        return TRUE;
+    }
+    while (waitedMs < maxWaitMs) {
+        if (!g_DispStarted || InterlockedCompareExchange(&g_DisplayBlank, 0, 0) != 0) {
+            return FALSE;
+        }
+        if (ActiveFlipPtr != NULL &&
+            InterlockedCompareExchangePointer(ActiveFlipPtr, NULL, NULL) != Al) {
+            if (OutSuperseded != NULL) {
+                *OutSuperseded = TRUE;
+            }
+            return FALSE;
+        }
+        if (HwWaitFenceEx(WaitFence, sliceMs, FALSE)) {
+            return TRUE;
+        }
+        waitedMs += sliceMs;
+    }
+    return HwIsFenceDonePublic(WaitFence);
+}
+
 VOID DispScanoutWork(VOID)
 {
     A740_ALLOCATION *al;
@@ -2987,7 +3026,16 @@ VOID DispScanoutWork(VOID)
         if (al->Bo != NULL) {
             ULONG waitFence = MsmBoMaxInFlightFence(al->Bo);
             if (waitFence != 0u) {
-                (void)HwWaitFenceEx(waitFence, 200u, FALSE);
+                BOOLEAN superseded = FALSE;
+                if (!DispWaitFlipFence(al, (PVOID volatile *)&g_FlipAlloc, waitFence, &superseded)) {
+                    if (!superseded) {
+                        /* Never flip an unrendered stale backbuffer (prevents frame rollback/twitch);
+                         * keep current valid frame on panel while acknowledging DWM PresentId cleanly. */
+                        DispRecordCommittedFlip(addr, pendingId, FALSE, 0u, 0u, FALSE);
+                    }
+                    KeReleaseMutex(&g_ScanLock, FALSE);
+                    return;
+                }
             }
         }
         /* If a newer flip superseded 'al' while waiting on its GPU fence, never scan out stale 'al'! */
@@ -3905,8 +3953,22 @@ static VOID DispDpScanoutWork(VOID)
         if (al->Bo != NULL) {
             ULONG waitFence = MsmBoMaxInFlightFence(al->Bo);
             if (waitFence != 0u) {
-                (void)HwWaitFenceEx(waitFence, 200u, FALSE);
+                BOOLEAN superseded = FALSE;
+                if (!DispWaitFlipFence(al, (PVOID volatile *)&g_DpFlipAlloc, waitFence, &superseded)) {
+                    if (!superseded) {
+                        g_DpCommittedAddr = addr;
+                        if (dpPendingId != 0) {
+                            InterlockedExchange64(&g_DpMpoCommittedPresentId, dpPendingId);
+                        }
+                    }
+                    KeReleaseMutex(&g_ScanLock, FALSE);
+                    return;
+                }
             }
+        }
+        if (InterlockedCompareExchangePointer((PVOID volatile *)&g_DpFlipAlloc, NULL, NULL) != al) {
+            KeReleaseMutex(&g_ScanLock, FALSE);
+            return;
         }
         if (srcPitch >= 4u) {
             ULONG pitchW = srcPitch / 4u;

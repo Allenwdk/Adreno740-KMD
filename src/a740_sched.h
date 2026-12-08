@@ -155,6 +155,13 @@
 #define A740_DCVS_WAKE_BOOST_OPP_IDX        4u   /* OPP4 = 475 MHz floor */
 #define A740_DCVS_WAKE_BOOST_MS             120u /* 120 ms interactive gesture boost */
 
+/* Exact Linux mainline drivers/gpu/drm/msm hangcheck & cross-ring sync constants */
+#define A740_HANGCHECK_DEFAULT_PERIOD_MS    500u  /* DRM_MSM_HANGCHECK_DEFAULT_PERIOD */
+#define A740_HANGCHECK_PROGRESS_RETRIES     3u    /* DRM_MSM_HANGCHECK_PROGRESS_RETRIES */
+#define A740_CROSS_RING_SYNC_TIMEOUT_MS     2000u /* WDDM TdrDelay / 4x hangcheck_period; non-wedging */
+#define A740_RBBM_INT_0_FAULT_MASK          ((1u << 1) | (1u << 4) | (1u << 9) | (1u << 11) | (1u << 23))
+#define A740_RBBM_STATUS_SHADER_ACTIVE_MASK 0x00E70480u /* TSE|RAS|UCHE|TP|SP|VSC|CCU|RB */
+
 /* Mainline include/soc/qcom/tcs.h BCM_TCS_CMD bitfields */
 #define A740_BCM_TCS_COMMIT_BIT             (1u << 30)
 #define A740_BCM_TCS_VALID_BIT              (1u << 29)
@@ -390,6 +397,17 @@ int      A740DcvsShouldWakeBoost(int gpu_inactive, uint32_t cur_opp_idx,
 uint64_t A740DcvsWakeBoostMinHz(uint64_t base_opp_hz, uint64_t min_floor_hz);
 uint32_t A740DcvsComputeWaitMs(int hw_ready, int hw_wedged, uint32_t active_fstate,
                                int gpu_inactive, uint32_t gpu_cool_state, int wake_boost_pending);
+
+/* Mainline Linux msm_gpu.c hangcheck_handler() + a6xx_gpu.c a6xx_progress():
+ * Returns 1 to grant one extra 500ms hangcheck window (up to A740_HANGCHECK_PROGRESS_RETRIES)
+ * when GPU has zero fault bits and is demonstrably making forward CP or shader progress. */
+int      A740HangcheckShouldExtend(uint32_t prev_done_fence, uint32_t cur_done_fence,
+                                   uint32_t prev_rptr, uint32_t cur_rptr,
+                                   uint64_t prev_ib1_base, uint64_t cur_ib1_base,
+                                   uint32_t prev_ib1_rem, uint32_t cur_ib1_rem,
+                                   uint64_t prev_busy_cycles, uint64_t cur_busy_cycles,
+                                   uint32_t rbbm_status, uint32_t rbbm_int0, uint32_t cp_int,
+                                   uint32_t retries_used);
 
 /* O(1) Munmap hash bucket combiner (power-of-two mask, e.g. 1023) */
 uint32_t A740MapHashBucket(uint64_t proc_key, uint64_t user_va, uint32_t bucket_mask);

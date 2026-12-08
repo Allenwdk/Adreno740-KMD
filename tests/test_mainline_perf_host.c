@@ -637,6 +637,36 @@ static void test_preempt_entry_progress_guard(void) {
     printf("[PASS] test_preempt_entry_progress_guard\n");
 }
 
+static void test_mainline_hangcheck_progress_policy(void) {
+    /* 1. Exact VolumeShaderBM long-draw scenario: rptr/ib1 constant while SP/TP/RB active
+     *    (status=0x00e704e7) and busyCycles advancing -> grant up to 3 progress retries */
+    assert(A740HangcheckShouldExtend(11825u, 11825u, 0xe8du, 0xe8du, 0xb280000ULL, 0xb280000ULL,
+                                     0u, 0u, 100000ULL, 9600000ULL, 0x00e704e7u, 0u, 0u, 0u) == 1);
+    assert(A740HangcheckShouldExtend(11825u, 11825u, 0xe8du, 0xe8du, 0xb280000ULL, 0xb280000ULL,
+                                     0u, 0u, 9600000ULL, 19200000ULL, 0x00e704e7u, 0u, 0u, 2u) == 1);
+    /* Retry cap enforced (retries_used == 3 == DRM_MSM_HANGCHECK_PROGRESS_RETRIES) -> recover */
+    assert(A740HangcheckShouldExtend(11825u, 11825u, 0xe8du, 0xe8du, 0xb280000ULL, 0xb280000ULL,
+                                     0u, 0u, 19200000ULL, 28800000ULL, 0x00e704e7u, 0u, 0u, 3u) == 0);
+
+    /* 2. Linux mainline a6xx_progress() CP progress: rptr / ib1_base / ib1_rem / done_fence */
+    assert(A740HangcheckShouldExtend(100u, 101u, 0x10u, 0x10u, 0x1000ULL, 0x1000ULL, 0u, 0u, 0ULL, 0ULL, 0u, 0u, 0u, 0u) == 1);
+    assert(A740HangcheckShouldExtend(100u, 100u, 0x10u, 0x20u, 0x1000ULL, 0x1000ULL, 0u, 0u, 0ULL, 0ULL, 0u, 0u, 0u, 0u) == 1);
+    assert(A740HangcheckShouldExtend(100u, 100u, 0x10u, 0x10u, 0x1000ULL, 0x2000ULL, 0u, 0u, 0ULL, 0ULL, 0u, 0u, 0u, 0u) == 1);
+    assert(A740HangcheckShouldExtend(100u, 100u, 0x10u, 0x10u, 0x1000ULL, 0x1000ULL, 64u, 32u, 0ULL, 0ULL, 0u, 0u, 0u, 0u) == 1);
+
+    /* 3. Truly hung GPU (no CP progress, busyCycles stalled) -> immediate recovery (0 extra delay) */
+    assert(A740HangcheckShouldExtend(100u, 100u, 0x10u, 0x10u, 0x1000ULL, 0x1000ULL, 0u, 0u, 5000ULL, 5000ULL, 0x00e704e7u, 0u, 0u, 0u) == 0);
+    /* Idle shader status with busyCycles drift -> no extend */
+    assert(A740HangcheckShouldExtend(100u, 100u, 0x10u, 0x10u, 0x1000ULL, 0x1000ULL, 0u, 0u, 5000ULL, 6000ULL, 0u, 0u, 0u, 0u) == 0);
+
+    /* 4. Hardware fault bit set -> NEVER extend, recover immediately even if counters moved */
+    assert(A740HangcheckShouldExtend(100u, 101u, 0x10u, 0x20u, 0x1000ULL, 0x2000ULL, 64u, 32u, 5000ULL, 9000ULL, 0x00e704e7u, (1u << 4), 0u, 0u) == 0);
+    assert(A740HangcheckShouldExtend(100u, 101u, 0x10u, 0x20u, 0x1000ULL, 0x2000ULL, 64u, 32u, 5000ULL, 9000ULL, 0x00e704e7u, 0u, 0x2000u, 0u) == 0);
+
+    assert(A740_CROSS_RING_SYNC_TIMEOUT_MS == 2000u);
+    printf("[PASS] test_mainline_hangcheck_progress_policy\n");
+}
+
 int main(void) {
     test_dcvs_wake_boost_policy();
     test_map_hash_bucket_distribution();
@@ -646,6 +676,7 @@ int main(void) {
     test_gmu_bw_tbl_vote_x_and_acd();
     test_dpu9_sspp_unpack_pattern();
     test_preempt_entry_progress_guard();
-    printf("ALL 8 mainline_perf + LLCC + GMU BW/ACD + SSPP + PREEMPT HOST SUITES PASSED!\n");
+    test_mainline_hangcheck_progress_policy();
+    printf("ALL 9 mainline_perf + LLCC + GMU BW/ACD + SSPP + PREEMPT + HANGCHECK HOST SUITES PASSED!\n");
     return 0;
 }

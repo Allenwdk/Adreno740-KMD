@@ -2518,11 +2518,13 @@ static NTSTATUS Submit(struct drm_msm_gem_submit *A, PVOID Owner)
         g_LastSubmitOwner = NULL;
     }
 
-    /* Phase 1.5 (OUTSIDE g_BoLock & g_HwLock): mainline drm_sched cross-ring BO dependency sync.
+    /* Phase 1.5 (OUTSIDE g_BoLock & g_HwLock): mainline Linux drm_sched cross-ring BO dependency sync.
      * Wait on any shared BO's in-flight fence from another hardware ring BEFORE submitting to
-     * targetRing, preventing both cross-ring tearing and GPU-side priority-inversion deadlocks. */
+     * targetRing, preventing both cross-ring tearing and GPU-side priority-inversion deadlocks.
+     * Matching Linux msm_gem_submit.c + drm_sched: a cross-ring dependency waiter NEVER wedges/resets
+     * the GPU on timeout; the producer ring's own hangcheck wait (5000ms + a6xx_progress) is authoritative. */
     if (crossRingWaitFence != 0u) {
-        (void)HwWaitFence(crossRingWaitFence, 500u);
+        (void)HwWaitFenceEx(crossRingWaitFence, A740_CROSS_RING_SYNC_TIMEOUT_MS, FALSE);
     }
 
     st = HwSubmitPrioEx(submitPrio, submitAs, ib, dw, ibCtxRestore, n_ib, &fence);
