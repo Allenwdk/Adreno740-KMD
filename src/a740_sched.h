@@ -140,6 +140,8 @@
 
 /* Responsive 120 Hz DCVS tuning constants (shared between hw.c & host unit tests) */
 #define A740_DEVFREQ_POLL_MS                20u
+#define A740_DCVS_COOLDOWN_POLL_MS          500u
+#define A740_DCVS_WAIT_INFINITE             0xFFFFFFFFu
 #define A740_THERMAL_PASSIVE_POLL_MS        100u
 #define A740_GPU_TRIP0_MC                   85000
 #define A740_GPU_TRIP1_MC                   90000
@@ -386,6 +388,8 @@ const char *A740DecodeFaultBlock(uint32_t fsynr1_mid, uint32_t uche_client_pf);
 int      A740DcvsShouldWakeBoost(int gpu_inactive, uint32_t cur_opp_idx,
                                  uint64_t idle_gap_ms, uint32_t poll_ms);
 uint64_t A740DcvsWakeBoostMinHz(uint64_t base_opp_hz, uint64_t min_floor_hz);
+uint32_t A740DcvsComputeWaitMs(int hw_ready, int hw_wedged, uint32_t active_fstate,
+                               int gpu_inactive, uint32_t gpu_cool_state, int wake_boost_pending);
 
 /* O(1) Munmap hash bucket combiner (power-of-two mask, e.g. 1023) */
 uint32_t A740MapHashBucket(uint64_t proc_key, uint64_t user_va, uint32_t bucket_mask);
