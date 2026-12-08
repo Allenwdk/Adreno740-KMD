@@ -3,6 +3,7 @@
  *         with Per-Process 39-bit GpuMmu Virtual Address Isolation & WSL2 GPU-PV Support
  */
 #include "adreno740.h"
+#include "disp_mpo.h"
 
 /* Official WDK 10.0.26100 structs from d3dkmdt.h (DXGK_NODE_PERFDATA, DXGK_ADAPTER_PERFDATA,
  * DXGK_ADAPTER_PERFDATACAPS, DXGK_GPUVERSION) — zero hand-packed layout mismatches! */
@@ -416,10 +417,12 @@ static NTSTATUS QueryAdapterInfoInner(const A740_ADAPTER *A, const DXGKARG_QUERY
         c->SupportDirectFlip = TRUE;
         c->SupportMultiPlaneOverlay = TRUE;
         c->SupportMultiPlaneOverlayImmediateFlip = TRUE;
+        c->MaxOverlayPlanes = DPU9_MPO_MAX_PLANES;
         c->GpuEngineTopology.NbAsymetricProcessingNodes = A740_NUM_NODES;
         c->GammaRampCaps.Gamma_Rgb256x3x16 = 1;
         c->FlipCaps.FlipOnVSyncMmIo = 1;
         c->FlipCaps.FlipImmediateMmIo = 1;
+        c->FlipCaps.FlipIndependent = 1;
         c->MaxQueuedFlipOnVSync = 1;
         c->MaxQueuedMultiPlaneOverlayFlipVSync = 1;
         c->MemoryManagementCaps.DedicatedPagingEngine = 0; /* MUST be 0 on WDDM 2.0+ or dxgkrnl rejects user CreateContextVirtual on Copy/Paging node! */
