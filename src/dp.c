@@ -1344,8 +1344,10 @@ static VOID DpProcessAltModeEvent(const A740_DP_ALTMODE_EVENT *ev)
         int dpcdRc = a740_dp_dpcd_read(&io, DPCD_LANE0_1_STATUS, lstat, 6U);
         if (dpcdRc != 0 || !a740_dp_check_eq_done(lstat, g_DpState.active_lanes)) {
             uint8_t maxPinLanes = (g_DpState.pin_assign == A740_DP_PIN_C_4LANE) ? 4U : 2U;
-            LogPrint("dp: %s -> link lost (rc=%d), quiescing INTF_0 & retraining...\n",
-                     ev->hpd_irq ? "short HPD IRQ" : "re-assert hpd=1", dpcdRc);
+            LogPrint("dp: %s -> link lost (rc=%d lstat=%02x.%02x.%02x.%02x.%02x.%02x lanes=%u), quiescing INTF_0 & retraining...\n",
+                     ev->hpd_irq ? "short HPD IRQ" : "re-assert hpd=1", dpcdRc,
+                     lstat[0], lstat[1], lstat[2], lstat[3], lstat[4], lstat[5],
+                     g_DpState.active_lanes);
             DpKernelIoClose(&kctx);
             KeReleaseMutex(&g_DpLock, FALSE);
 
@@ -1353,7 +1355,21 @@ static VOID DpProcessAltModeEvent(const A740_DP_ALTMODE_EVENT *ev)
 
             KeWaitForSingleObject(&g_DpLock, Executive, KernelMode, FALSE, NULL);
             DpKernelIoOpen(&kctx, &io);
-            if (a740_dp_ctrl_train_link(&io, &g_DpState, maxPinLanes) == 0) {
+            /* Stop DISP_CC link/pixel clocks and reset DP controller+PHY before
+             * reprogramming QMP DP PLL so short-HPD retrain succeeds reliably. */
+            a740_dispcc_disable_dp_clks(&io, 0U);
+            g_DpState.stream_active = 0U;
+            g_DpState.audio_enabled = 0U;
+            a740_dp_ctrl_reset(&io);
+            a740_dp_ctrl_phy_reset(&io);
+            DpEnsureQmpGccClocks(&kctx);
+            (void)a740_qmp_dp_com_init(&io, g_DpState.orientation, g_DpState.pin_assign);
+            a740_qmp_v4_dp_aux_init(&io);
+            a740_dp_aux_init_hw(&io);
+            int rtRc = a740_dp_ctrl_train_link(&io, &g_DpState, maxPinLanes);
+            LogPrint("dp: retrain result rc=%d rate=0x%02x lanes=%u\n",
+                     rtRc, g_DpState.active_link_rate, g_DpState.active_lanes);
+            if (rtRc == 0) {
                 uint32_t edidLen = 0U;
                 if (a740_dp_edid_read(&io, g_DpState.edid, sizeof(g_DpState.edid), &edidLen) == 0 &&
                     edidLen >= 128U) {
@@ -1435,13 +1451,19 @@ static VOID DpProcessAltModeEvent(const A740_DP_ALTMODE_EVENT *ev)
                     maxPinLanes = 2U;
                     triedCoex2Lane = TRUE;
                     g_DpState.pin_assign = effPin;
-                    LogPrint("dp: USB device active on DWC3 -> using Pin D (2-lane DP + USB3) to keep QMP 125MHz pipe_clk alive\n");
+                    LogPrint("dp: USB device active on DWC3 -> using QMP Pin D (2-lane DP + 125MHz pipe_clk) with PS5169 Pin %u\n",
+                             (ULONG)pin);
                 }
 
-                /* Route SBU AUX (FSA4480) & SS lanes (PS5169) */
+                /* Route SBU AUX (FSA4480) & SS lanes (PS5169):
+                 * Program PS5169 with the PD-negotiated `pin` (e.g. Pin C -> 0xA0/0xB0) rather than
+                 * forcing 0xE0/0xF0 when the sink negotiated Pin C (4-lane DP), so QMP USB3 RX is
+                 * isolated from the sink's DP Lane 2/3 termination (which otherwise traps PORTSC1
+                 * in SS.Inactive -> Warm Port Reset storms -> VID_0000&PID_0007 -> USB hub hang).
+                 * DP Lane 0/1 routing on TX2/RX2 is identical in 0xA0/0xB0 and 0xE0/0xF0. */
                 (VOID)DpConfigureFsa4480(orient, effPin);
                 DpEnsurePs5169Init(&io);
-                if (a740_ps5169_configure(&io, orient, effPin, 1U) != 0) {
+                if (a740_ps5169_configure(&io, orient, pin, 1U) != 0) {
                     LogPrint("dp: WARNING PS5169 I2C write failed (continuing)\n");
                 }
 
