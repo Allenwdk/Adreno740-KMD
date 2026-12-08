@@ -635,13 +635,30 @@ static ULONG Pm4Type7(ULONG op, ULONG cnt)
            ((op & 0x7Fu) << 16) | (Pm4Parity(op) << 23);
 }
 
-/* SCM call with EBUSY/interrupted retry */
+/* SCM call with EBUSY/interrupted retry and optional registry FID skip list */
+static ULONG g_SmcSkipFid1 = 0u;
+static ULONG g_SmcSkipFid2 = 0u;
+
+VOID HwSetSmcSkip(ULONG Fid1, ULONG Fid2)
+{
+    g_SmcSkipFid1 = Fid1;
+    g_SmcSkipFid2 = Fid2;
+}
+
 static BOOLEAN ScmCall64(ULONGLONG fid, ULONGLONG arginfo,
                          ULONGLONG a0, ULONGLONG a1, ULONGLONG a2, ULONGLONG a3,
                          PULONGLONG r0Out, PULONGLONG r1Out)
 {
     ULONGLONG regs[8];
     ULONG busy = 0;
+
+    if ((g_SmcSkipFid1 != 0u && fid == (ULONGLONG)g_SmcSkipFid1) ||
+        (g_SmcSkipFid2 != 0u && fid == (ULONGLONG)g_SmcSkipFid2)) {
+        LogPrint("hw: SCM skip fid=0x%llx\n", fid);
+        if (r0Out) *r0Out = fid;
+        if (r1Out) *r1Out = 0ULL;
+        return TRUE;
+    }
 
     regs[0] = fid; regs[1] = arginfo; regs[2] = a0; regs[3] = a1;
     regs[4] = a2;  regs[5] = a3;      regs[6] = 0;  regs[7] = 0;
@@ -2590,7 +2607,14 @@ static BOOLEAN ProgramA740AndStartCpLocked(PUCHAR fwBuf)
         (void)ScmCall64(0x42000C1BULL, 4ULL, 0xFFFF0000ULL, 0xFFFFFFFFULL,
                         0xFFFFFFFFULL, 0xFFFFFFFFULL, &r0, &r1);
         LogPrint("hw: CP_SMMU_APERTURE(CB0) r0=%llx r1=%llx\n", r0, r1);
-        if (r0 != 0 || r1 != 0) return FALSE;
+        if ((r0 != 0 || r1 != 0) &&
+            r0 != 0x42000C1BULL &&
+            r0 != (ULONGLONG)(LONGLONG)-1) {
+            return FALSE;
+        }
+        if (r0 != 0 || r1 != 0) {
+            LogPrint("hw: CP_SMMU_APERTURE unsupported - continuing\n");
+        }
     }
 
     if (KgslR32(0xF400u) != 0u) {
