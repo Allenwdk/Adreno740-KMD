@@ -6887,6 +6887,68 @@ static VOID DispMpoCommitPlanLocked(
     }
 }
 
+/* Return the exact DPU9 CTL_FLUSH bitmask that a740_mpo_commit_plan() will write
+ * when transitioning from Prev to Plan (0 if no hardware registers change). */
+static ULONG DispMpoComputeWriteFlushMask(
+    const A740_MPO_FRAME_PLAN *Plan,
+    const A740_MPO_FRAME_PLAN *Prev
+)
+{
+    if (Plan == NULL || !Plan->valid) {
+        return 0u;
+    }
+    if (Prev != NULL && Prev->valid &&
+        Plan->panel_w == Prev->panel_w && Plan->panel_h == Prev->panel_h &&
+        Plan->stage_count == Prev->stage_count && Plan->pipe_count == Prev->pipe_count &&
+        Plan->lm_color3_mask == Prev->lm_color3_mask &&
+        Plan->fetch_pipe_active == Prev->fetch_pipe_active) {
+        BOOLEAN sameTopo = TRUE;
+        for (ULONG i = 0u; i < 5u && sameTopo; i++) {
+            if (Plan->ctl_layer[i] != Prev->ctl_layer[i]) sameTopo = FALSE;
+        }
+        for (ULONG s = 0u; s < DPU9_MPO_MAX_PLANES && sameTopo; s++) {
+            if (Plan->stage_blend_op[s] != Prev->stage_blend_op[s] ||
+                Plan->stage_const_alpha[s] != Prev->stage_const_alpha[s]) {
+                sameTopo = FALSE;
+            }
+        }
+        for (ULONG p = 0u; p < Plan->pipe_count && sameTopo; p++) {
+            const A740_MPO_HW_PIPE *pa = &Plan->pipes[p];
+            const A740_MPO_HW_PIPE *pb = &Prev->pipes[p];
+            if (pa->pipe_id != pb->pipe_id || pa->stage_idx != pb->stage_idx ||
+                pa->is_yuv != pb->is_yuv || pa->alpha_en != pb->alpha_en ||
+                pa->scaler_en != pb->scaler_en || pa->csc_mode != pb->csc_mode ||
+                pa->src_x != pb->src_x || pa->src_y != pb->src_y ||
+                pa->src_w != pb->src_w || pa->src_h != pb->src_h ||
+                pa->out_x != pb->out_x || pa->out_y != pb->out_y ||
+                pa->out_w != pb->out_w || pa->out_h != pb->out_h ||
+                pa->src_format != pb->src_format || pa->src_unpack != pb->src_unpack ||
+                pa->qseed_op_mode != pb->qseed_op_mode ||
+                pa->phase_step_yh != pb->phase_step_yh || pa->phase_step_yv != pb->phase_step_yv) {
+                sameTopo = FALSE;
+            }
+        }
+        if (sameTopo) {
+            ULONG fm = 0u;
+            for (ULONG p = 0u; p < Plan->pipe_count; p++) {
+                const A740_MPO_HW_PIPE *np = &Plan->pipes[p];
+                const A740_MPO_HW_PIPE *op = &Prev->pipes[p];
+                if (np->src0_addr != op->src0_addr ||
+                    np->src1_addr != op->src1_addr ||
+                    np->ystride0  != op->ystride0) {
+                    fm |= np->flush_bit;
+                }
+            }
+            return fm;
+        }
+    }
+    {
+        ULONG prevFlush = (Prev != NULL && Prev->valid) ? Prev->sspp_flush_mask : 0u;
+        return Plan->sspp_flush_mask | prevFlush |
+               DPU9_MPO_FLUSH_LM0 | DPU9_MPO_FLUSH_LM1 | DPU9_MPO_FLUSH_CTL;
+    }
+}
+
 /* Lock-free ANY-IRQL (including DIRQL!) immediate multi-plane DPU9 commit / Independent Flip */
 static BOOLEAN DispTryImmediateMpoCommit(LONG SnapSeq)
 {
@@ -6943,6 +7005,19 @@ static BOOLEAN DispTryImmediateMpoCommit(LONG SnapSeq)
     /* Non-blocking atomic try-lock: safe at DIRQL */
     if (InterlockedCompareExchange(&g_DirectFlipBusy, 1, 0) != 0) {
         return FALSE;
+    }
+    {
+        ULONG needMask = DispMpoComputeWriteFlushMask(&plan, &g_ActiveMpoPlan);
+        if (needMask != 0u && g_IntfTimingValid) {
+            ULONG curFlush = MmioR32(g_MdpVa, g_ActiveCtlOff + DPU_CTL_FLUSH);
+            ULONG curLine  = MmioR32(g_MdpVa, DPU_INTF1_OFFSET + DPU_INTF_LINE_COUNT_REG);
+            /* Never overwrite an unlatched CTL_FLUSH bit or race SM8550 DPU9's pre-VBlank PROG_FETCH window */
+            if ((curFlush & needMask) != 0u ||
+                (g_IntfVtotal > 200u && curLine >= (g_IntfVtotal - 160u))) {
+                InterlockedExchange(&g_DirectFlipBusy, 0);
+                return FALSE;
+            }
+        }
     }
     DispMpoCommitPlanLocked(&plan, g_MpoLayers, (BOOLEAN)(KeGetCurrentIrql() == PASSIVE_LEVEL));
     InterlockedExchange(&g_MpoLastCommittedSeq, SnapSeq);
@@ -7036,14 +7111,40 @@ static BOOLEAN DispCommitMpoSnapshotPassive(VOID)
         return FALSE;
     }
 
-    while (InterlockedCompareExchange(&g_DirectFlipBusy, 1, 0) != 0) {
-        KeStallExecutionProcessor(1u);
-    }
-    if (InterlockedCompareExchange(&g_MpoLayerSeq, 0, 0) != snapSeq ||
-        (snapSeq != 0 && InterlockedCompareExchange(&g_MpoLastCommittedSeq, 0, 0) == snapSeq)) {
-        /* A newer DIRQL flip arrived or already committed this exact snapshot; never overwrite! */
+    /* 3. Wait for any unlatched DPU9 CTL_FLUSH on target pipes to latch AND stay clear of
+     *    SM8550 DPU9's pre-VBlank PROG_FETCH deadline (last 160 scanlines ~0.6 ms) so we
+     *    never overwrite an armed SSPP mid-flush or miss a VBlank latch! */
+    for (ULONG waitIter = 0u; waitIter < 80u; waitIter++) {
+        while (InterlockedCompareExchange(&g_DirectFlipBusy, 1, 0) != 0) {
+            KeStallExecutionProcessor(1u);
+        }
+        if (InterlockedCompareExchange(&g_MpoLayerSeq, 0, 0) != snapSeq ||
+            (snapSeq != 0 && InterlockedCompareExchange(&g_MpoLastCommittedSeq, 0, 0) == snapSeq)) {
+            /* A newer DIRQL flip arrived or already committed this exact snapshot; never overwrite! */
+            InterlockedExchange(&g_DirectFlipBusy, 0);
+            return TRUE;
+        }
+        ULONG needMask = DispMpoComputeWriteFlushMask(&plan, &g_ActiveMpoPlan);
+        BOOLEAN busyFlush = FALSE;
+        if (needMask != 0u && g_IntfTimingValid &&
+            InterlockedCompareExchange(&g_DisplayBlank, 0, 0) == 0 &&
+            IsG116GateOpenQuiet(g_DispCcVa)) {
+            ULONG curFlush = MmioR32(g_MdpVa, g_ActiveCtlOff + DPU_CTL_FLUSH);
+            ULONG curLine  = MmioR32(g_MdpVa, DPU_INTF1_OFFSET + DPU_INTF_LINE_COUNT_REG);
+            if ((curFlush & needMask) != 0u ||
+                (g_IntfVtotal > 200u && curLine >= (g_IntfVtotal - 160u))) {
+                busyFlush = TRUE;
+            }
+        }
+        if (!busyFlush || waitIter + 1u == 80u) {
+            break; /* Keep g_DirectFlipBusy held and commit atomically below */
+        }
         InterlockedExchange(&g_DirectFlipBusy, 0);
-        return TRUE;
+        {
+            LARGE_INTEGER sl;
+            sl.QuadPart = -2500LL; /* 250 us */
+            KeDelayExecutionThread(KernelMode, FALSE, &sl);
+        }
     }
     BOOLEAN firstHwCommit = (BOOLEAN)(g_MpoHwCommitCount == 0u && g_DirectFlipCount == 0u);
     DispMpoCommitPlanLocked(&plan, snap, TRUE);

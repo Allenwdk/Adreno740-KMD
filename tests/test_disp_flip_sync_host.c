@@ -12,14 +12,23 @@ static void test_dpu_latch_confirmation(void) {
     /* Real VBlank occurred: CTL_FLUSH self-cleared by hardware -> LATCHED */
     assert(a740_dpu_is_flip_latched(0u, mask, 100u, 100u, 1) == 1);
 
-    /* Real VBlank occurred: INTF_1 frame counter incremented even if another bit in CTL_FLUSH set -> LATCHED */
-    assert(a740_dpu_is_flip_latched(mask, mask, 101u, 100u, 1) == 1);
+    /* Unrelated plane bits still set in CTL_FLUSH, our layer bits cleared -> LATCHED */
+    assert(a740_dpu_is_flip_latched(0x1800u, mask, 101u, 100u, 1) == 1);
 
-    /* 32-bit wraparound of frame counter -> LATCHED */
-    assert(a740_dpu_is_flip_latched(mask, mask, 0u, 0xFFFFFFFFu, 1) == 1);
+    /* SM8550 DPU9 PROG_FETCH deadline miss: INTF_1 frame counter incremented (100->101)
+     * BUT our CTL_FLUSH bits (0x3) are STILL armed -> hardware is STILL scanning the old
+     * front buffer for frame 101 -> MUST return 0 (NOT latched!) */
+    assert(a740_dpu_is_flip_latched(mask, mask, 101u, 100u, 1) == 0);
+    assert(a740_dpu_is_flip_latched(mask, mask, 101u, 100u, 2) == 0);
+    assert(a740_dpu_is_flip_latched(mask, mask, 101u, 100u, 3) == 0);
 
-    /* Safety timeout after 2 VSync ticks (e.g., blanked display) -> LATCHED */
-    assert(a740_dpu_is_flip_latched(mask, mask, 100u, 100u, 2) == 1);
+    /* Without flush mask (active_flush_mask == 0), fall back to frame counter (including wraparound) */
+    assert(a740_dpu_is_flip_latched(0u, 0u, 100u, 100u, 1) == 0);
+    assert(a740_dpu_is_flip_latched(0u, 0u, 101u, 100u, 1) == 1);
+    assert(a740_dpu_is_flip_latched(0u, 0u, 0u, 0xFFFFFFFFu, 1) == 1);
+
+    /* Safety timeout after 4 VSync ticks (~33ms at 120Hz, e.g. blanked display) -> LATCHED */
+    assert(a740_dpu_is_flip_latched(mask, mask, 100u, 100u, 4) == 1);
 
     printf("[PASS] test_dpu_latch_confirmation\n");
 }

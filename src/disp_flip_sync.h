@@ -16,9 +16,16 @@
  * guaranteed no longer read by MDP9 DMA and can safely be released to DWM).
  *
  * Returns 1 if latched:
- *   - Hardware cleared the active CTL_FLUSH bits at VBlank, OR
- *   - INTF_1 hardware frame counter advanced past the frame when CTL_FLUSH was written, OR
- *   - Safety fallback: >= 2 VSync periods have elapsed (prevents DWM stall when blanked).
+ *   - When active_flush_mask != 0: ONLY when hardware cleared those CTL_FLUSH
+ *     bits to 0! On SM8550 DPU 9.0 Video-Mode DSI, a flush written past the
+ *     pre-VBlank PROG_FETCH deadline leaves CTL_FLUSH non-zero across the next
+ *     INTF_1 frame counter increment while DPU9 keeps scanning the old front
+ *     buffer for that entire frame — cur_frame_cnt != flip_frame_cnt MUST NOT
+ *     override a non-zero CTL_FLUSH or DWM/apps will overwrite the live front
+ *     buffer mid-scanout!
+ *   - When active_flush_mask == 0: fall back to INTF frame counter advance.
+ *   - Safety fallback: >= 4 VSync periods elapsed (~33 ms at 120 Hz, prevents
+ *     DWM stall if display is clock-gated/blanked mid-flip).
  */
 static inline int a740_dpu_is_flip_latched(
     uint32_t ctl_flush_reg,
@@ -27,11 +34,11 @@ static inline int a740_dpu_is_flip_latched(
     uint32_t flip_frame_cnt,
     int32_t  pending_ticks
 ) {
-    if (pending_ticks >= 2) {
+    if (pending_ticks >= 4) {
         return 1;
     }
-    if (active_flush_mask != 0u && (ctl_flush_reg & active_flush_mask) == 0u) {
-        return 1;
+    if (active_flush_mask != 0u) {
+        return ((ctl_flush_reg & active_flush_mask) == 0u) ? 1 : 0;
     }
     if (cur_frame_cnt != flip_frame_cnt) {
         return 1;
