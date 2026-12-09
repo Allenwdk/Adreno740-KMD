@@ -1270,9 +1270,11 @@ static BOOLEAN DpDetectUsbDeviceAttached(DP_KERNEL_IO_CTX *k)
     MmUnmapIoSpace((PVOID)dwc3, 0x10000u);
 
     p1Pls = (p1 >> 5) & 0xFu;
-    /* Treat CCS=1 on USB2/USB3 OR active USB3 link training/recovery (not RxDetect=5 / Disabled=4) as attached */
+    /* Treat real USB2/USB3 connection (CCS=1) or active USB3 link (U0..U3) as attached.
+     * Do NOT treat empty port Polling (PLS=7) or Inactive (PLS=6) with CCS=0 as attached,
+     * otherwise pure Pin C 4K60 DP cables falsely downgrade to 2-lane 4K30! */
     if (snps != 0u && snps != 0xFFFFFFFFu &&
-        ((p0 & 1u) != 0u || (p1 & 1u) != 0u || (p1Pls != 5u && p1Pls != 4u))) {
+        ((p0 & 1u) != 0u || (p1 & 1u) != 0u || p1Pls <= 3u)) {
         attached = TRUE;
     }
     LogPrint("dp: DWC3 USB check mstr=%08x snps=%08x cmd=%08x p0=%08x p1=%08x(pls=%u) attached=%u\n",
@@ -1476,13 +1478,16 @@ static VOID DpProcessAltModeEvent(const A740_DP_ALTMODE_EVENT *ev)
 
                 int rc = a740_dp_ctrl_train_link(&io, &g_DpState, maxPinLanes);
                 if (rc != 0 && triedCoex2Lane) {
-                    LogPrint("dp: Pin D 2-lane coexistence training failed (rc=%d) -> falling back to Pin C 4-lane DP\n", rc);
-                    effPin = A740_DP_PIN_C_4LANE;
-                    maxPinLanes = 4U;
-                    g_DpState.pin_assign = effPin;
+                    /* When a USB hub/device is active on DWC3, NEVER switch QMP to Pin C DP-only
+                     * (0x02 kills the 125 MHz USB3 pipe_clk and freezes DWC3 keyboard/mouse!).
+                     * Retry Pin D 2-lane once after clean DP controller+PHY reset instead. */
+                    LogPrint("dp: Pin D 2-lane coexistence training failed (rc=%d stage=%u sub=%d lstat=%02x.%02x.%02x) -> retrying Pin D (preserving USB pipe_clk)\n",
+                             rc, (ULONG)g_DpState.last_train_stage, (LONG)g_DpState.last_train_sub_rc,
+                             g_DpState.last_lstat[0], g_DpState.last_lstat[1], g_DpState.last_lstat[2]);
+                    a740_dispcc_disable_dp_clks(&io, 0U);
                     a740_dp_ctrl_reset(&io);
                     a740_dp_ctrl_phy_reset(&io);
-                    (void)a740_ps5169_configure(&io, orient, effPin, 1U);
+                    (void)a740_ps5169_configure(&io, orient, pin, 1U);
                     (void)a740_qmp_dp_com_init(&io, orient, effPin);
                     a740_qmp_v4_dp_aux_init(&io);
                     a740_dp_aux_init_hw(&io);
@@ -1530,8 +1535,11 @@ static VOID DpProcessAltModeEvent(const A740_DP_ALTMODE_EVENT *ev)
                     (VOID)DpKernelI2cRead(&kctx, SHENG_PS5169_I2C_ADDR, 0x40U, &p40);
                     (VOID)DpKernelI2cRead(&kctx, SHENG_PS5169_I2C_ADDR, 0xA0U, &pa0);
                     (VOID)DpKernelI2cRead(&kctx, SHENG_PS5169_I2C_ADDR, 0xA1U, &pa1);
-                    LogPrint("dp: link training failed rc=%d ver=%08x intr=%08x auxCtrl=%08x auxSt=%08x auxPhyInt=%08x\n",
-                             rc, g_DpState.dp_hw_version,
+                    LogPrint("dp: link training failed rc=%d stage=%u sub=%d lstat=%02x.%02x.%02x.%02x.%02x.%02x ver=%08x intr=%08x auxCtrl=%08x auxSt=%08x auxPhyInt=%08x\n",
+                             rc, (ULONG)g_DpState.last_train_stage, (LONG)g_DpState.last_train_sub_rc,
+                             g_DpState.last_lstat[0], g_DpState.last_lstat[1], g_DpState.last_lstat[2],
+                             g_DpState.last_lstat[3], g_DpState.last_lstat[4], g_DpState.last_lstat[5],
+                             g_DpState.dp_hw_version,
                              DpKernelRd32(&kctx, A740_DP_MMIO_DP, DP_REG_INTR_STATUS),
                              DpKernelRd32(&kctx, A740_DP_MMIO_DP, SM8550_DP_AUX_OFFSET + DP_AUX_CTRL),
                              DpKernelRd32(&kctx, A740_DP_MMIO_DP, SM8550_DP_AUX_OFFSET + DP_AUX_STATUS),
@@ -1545,6 +1553,11 @@ static VOID DpProcessAltModeEvent(const A740_DP_ALTMODE_EVENT *ev)
                              DpKernelRd32(&kctx, A740_DP_MMIO_QMP, QMP_V3_DP_PHY_BASE + QSERDES_V6_DP_PHY_STATUS),
                              p40, pa0, pa1,
                              g_DpState.dpcd_raw[0], g_DpState.dpcd_raw[1], g_DpState.dpcd_raw[2]);
+                    /* Always restore QMP USB3_MODE (125MHz pipe_clk) + PS5169/FSA4480 USB-only on failure
+                     * so a failed DP link never leaves DWC3 USB hub/keyboard/mouse frozen! */
+                    a740_dp_ctrl_teardown(&io, &g_DpState);
+                    (VOID)DpConfigureFsa4480(orient, A740_DP_PIN_NONE);
+                    LogPrint("dp: training failed -> restored PS5169+FSA4480+QMP to USB-only\n");
                     if (wasConnected) {
                         notifyHpd = TRUE;
                         notifyState = FALSE;
