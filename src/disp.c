@@ -402,6 +402,27 @@ static VOID DispMpoMakeHwIo(A740_MPO_HW_IO *io)
     io->wr32 = DispMpoMmioWr32;
 }
 
+/* Must be called with g_DirectFlipBusy held.
+ * Returns TRUE if g_ActiveMpoPlan differs from plain 2-pipe linear RGB VIG0+VIG1 scanout. */
+static BOOLEAN DispMpoNeedsSinglePlaneReconfig(VOID)
+{
+    if (!g_ActiveMpoPlan.valid) {
+        return FALSE;
+    }
+    if (g_ActiveMpoPlan.stage_count > 1u ||
+        g_ActiveMpoPlan.fetch_pipe_active != ((1u << 16) | (1u << 17)) ||
+        g_ActiveMpoPlan.pipe_count != 2u) {
+        return TRUE;
+    }
+    if (g_ActiveMpoPlan.pipes[0].pipe_id != A740_PIPE_VIG0 ||
+        g_ActiveMpoPlan.pipes[1].pipe_id != A740_PIPE_VIG1 ||
+        g_ActiveMpoPlan.pipes[0].is_yuv || g_ActiveMpoPlan.pipes[1].is_yuv ||
+        g_ActiveMpoPlan.pipes[0].scaler_en || g_ActiveMpoPlan.pipes[1].scaler_en) {
+        return TRUE;
+    }
+    return FALSE;
+}
+
 /* Must be called with g_DirectFlipBusy held (or at HIGH_LEVEL in BugCheck).
  * Atomically restores Target 0 to single-plane full-screen VIG0+VIG1 and unstages DMA0..5. */
 static VOID DispMpoRestoreSinglePlaneLocked(ULONG FbPa, ULONG Pitch, ULONG Format)
@@ -411,10 +432,7 @@ static VOID DispMpoRestoreSinglePlaneLocked(ULONG FbPa, ULONG Pitch, ULONG Forma
     if (g_MdpVa == NULL) {
         return;
     }
-    if (g_ActiveMpoPlan.valid &&
-        (g_ActiveMpoPlan.stage_count > 1u ||
-         g_ActiveMpoPlan.fetch_pipe_active != ((1u << 16) | (1u << 17)) ||
-         g_ActiveMpoPlan.pipe_count != 2u)) {
+    if (DispMpoNeedsSinglePlaneReconfig()) {
         A740_MPO_FRAME_PLAN spPlan;
         A740_MPO_HW_IO io;
         DispMpoMakeHwIo(&io);
@@ -422,16 +440,15 @@ static VOID DispMpoRestoreSinglePlaneLocked(ULONG FbPa, ULONG Pitch, ULONG Forma
                                          g_RightUsesSrcXy ? 1u : 0u, &spPlan);
         a740_mpo_commit_plan(&io, &spPlan, &g_ActiveMpoPlan, g_OrigLm0Op, g_OrigLm1Op, NULL);
         g_ActiveMpoPlan = spPlan;
-        g_CurLeftUnpack = mdp_sspp_unpack_for_format(Format, g_OrigLeftUnpack);
-        g_CurRightUnpack = mdp_sspp_unpack_for_format(Format, g_OrigRightUnpack);
+        g_CurLeftUnpack = spPlan.pipes[0].src_unpack;
+        g_CurRightUnpack = spPlan.pipes[1].src_unpack;
         return;
     }
     {
         ULONG rightPa = g_RightUsesSrcXy ? FbPa : (FbPa + mdp_compute_dual_dsi_right_offset(panelW, 4u));
         ULONG wantLeftUnpack = mdp_sspp_unpack_for_format(Format, g_OrigLeftUnpack);
         ULONG wantRightUnpack = mdp_sspp_unpack_for_format(Format, g_OrigRightUnpack);
-        if (g_OrigUnpackValid &&
-            (g_CurLeftUnpack != wantLeftUnpack || g_CurRightUnpack != wantRightUnpack)) {
+        if (g_CurLeftUnpack != wantLeftUnpack || g_CurRightUnpack != wantRightUnpack) {
             MmioW32(g_MdpVa, g_LeftSsppOff + DPU_SSPP_SRC_UNPACK_PATTERN, wantLeftUnpack);
             MmioW32(g_MdpVa, g_RightSsppOff + DPU_SSPP_SRC_UNPACK_PATTERN, wantRightUnpack);
             g_CurLeftUnpack = wantLeftUnpack;
@@ -3354,10 +3371,7 @@ static BOOLEAN DispTryZeroCopyDirectScanout(A740_ALLOCATION *Al, ULONG SrcPitch,
     while (InterlockedCompareExchange(&g_DirectFlipBusy, 1, 0) != 0) {
         KeStallExecutionProcessor(1u);
     }
-    BOOLEAN mpoWasMulti = (BOOLEAN)(g_ActiveMpoPlan.valid &&
-                                    (g_ActiveMpoPlan.stage_count > 1u ||
-                                     g_ActiveMpoPlan.fetch_pipe_active != ((1u << 16) | (1u << 17)) ||
-                                     g_ActiveMpoPlan.pipe_count != 2u));
+    BOOLEAN mpoWasMulti = DispMpoNeedsSinglePlaneReconfig();
     BOOLEAN fmtChanged = (BOOLEAN)(wantLeftUnpack != g_CurLeftUnpack || wantRightUnpack != g_CurRightUnpack);
     BOOLEAN addrChanged = (BOOLEAN)(basePa != g_LastDirectPa || fmtChanged || mpoWasMulti);
     ULONG frameBefore = (g_IntfTimingValid && g_MdpVa != NULL)
@@ -3381,6 +3395,9 @@ static BOOLEAN DispTryZeroCopyDirectScanout(A740_ALLOCATION *Al, ULONG SrcPitch,
             MmioW32(g_MdpVa, g_RightSsppOff + DPU_SSPP_SRC0_ADDR, (ULONG)rightPa);
             MmioW32(g_MdpVa, g_RightSsppOff + DPU_SSPP_SRC_YSTRIDE0, SrcPitch);
             MmioW32(g_MdpVa, g_ActiveCtlOff + DPU_CTL_FLUSH, g_ActiveFlushMask);
+            /* Invalidate cached MPO3 plan so the next MPO3 commit reprograms SRC_UNPACK/ADDR cleanly
+             * instead of taking fast iFlip with stale BGRA/RGBA unpack state! */
+            RtlZeroMemory(&g_ActiveMpoPlan, sizeof(g_ActiveMpoPlan));
         }
     }
     g_DirectFlipCount++;
@@ -3493,10 +3510,7 @@ static BOOLEAN DispTryImmediateDirectFlip(A740_ALLOCATION *Al, PHYSICAL_ADDRESS 
         return FALSE;
     }
     rightPa = g_RightUsesSrcXy ? basePa : (basePa + (ULONGLONG)mdp_compute_dual_dsi_right_offset(copyW, 4u));
-    BOOLEAN mpoWasMulti = (BOOLEAN)(g_ActiveMpoPlan.valid &&
-                                    (g_ActiveMpoPlan.stage_count > 1u ||
-                                     g_ActiveMpoPlan.fetch_pipe_active != ((1u << 16) | (1u << 17)) ||
-                                     g_ActiveMpoPlan.pipe_count != 2u));
+    BOOLEAN mpoWasMulti = DispMpoNeedsSinglePlaneReconfig();
     BOOLEAN fmtChanged = (BOOLEAN)(wantLeftUnpack != g_CurLeftUnpack || wantRightUnpack != g_CurRightUnpack);
     addrChanged = (BOOLEAN)(basePa != g_LastDirectPa || fmtChanged || mpoWasMulti);
     frameBefore = g_IntfTimingValid
@@ -3520,6 +3534,8 @@ static BOOLEAN DispTryImmediateDirectFlip(A740_ALLOCATION *Al, PHYSICAL_ADDRESS 
             MmioW32(g_MdpVa, g_RightSsppOff + DPU_SSPP_SRC0_ADDR, (ULONG)rightPa);
             MmioW32(g_MdpVa, g_RightSsppOff + DPU_SSPP_SRC_YSTRIDE0, srcPitch);
             MmioW32(g_MdpVa, g_ActiveCtlOff + DPU_CTL_FLUSH, g_ActiveFlushMask);
+            /* Keep cached MPO3 plan strictly coherent with direct VIG0/VIG1 writes */
+            RtlZeroMemory(&g_ActiveMpoPlan, sizeof(g_ActiveMpoPlan));
         }
     }
     g_DirectFlipCount++;
@@ -6922,6 +6938,18 @@ static VOID DispMpoCommitPlanLocked(
                      ? MmioR32(g_MdpVa, DPU_INTF1_OFFSET + DPU_INTF_FRAME_COUNT_REG)
                      : frameBefore;
     g_ActiveMpoPlan = *Plan;
+    {
+        ULONG leftUnpack = 0u, rightUnpack = 0u;
+        for (ULONG p = 0u; p < Plan->pipe_count; p++) {
+            if (Plan->pipes[p].pipe_id == A740_PIPE_VIG0) {
+                leftUnpack = Plan->pipes[p].src_unpack;
+            } else if (Plan->pipes[p].pipe_id == A740_PIPE_VIG1) {
+                rightUnpack = Plan->pipes[p].src_unpack;
+            }
+        }
+        g_CurLeftUnpack  = leftUnpack;
+        g_CurRightUnpack = rightUnpack;
+    }
     if (Plan->pipe_count > 0u) {
         g_LastDirectPa = (ULONGLONG)Plan->pipes[0].src0_addr;
     }
