@@ -1254,6 +1254,8 @@ static NTSTATUS APIENTRY TgGetStandardAllocationDriverData(const HANDLE hAdapter
         d.format = A->pCreateSharedPrimarySurfaceData->Format;
         d.vidpn = A->pCreateSharedPrimarySurfaceData->VidPnSourceId;
         d.flags = TOPAZGPU_ALLOC_F_PRIMARY;
+        d.reserved[2] = A->pCreateSharedPrimarySurfaceData->RefreshRate.Numerator;
+        d.reserved[3] = A->pCreateSharedPrimarySurfaceData->RefreshRate.Denominator;
         break;
     case D3DKMDT_STANDARDALLOCATION_SHADOWSURFACE:
         d.width = A->pCreateShadowSurfaceData->Width;

@@ -150,19 +150,89 @@ static BOOLEAN                  g_RightUsesSrcXy = FALSE;
 static BOOLEAN                  g_IntfTimingValid = FALSE;
 static ULONG                    g_IntfVtotal = 2198u;
 static volatile LONG            g_DisplayBlank = 0;
+static volatile LONG            g_FreezeInFb = 0;
+static volatile LONGLONG        g_ModeSwitchUntilQpc = 0;
+static volatile LONG            g_DfpsHoldLogCnt = 0;
+
+static BOOLEAN DispIsSampledBlack(A740_ALLOCATION *Al)
+{
+    PUCHAR src;
+    ULONG srcPitch, w, h;
+    if (Al == NULL) {
+        return TRUE;
+    }
+    src = AllocPixels(Al);
+    if (src == NULL) {
+        return FALSE; /* cannot inspect -> do not block */
+    }
+    srcPitch = Al->Desc.pitch ? Al->Desc.pitch : g_PostInfo.Pitch;
+    if (srcPitch < 4u) {
+        return FALSE;
+    }
+    w = g_PostInfo.Width;
+    h = g_PostInfo.Height;
+    if (Al->Desc.width != 0 && Al->Desc.width < w) w = Al->Desc.width;
+    if (Al->Desc.height != 0 && Al->Desc.height < h) h = Al->Desc.height;
+    if ((srcPitch / 4u) < w) w = srcPitch / 4u;
+    if ((ULONG)(Al->Size / srcPitch) < h) h = (ULONG)(Al->Size / srcPitch);
+    if (w < 16u || h < 16u) {
+        return FALSE;
+    }
+    for (ULONG iy = 1u; iy <= 4u; iy++) {
+        ULONG y = (h * iy) / 5u;
+        const ULONG *row = (const ULONG *)(src + (SIZE_T)y * srcPitch);
+        for (ULONG ix = 1u; ix <= 4u; ix++) {
+            ULONG x = (w * ix) / 5u;
+            if ((row[x] & 0x00FFFFFFu) != 0u) {
+                return FALSE;
+            }
+        }
+    }
+    return TRUE;
+}
 static volatile LONG            g_MpoActive = 0;
 
-/* Mainline Linux dpu_hw_intf.c verified SM8550 DPU 9.0 INTF register offsets */
+/* Mainline Linux dpu_hw_intf.c & SM8550 DPU 9.0 / DSI 6G v2.7.0 verified register offsets */
 #define DPU_INTF_TIMING_EN          0x000u
 #define DPU_INTF_HSYNC_CTL          0x008u
 #define DPU_INTF_VSYNC_PERIOD_F0    0x00Cu
+#define DPU_INTF_VSYNC_PULSE_W_F0   0x014u
 #define DPU_INTF_UNDERFLOW_COLOR    0x018u
+#define DPU_INTF_DISPLAY_V_START_F0 0x01Cu
+#define DPU_INTF_DISPLAY_V_END_F0   0x024u
 #define DPU_INTF_FRAME_UNDERRUN_CNT 0x03Cu
 #define DPU_INTF_FRAME_LINE_CNT_EN  0x0A8u
 #define DPU_INTF_FRAME_COUNT_REG    0x0ACu
 #define DPU_INTF_LINE_COUNT_REG     0x0B0u
+#define DPU_INTF_PROG_FETCH_START   0x170u
+#define DPU_CTL_INTF_FLUSH          0x110u
 
-static VOID DispHwSetRefreshHz(UINT Hz);
+#define PA_DSI0_BASE                0x0AE94000ULL
+#define PA_DSI1_BASE                0x0AE96000ULL
+#define SZ_DSI_CTRL                 0x400u
+/* SM8550 DSI 6G v2.7.0 (HW_VERSION at 0x000, all other regs shifted +0x4 vs DSIv2) */
+#define DSI6G_CTRL                  0x0004u
+#define DSI6G_STATUS                0x0008u
+#define DSI6G_FIFO_STATUS           0x000Cu
+#define DSI6G_VID_TOTAL             0x002Cu
+#define DSI6G_CMD_DMA_CTRL          0x003Cu
+#define DSI6G_DMA_CMD_LENGTH        0x004Cu
+#define DSI6G_TRIG_CTRL             0x0084u
+#define DSI6G_CMD_DMA_SW_TRIGGER    0x0090u
+#define DSI6G_DMA_SCHEDULE_CTRL     0x0100u
+#define DSI6G_DMA_SCHEDULE_CTRL2    0x0104u
+#define DSI6G_INT_CTRL              0x0110u
+#define DSI6G_TPG_CTRL              0x015Cu
+#define DSI6G_TPG_CMD_DMA_INIT_VAL  0x017Cu
+#define DSI6G_TPG_DMA_FIFO_STATUS   0x01DCu
+#define DSI6G_TIMING_FLUSH          0x01E4u
+#define DSI6G_TIMING_DB_MODE        0x01E8u
+#define DSI6G_TPG_DMA_FIFO_RESET    0x01ECu
+
+static ULONG g_IntfBootHtotal = 752u;
+static ULONG g_IntfBootVtotal = 2198u;
+
+static BOOLEAN DispHwSetRefreshHz(UINT Hz);
 static VOID DispDpScanoutWork(VOID);
 static VOID DispDpPipelineDisable(VOID);
 static BOOLEAN DispDpEnsureStaging(UINT W, UINT H);
@@ -1842,7 +1912,8 @@ static VOID DpVsyncTimerCb(PEX_TIMER Timer, PVOID Ctx)
 
 static LONGLONG DispComputeNextVsyncDelay100ns(LONG Hz, BOOLEAN InitialSnap)
 {
-    LONGLONG basePeriod = (Hz >= 100) ? 83333LL : 166667LL; /* exact 120.000 Hz / 60.000 Hz */
+    /* Exact panel period: 144Hz (htotal=627 -> 143.92Hz = 69480), 120Hz (83333), 60Hz (166667) */
+    LONGLONG basePeriod = (Hz >= 135) ? 69480LL : ((Hz >= 100) ? 83333LL : 166667LL);
 
     if (g_IntfTimingValid && g_MdpVa != NULL && g_DispCcVa != NULL &&
         InterlockedCompareExchange(&g_DisplayBlank, 0, 0) == 0 &&
@@ -1853,10 +1924,10 @@ static LONGLONG DispComputeNextVsyncDelay100ns(LONG Hz, BOOLEAN InitialSnap)
             ULONG curLine = MmioR32(g_MdpVa, DPU_INTF1_OFFSET + DPU_INTF_LINE_COUNT_REG);
             if (curLine < vtotal) {
                 /* Lock software VSync to line 120 inside VBP (hardware VSync edge & CTL_FLUSH
-                 * latch occur at line 0; active scanout starts at line 140). Firing ~0.45 ms
+                 * latch occur at line 0; active scanout starts at line 140). Firing ~0.40-0.45 ms
                  * after line 0 keeps curLine > 0 even under +/-0.35 ms OS timer jitter while
                  * still completing before active scanout, and the continuous signed phase loop
-                 * eliminates the discontinuous vtotal/8 cliff stutter. */
+                 * eliminates the discontinuous vtotal/8 cliff stutter at 60/120/144 Hz. */
                 const ULONG targetLine = 120u;
                 if (InitialSnap) {
                     ULONG linesRem = (curLine < targetLine)
@@ -2135,6 +2206,8 @@ NTSTATUS DispStart(PDXGKRNL_INTERFACE Dxgk)
                     ULONG lcnt = MmioR32(g_MdpVa, DPU_INTF1_OFFSET + DPU_INTF_LINE_COUNT_REG);
                     ULONG fcnt = MmioR32(g_MdpVa, DPU_INTF1_OFFSET + DPU_INTF_FRAME_COUNT_REG);
                     g_IntfVtotal = vtotal;
+                    g_IntfBootHtotal = htotal;
+                    g_IntfBootVtotal = vtotal;
                     g_IntfTimingValid = TRUE;
                     LogPrint("disp: DPU9 INTF1 LIVE en=%u htotal=%u vtotal=%u line=%u frame=%u (PLL active)\n",
                              en, htotal, vtotal, lcnt, fcnt);
@@ -2260,7 +2333,13 @@ NTSTATUS DispStart(PDXGKRNL_INTERFACE Dxgk)
         }
     }
 
-    g_HwPanelHz = 120u;
+    if (g_IntfTimingValid && g_IntfBootHtotal >= 600u && g_IntfBootHtotal <= 660u) {
+        g_HwPanelHz = 144u;
+    } else if (g_IntfTimingValid && g_IntfBootVtotal >= 4250u) {
+        g_HwPanelHz = 60u;
+    } else {
+        g_HwPanelHz = 120u;
+    }
     KeInitializeMutex(&g_MdssIovaLock, 0);
     g_MdssIovaLockInit = TRUE;
     RtlZeroMemory(g_MdssSlots, sizeof(g_MdssSlots));
@@ -3440,6 +3519,7 @@ static BOOLEAN DispTryImmediateDirectFlip(A740_ALLOCATION *Al, PHYSICAL_ADDRESS 
     if (!g_DispStarted || !g_ZeroCopyHwVerified || !g_MdssSmmuActive || g_LutActive ||
         g_MdpVa == NULL || g_DispCcVa == NULL ||
         InterlockedCompareExchange(&g_DisplayBlank, 0, 0) != 0 ||
+        InterlockedCompareExchange(&g_FreezeInFb, 0, 0) != 0 ||
         InterlockedCompareExchange(&g_Tgt0SrcId, 0, 0) < 0 ||
         Al == NULL || Al->Bo == NULL || Al->Bo->Mdl == NULL) {
         return FALSE;
@@ -3629,6 +3709,38 @@ VOID DispScanoutWork(VOID)
     }
 
     KeWaitForSingleObject(&g_ScanLock, Executive, KernelMode, FALSE, NULL);
+    /* During a DFPS refresh-rate switch, Windows/DWM briefly presents 1-2 cleared all-black
+     * swapchain frames across SetVidPnSourceVisibility(0->1) cycles (both legacy and MPO3).
+     * Stay frozen on the live desktop snapshot in g_FbVa until the first real non-black frame
+     * arrives (or 500 ms cap), while acknowledging PresentId so dxgkrnl never stalls. */
+    if (InterlockedCompareExchange(&g_FreezeInFb, 0, 0) != 0) {
+        A740_ALLOCATION *fAl = g_FlipAlloc;
+        PHYSICAL_ADDRESS fAddr = g_FlipAddr;
+        ULONGLONG fPid = (ULONGLONG)InterlockedCompareExchange64(&g_MpoPendingPresentId, 0, 0);
+        LARGE_INTEGER nowQpc = KeQueryPerformanceCounter(NULL);
+        LONGLONG untilQpc = InterlockedCompareExchange64(&g_ModeSwitchUntilQpc, 0, 0);
+        if (fAl != NULL && fAl->Bo != NULL) {
+            ULONG waitFence = MsmBoMaxInFlightFence(fAl->Bo);
+            if (waitFence != 0u) {
+                (void)HwWaitFenceEx(waitFence, 30u, FALSE);
+            }
+        }
+        if (untilQpc != 0 && nowQpc.QuadPart < untilQpc && DispIsSampledBlack(fAl)) {
+            if (InterlockedIncrement(&g_DfpsHoldLogCnt) <= 6) {
+                LogPrint("disp: DFPS hold-black-flip id=%llu (staying frozen in g_FbVa)\n", fPid);
+            }
+            if (fAl != NULL || fPid != 0ULL) {
+                DispRecordCommittedFlip(fAddr, fPid, FALSE, 0u, 0u, FALSE);
+            }
+            if (InterlockedCompareExchange(&g_MpoActive, 0, 0) != 0) {
+                DispMpoSyncTouchedLayers(FALSE, 0u, 0u, 0u, FALSE);
+            }
+            KeReleaseMutex(&g_ScanLock, FALSE);
+            return;
+        }
+        InterlockedExchange(&g_FreezeInFb, 0);
+        LogPrint("disp: DFPS unfreeze id=%llu (non-black or window ended)\n", fPid);
+    }
     /* Try full hardware SM8550 DPU 9.0 Multi-Plane Overlay commit when MPO3 is active! */
     if (InterlockedCompareExchange(&g_MpoActive, 0, 0) != 0 &&
         DispCommitMpoSnapshotPassive()) {
@@ -4961,6 +5073,7 @@ NTSTATUS DispSetPowerState(ULONG Uid, DEVICE_POWER_STATE Ps)
     if (Uid == 0u || Uid == DISPLAY_ADAPTER_HW_ID) {
         if (Ps != PowerDeviceD0) {
             InterlockedExchange(&g_DisplayBlank, 1);
+            InterlockedExchange(&g_FreezeInFb, 0);
             InterlockedExchange(&g_TargetDbv, 0);
             if (KeGetCurrentIrql() == PASSIVE_LEVEL) {
                 (VOID)DispHwSetDbv(0u);
@@ -5031,6 +5144,12 @@ NTSTATUS DispSetPowerState(ULONG Uid, DEVICE_POWER_STATE Ps)
     return STATUS_SUCCESS;
 }
 
+UINT DispGetTargetHz(VOID)
+{
+    LONG hz = InterlockedCompareExchange(&g_TargetHz, 0, 0);
+    return (hz >= 30 && hz <= 240) ? (UINT)hz : 120u;
+}
+
 UINT DispGetSourceRefreshHz(UINT SrcId)
 {
     LONG t0 = InterlockedCompareExchange(&g_Tgt0SrcId, 0, 0);
@@ -5039,7 +5158,7 @@ UINT DispGetSourceRefreshHz(UINT SrcId)
         /* Clone mode: one VidPnSource drives both internal panel and external DP.
          * Report min(tgt0Hz, dpHz) (never 0/0, which dxgkrnl CheckDisplayMode rejects)
          * so DWM's Clone primary passes SetDisplayMode validation cleanly. */
-        UINT hz0 = 120u;
+        UINT hz0 = DispGetTargetHz();
         UINT hz1 = (g_DpCommitTiming.refresh_hz >= 24u && g_DpCommitTiming.refresh_hz <= 360u)
                  ? g_DpCommitTiming.refresh_hz : 60u;
         return (hz0 < hz1) ? hz0 : hz1;
@@ -5057,7 +5176,7 @@ UINT DispGetSourceRefreshHz(UINT SrcId)
         }
         return 60u;
     }
-    return 120u;
+    return DispGetTargetHz();
 }
 
 NTSTATUS DispSetVisibility(const DXGKARG_SETVIDPNSOURCEVISIBILITY *A)
@@ -5118,21 +5237,68 @@ NTSTATUS DispSetVisibility(const DXGKARG_SETVIDPNSOURCEVISIBILITY *A)
              * which would strobe the LED backlight! True panel power-off is handled by
              * DispCommitVidPn (!hasTgt0 / PathPoweredOff), DispSetPowerState, and ConsoleDisplayCb. */
             InterlockedExchange(&g_DisplayBlank, 1);
-            if (KeGetCurrentIrql() == PASSIVE_LEVEL) {
-                if (g_ScanLockInit && g_FbVa != NULL && g_FbBytes > 0u) {
-                    KeWaitForSingleObject(&g_ScanLock, Executive, KernelMode, FALSE, NULL);
+            /* Snapshot live desktop into g_FbVa (freeze-frame) so DFPS 120<->144Hz mode switches
+             * never flash black while DWM recreates swapchains. */
+            if (KeGetCurrentIrql() == PASSIVE_LEVEL && g_ScanLockInit && g_FbVa != NULL && g_FbBytes > 0u) {
+                KeWaitForSingleObject(&g_ScanLock, Executive, KernelMode, FALSE, NULL);
+                if (g_LastDirectPa != 0ULL) {
+                    A740_ALLOCATION *al = (A740_ALLOCATION *)InterlockedCompareExchangePointer((PVOID volatile *)&g_FlipAlloc, NULL, NULL);
+                    if (al != NULL && InterlockedCompareExchange(&g_FreezeInFb, 0, 0) == 0) {
+                        if (al->Bo != NULL && al->Bo->LastFence != 0u) {
+                            (void)HwWaitFenceEx(al->Bo->LastFence, 50u, FALSE);
+                        }
+                        if (!DispIsSampledBlack(al)) {
+                            PUCHAR src = AllocPixels(al);
+                            ULONG srcPitch = al->Desc.pitch ? al->Desc.pitch : g_PostInfo.Pitch;
+                            if (src != NULL && srcPitch >= 4u) {
+                                ULONG copyW = g_PostInfo.Width;
+                                ULONG copyH = g_PostInfo.Height;
+                                ULONG pitchW = srcPitch / 4u;
+                                ULONG sizeH = (ULONG)(al->Size / srcPitch);
+                                if (al->Desc.width != 0 && al->Desc.width < copyW) copyW = al->Desc.width;
+                                if (al->Desc.height != 0 && al->Desc.height < copyH) copyH = al->Desc.height;
+                                if (pitchW < copyW) copyW = pitchW;
+                                if (sizeH < copyH) copyH = sizeH;
+                                BOOLEAN isRgba = (al->Desc.format == 32u);
+                                SIZE_T rowBytes = (SIZE_T)copyW * 4u;
+                                for (ULONG row = 0; row < copyH; row++) {
+                                    const UCHAR *srcRow = src + (SIZE_T)row * srcPitch;
+                                    PUCHAR fbRow = (PUCHAR)g_FbVa + (SIZE_T)row * g_PostInfo.Pitch;
+                                    if (isRgba) {
+                                        const ULONG *s32 = (const ULONG *)srcRow;
+                                        PULONG d32 = (PULONG)fbRow;
+                                        for (ULONG x = 0; x < copyW; x++) {
+                                            ULONG px = s32[x];
+                                            d32[x] = (px & 0xFF00FF00u) | ((px & 0x00FF0000u) >> 16) | ((px & 0x000000FFu) << 16);
+                                        }
+                                    } else {
+                                        RtlCopyMemory(fbRow, srcRow, rowBytes);
+                                    }
+                                }
+                            }
+                        }
+                    }
                     DispRevertToSplashFb();
-                    RtlZeroMemory(g_FbVa, g_FbBytes);
-                    g_ShadowDirty = TRUE;
-                    KeReleaseMutex(&g_ScanLock, FALSE);
+                    InterlockedExchange(&g_FreezeInFb, 1);
                 }
+                {
+                    LARGE_INTEGER qFreq = {0};
+                    LARGE_INTEGER qNow = KeQueryPerformanceCounter(&qFreq);
+                    if (qFreq.QuadPart > 0) {
+                        InterlockedExchange64(&g_ModeSwitchUntilQpc, qNow.QuadPart + (qFreq.QuadPart / 2LL)); /* 500 ms */
+                    }
+                    InterlockedExchange(&g_DfpsHoldLogCnt, 0);
+                }
+                g_ShadowDirty = TRUE;
+                KeReleaseMutex(&g_ScanLock, FALSE);
             }
-            /* Do NOT call DispEnterLowPower() here: SetVidPnSourceVisibility(0) fires during normal boot mode switches! */
         } else {
             DispExitLowPower();
             InterlockedExchange(&g_DisplayBlank, 0);
             g_ShadowDirty = TRUE;
-            DispKickScanout();
+            if (InterlockedCompareExchange(&g_FreezeInFb, 0, 0) == 0) {
+                DispKickScanout();
+            }
             if (InterlockedCompareExchange(&g_AppliedDbv, 0, 0) == 0 &&
                 InterlockedCompareExchange(&g_Tgt0SrcId, 0, 0) >= 0) {
                 LONG pct = InterlockedCompareExchange(&g_BrightnessPct, 0, 0);
@@ -5391,44 +5557,244 @@ static VOID DispInspectVidPnTopology(PDXGKRNL_INTERFACE Dxgk, D3DKMDT_HVIDPN Vid
 }
 
 
-/*
- * Seamless hardware 60Hz / 120Hz DPU1 INTF VSYNC period switching for Xiaomi Pad 6S Pro (NT36532E).
- * Matches mainline Linux panel-novatek-nt36532e.c (ianchb a309e4ec):
- *   - 120 Hz: htotal = 3048+894+4+92 = 4038 (2019/DSI), vtotal = 2032+26+2+138 = 2198 (vfp=26)
- *   -  60 Hz: same pixel clock & DCS 0xB2=0x91/0xB3=0x40, vtotal = 2032+2224+2+138 = 4396 (vfp=2224)
- * Strictly validates live DPU INTF_1 (0x35000) / INTF_2 (0x36000) timing engine state before updating.
- */
-static VOID DispHwSetRefreshHz(UINT Hz)
+static VOID DispDsiResetCmdFifo(volatile UCHAR *Dsi)
 {
-    static const ULONG kIntfOff[2] = { DPU_INTF1_OFFSET, DPU_INTF2_OFFSET }; /* SM8550 DPU9.0 INTF_1 / INTF_2 (DSI0/DSI1) */
-    ULONG activeCnt = 0;
-    ULONG newVtotal = (Hz == 60u) ? 4396u : 2198u;
+    MmioW32(Dsi, DSI6G_TPG_CTRL, 0u);
+    MmioW32(Dsi, DSI6G_TPG_DMA_FIFO_RESET, 1u);
+    KeStallExecutionProcessor(2u);
+    MmioW32(Dsi, DSI6G_TPG_DMA_FIFO_RESET, 0u);
+}
 
-    if (g_MdpVa == NULL || (Hz != 60u && Hz != 120u)) {
-        return;
+static VOID DispWaitActiveLine(ULONG MinLine, ULONG MaxLine)
+{
+    if (g_MdpVa == NULL || !g_IntfTimingValid) return;
+    for (ULONG w = 0u; w < 3000u; w++) {
+        ULONG line = MmioR32(g_MdpVa, DPU_INTF1_OFFSET + DPU_INTF_LINE_COUNT_REG);
+        if (line >= MinLine && line < MaxLine) break;
+        KeStallExecutionProcessor(5u);
     }
-    for (ULONG i = 0; i < 2u; i++) {
+}
+
+/*
+ * Send a batched HS-mode MIPI DCS packet sequence to Dual-DSI NT36532E via SM8550 DSI 6G v2.7.0
+ * pure-MMIO TPG Command FIFO (matching Xiaomi SM8550 dsi_ctrl_hw_cmn_kickoff_fifo_command — zero SMMU/DMA).
+ */
+static BOOLEAN DispDsiSendBroadcastHsDcs(volatile UCHAR *Dsi0, volatile UCHAR *Dsi1,
+                                         const ULONG *Pkt, ULONG DwordCount, ULONG SchedLine)
+{
+    volatile UCHAR *ctrls[2] = { Dsi1, Dsi0 }; /* slave first, master second */
+    ULONG origInt0, origInt1, origTrig0, origTrig1;
+    ULONG byteLen = DwordCount * 4u;
+    BOOLEAN done = FALSE;
+
+    origTrig0 = MmioR32(Dsi0, DSI6G_TRIG_CTRL);
+    origTrig1 = MmioR32(Dsi1, DSI6G_TRIG_CTRL);
+    origInt0  = MmioR32(Dsi0, DSI6G_INT_CTRL);
+    origInt1  = MmioR32(Dsi1, DSI6G_INT_CTRL);
+
+    /* Ensure SW DMA trigger (DMA_TRIGGER = 4) and clear stale CMD_DMA_DONE (bit 0) */
+    MmioW32(Dsi0, DSI6G_TRIG_CTRL, (origTrig0 & ~7u) | 4u);
+    MmioW32(Dsi1, DSI6G_TRIG_CTRL, (origTrig1 & ~7u) | 4u);
+    MmioW32(Dsi0, DSI6G_INT_CTRL, (origInt0 & ~0x01110101u) | 1u);
+    MmioW32(Dsi1, DSI6G_INT_CTRL, (origInt1 & ~0x01110101u) | 1u);
+
+    /* Schedule HS DCS burst cleanly on VFP line 1 (vsw+vbp+vact+1 = 2173), matching SM8550 dsi_ctrl_hw_22_schedule_dma_cmd */
+    for (ULONG c = 0u; c < 2u; c++) {
+        volatile UCHAR *d = ctrls[c];
+        BOOLEAN isMaster = (d == Dsi0);
+        DispDsiResetCmdFifo(d);
+        MmioW32(d, DSI6G_DMA_SCHEDULE_CTRL2, 0u);
+        MmioW32(d, DSI6G_DMA_SCHEDULE_CTRL, (1u << 28) | (SchedLine & 0xFFFFu));
+        /* CMD_DMA_TPG_EN (bit1) | TPG_DMA_FIFO_MODE (bit2) | CMD_DMA_PATTERN_SEL=3 (bits 17:16) */
+        MmioW32(d, DSI6G_TPG_CTRL, (1u << 1) | (1u << 2) | (3u << 16));
+        for (ULONG k = 0u; k < DwordCount; k++) {
+            MmioW32(d, DSI6G_TPG_CMD_DMA_INIT_VAL, Pkt[k]);
+        }
+        if ((DwordCount & 1u) != 0u) {
+            MmioW32(d, DSI6G_TPG_CMD_DMA_INIT_VAL, 0u);
+        }
+        ULONG dma = MmioR32(d, DSI6G_CMD_DMA_CTRL);
+        dma |= (1u << 31);  /* BROADCAST_EN */
+        if (isMaster) dma |= (1u << 30); else dma &= ~(1u << 30); /* IS_MASTER */
+        dma &= ~(1u << 29); /* WC_SEL = 0 */
+        dma |= (1u << 28);  /* EMBEDDED_MODE */
+        dma &= ~(1u << 26); /* LOW_POWER = 0 -> HS mode */
+        dma &= ~(1u << 24); /* PACKET_TYPE = 0 */
+        MmioW32(d, DSI6G_CMD_DMA_CTRL, dma);
+        MmioW32(d, DSI6G_DMA_CMD_LENGTH, byteLen);
+    }
+
+    /* Dual-DSI broadcast trigger order (Xiaomi SM8550 dsi_display_broadcast_cmd): slave (DSI1) first, then master (DSI0) */
+    MmioW32(Dsi1, DSI6G_CMD_DMA_SW_TRIGGER, 1u);
+    MmioW32(Dsi0, DSI6G_CMD_DMA_SW_TRIGGER, 1u);
+
+    for (ULONG poll = 0u; poll < 5000u; poll++) {
+        ULONG ic0 = MmioR32(Dsi0, DSI6G_INT_CTRL);
+        ULONG ic1 = MmioR32(Dsi1, DSI6G_INT_CTRL);
+        ULONG st0 = MmioR32(Dsi0, DSI6G_STATUS);
+        ULONG st1 = MmioR32(Dsi1, DSI6G_STATUS);
+        if ((ic0 & 1u) != 0u && (ic1 & 1u) != 0u && (st0 & 2u) == 0u && (st1 & 2u) == 0u) {
+            done = TRUE;
+            break;
+        }
+        KeStallExecutionProcessor(10u);
+    }
+    LogPrint("disp: DSI_DCS done=%u len=%u sched=%u line=%u st=(0x%x,0x%x) int=(0x%x,0x%x) tpgFifo=(0x%x,0x%x)\n",
+             done ? 1u : 0u, byteLen, SchedLine,
+             MmioR32(g_MdpVa, DPU_INTF1_OFFSET + DPU_INTF_LINE_COUNT_REG),
+             MmioR32(Dsi0, DSI6G_STATUS), MmioR32(Dsi1, DSI6G_STATUS),
+             MmioR32(Dsi0, DSI6G_INT_CTRL), MmioR32(Dsi1, DSI6G_INT_CTRL),
+             MmioR32(Dsi0, DSI6G_TPG_DMA_FIFO_STATUS), MmioR32(Dsi1, DSI6G_TPG_DMA_FIFO_STATUS));
+
+    MmioW32(Dsi0, DSI6G_DMA_SCHEDULE_CTRL, 0u);
+    MmioW32(Dsi1, DSI6G_DMA_SCHEDULE_CTRL, 0u);
+    MmioW32(Dsi0, DSI6G_INT_CTRL, (origInt0 & ~0x01110101u) | 1u);
+    MmioW32(Dsi1, DSI6G_INT_CTRL, (origInt1 & ~0x01110101u) | 1u);
+    DispDsiResetCmdFifo(Dsi0);
+    DispDsiResetCmdFifo(Dsi1);
+    return done;
+}
+
+/*
+ * Seamless hardware 60Hz / 120Hz / 144Hz DFPS switching for Xiaomi Pad 6S Pro (N81A_PANEL_PA, NT36532E Dual-DSI 3:1 DSC).
+ * Exact sequence matching Xiaomi SM8550 sde_encoder.c (N81A_PANEL_PA) + dtbo.img (identical ~198.4 MHz PLL):
+ *   1. Wait for ACTIVE scanout region (line 150..1500) so double-buffered timing + VFP DCS land on the SAME VSync edge.
+ *   2. When leaving 60 Hz for 144 Hz, send PEN_CLEAR (FF 10, FB 01, B2 80) and wait one frame, matching N81A_PANEL_PA.
+ *   3. Program DSI0/DSI1 double-buffered timing (TIMING_DB_MODE=1, VID_TOTAL, TIMING_FLUSH=1)
+ *      + DPU9 INTF1/INTF2 timing + two-level CTL flush (CTL_INTF_FLUSH + CTL_FLUSH bit 31).
+ *   4. Immediately schedule HS-mode MIPI DCS timing-switch command on VFP line 1 (line 2173) via Dual-DSI broadcast.
+ *   - 144 Hz: HFP=71  -> htotal=627, vtotal=2198 (VFP=26),   HS DCS: FF 10, B2 00, B3 00
+ *   - 120 Hz: HFP=196 -> htotal=752, vtotal=2198 (VFP=26),   HS DCS: FF 10, B2 91, B3 40
+ *   -  60 Hz: HFP=196 -> htotal=752, vtotal=4396 (VFP=2224), HS DCS: FF 10, B2 91, B3 40
+ */
+static BOOLEAN DispHwSetRefreshHz(UINT Hz)
+{
+    /* Official Xiaomi sheng dtbo.img qcom,mdss-dsi-timing-switch-video-command (dsi_hs_mode):
+     * MSM embedded packet format: [WC_LSB, WC_MSB, DT=0x39, flags(0x40=LONG, 0xC0=LAST|LONG)], [cmd, val, 0xFF, 0xFF] */
+    static const ULONG kCmd144[6] = {
+        0x40390002u, 0xFFFF10FFu,
+        0x40390002u, 0xFFFF00B2u,
+        0xC0390002u, 0xFFFF00B3u
+    };
+    static const ULONG kCmd120[6] = {
+        0x40390002u, 0xFFFF10FFu,
+        0x40390002u, 0xFFFF91B2u,
+        0xC0390002u, 0xFFFF40B3u
+    };
+    static const ULONG kCmdPenClear[6] = {
+        0x40390002u, 0xFFFF10FFu,
+        0x40390002u, 0xFFFF01FBu,
+        0xC0390002u, 0xFFFF80B2u
+    };
+    static const ULONG kIntfOff[2] = { DPU_INTF1_OFFSET, DPU_INTF2_OFFSET };
+    ULONG newHtotal = (Hz == 144u) ? 627u : 752u;
+    ULONG newVtotal = (Hz == 60u) ? 4396u : 2198u;
+    ULONG activeCnt = 0u;
+    PHYSICAL_ADDRESS dpa0, dpa1;
+    volatile UCHAR *dsi0 = NULL, *dsi1 = NULL;
+    BOOLEAN ok = FALSE;
+
+    if (g_MdpVa == NULL || g_DispCcVa == NULL || !IsG116GateOpen(g_DispCcVa, FALSE) ||
+        (Hz != 60u && Hz != 120u && Hz != 144u)) {
+        return FALSE;
+    }
+
+    dpa0.QuadPart = (LONGLONG)PA_DSI0_BASE;
+    dpa1.QuadPart = (LONGLONG)PA_DSI1_BASE;
+    dsi0 = (volatile UCHAR *)MmMapIoSpaceEx(dpa0, SZ_DSI_CTRL, PAGE_READWRITE | PAGE_NOCACHE);
+    dsi1 = (volatile UCHAR *)MmMapIoSpaceEx(dpa1, SZ_DSI_CTRL, PAGE_READWRITE | PAGE_NOCACHE);
+
+    /* Safety pre-check: refuse 144 Hz if DSI CMD engine is busy so we never desync DDIC vs DPU */
+    if (Hz == 144u && (dsi0 == NULL || dsi1 == NULL ||
+                       (MmioR32(dsi0, DSI6G_STATUS) & 3u) != 0u ||
+                       (MmioR32(dsi1, DSI6G_STATUS) & 3u) != 0u)) {
+        LogPrint("disp: ABORT 144Hz: DSI CMD engine busy st=(0x%x,0x%x)\n",
+                 dsi0 ? MmioR32(dsi0, DSI6G_STATUS) : 0xDEADu,
+                 dsi1 ? MmioR32(dsi1, DSI6G_STATUS) : 0xDEADu);
+        if (dsi0 != NULL) MmUnmapIoSpace((PVOID)dsi0, SZ_DSI_CTRL);
+        if (dsi1 != NULL) MmUnmapIoSpace((PVOID)dsi1, SZ_DSI_CTRL);
+        return FALSE;
+    }
+
+    /* Step 1: Wait for ACTIVE scanout window (Xiaomi sde_encoder_vid_wait_for_active) */
+    DispWaitActiveLine(150u, 1500u);
+
+    /* Xiaomi N81A_PANEL_PA guard: send PEN_CLEAR before leaving 60 Hz for non-120 Hz (e.g. 60 -> 144 Hz) */
+    if (g_HwPanelHz == 60u && Hz == 144u && dsi0 != NULL && dsi1 != NULL) {
+        (void)DispDsiSendBroadcastHsDcs(dsi0, dsi1, kCmdPenClear, 6u, 2173u);
+        DispWaitActiveLine(150u, 1500u);
+    }
+
+    /* Step 2: Arm double-buffered DSI0/DSI1 + DPU9 INTF1/INTF2 timing update for the upcoming VSync */
+    if (dsi0 != NULL && dsi1 != NULL) {
+        ULONG vidTotal = ((newVtotal - 1u) << 16) | (newHtotal - 1u);
+        MmioW32(dsi0, DSI6G_TIMING_DB_MODE, 1u);
+        MmioW32(dsi0, DSI6G_VID_TOTAL, vidTotal);
+        MmioW32(dsi0, DSI6G_TIMING_FLUSH, 1u);
+
+        MmioW32(dsi1, DSI6G_TIMING_DB_MODE, 1u);
+        MmioW32(dsi1, DSI6G_VID_TOTAL, vidTotal);
+        MmioW32(dsi1, DSI6G_TIMING_FLUSH, 1u);
+    }
+
+    for (ULONG i = 0u; i < 2u; i++) {
         ULONG base = kIntfOff[i];
-        ULONG en = MmioR32(g_MdpVa, base + DPU_INTF_TIMING_EN);          /* INTF_TIMING_ENGINE_EN (0x000) */
+        ULONG en = MmioR32(g_MdpVa, base + DPU_INTF_TIMING_EN);
         if ((en & 1u) == 0u) continue;
-        ULONG hline = MmioR32(g_MdpVa, base + DPU_INTF_HSYNC_CTL);       /* INTF_HSYNC_CTL (0x008): [31:16]=htotal */
+        ULONG hline = MmioR32(g_MdpVa, base + DPU_INTF_HSYNC_CTL);
         ULONG htotal = (hline >> 16) & 0xFFFFu;
-        ULONG vper = MmioR32(g_MdpVa, base + DPU_INTF_VSYNC_PERIOD_F0);  /* INTF_VSYNC_PERIOD_F0 (0x00C) */
+        ULONG vper = MmioR32(g_MdpVa, base + DPU_INTF_VSYNC_PERIOD_F0);
         if (htotal < 500u || htotal > 8000u) continue;
         ULONG curVtotal = vper / htotal;
-        /* Only touch if live hardware matches NT36532E active geometry (~2198 or ~4396 lines) */
         if ((curVtotal >= 2100u && curVtotal <= 2300u) || (curVtotal >= 4250u && curVtotal <= 4550u)) {
-            MmioW32(g_MdpVa, base + DPU_INTF_VSYNC_PERIOD_F0, newVtotal * htotal);
+            ULONG hpw = hline & 0xFFFFu;
+            MmioW32(g_MdpVa, base + DPU_INTF_HSYNC_CTL, (newHtotal << 16) | hpw);
+            MmioW32(g_MdpVa, base + DPU_INTF_VSYNC_PERIOD_F0, newVtotal * newHtotal);
+            MmioW32(g_MdpVa, base + DPU_INTF_VSYNC_PULSE_W_F0, 2u * newHtotal);
+            MmioW32(g_MdpVa, base + DPU_INTF_DISPLAY_V_START_F0, 140u * newHtotal);
+            MmioW32(g_MdpVa, base + DPU_INTF_DISPLAY_V_END_F0, (2172u * newHtotal) - 1u);
+            MmioW32(g_MdpVa, base + DPU_INTF_PROG_FETCH_START, (2173u * newHtotal) + 1u);
             activeCnt++;
         }
     }
+
     if (activeCnt > 0u) {
+        ULONG intfAct = MmioR32(g_MdpVa, g_ActiveCtlOff + DPU_CTL_INTF_ACTIVE);
+        if (intfAct == 0u) intfAct = (1u << 1) | (1u << 2);
         g_IntfVtotal = newVtotal;
-        /* Trigger active DPU CTL flush (bit 31 = INTF active) */
+        /* SM8550 DPU 9.0 two-level CTL flush: CTL_INTF_FLUSH (0x110) then CTL_FLUSH bit 31 */
+        MmioW32(g_MdpVa, g_ActiveCtlOff + DPU_CTL_INTF_FLUSH, intfAct);
         MmioW32(g_MdpVa, g_ActiveCtlOff + DPU_CTL_FLUSH, (1u << 31));
-        LogPrint("disp: HW seamless refresh switch -> %u Hz (vtotal=%u intf_updated=%u ctl=0x%x)\n",
-                 Hz, newVtotal, activeCnt, g_ActiveCtlOff);
+        ok = TRUE;
     }
+
+    /* Step 3: Immediately send HS-mode MIPI DCS timing-switch command scheduled on VFP line 1 (2173)
+     * so NT36532E DDIC latches B2/B3 on the EXACT same VSync edge as DPU9 + DSI0/DSI1. */
+    if (dsi0 != NULL && dsi1 != NULL) {
+        const ULONG *pkt = (Hz == 144u) ? kCmd144 : kCmd120;
+        (void)DispDsiSendBroadcastHsDcs(dsi0, dsi1, pkt, 6u, 2173u);
+        /* Wait for Frame 1 VSync wrap (line < 150) so double-buffered DSI timing latches before clearing DB_MODE */
+        DispWaitActiveLine(1u, 150u);
+        MmioW32(dsi0, DSI6G_TIMING_DB_MODE, 0u);
+        MmioW32(dsi1, DSI6G_TIMING_DB_MODE, 0u);
+        /* Wait one full settled frame at the new timing so NT36532E DDIC TCON/gate driver finishes
+         * locking onto the new HFP/VFP cleanly before resuming live flips. */
+        DispWaitActiveLine(500u, 1500u);
+        DispWaitActiveLine(1u, 150u);
+    }
+
+    if (ok) {
+        ULONG rdHtot = (MmioR32(g_MdpVa, DPU_INTF1_OFFSET + DPU_INTF_HSYNC_CTL) >> 16) & 0xFFFFu;
+        ULONG rdDsiTot = (dsi0 != NULL) ? MmioR32(dsi0, DSI6G_VID_TOTAL) : 0u;
+        ULONG fifo0 = (dsi0 != NULL) ? MmioR32(dsi0, DSI6G_FIFO_STATUS) : 0u;
+        ULONG fifo1 = (dsi1 != NULL) ? MmioR32(dsi1, DSI6G_FIFO_STATUS) : 0u;
+        LogPrint("disp: HW DFPS switch -> %u Hz (htotal=%u vtotal=%u dsiTot=0x%x fifo=0x%x/0x%x intf=%u ctl=0x%x)\n",
+                 Hz, rdHtot, newVtotal, rdDsiTot, fifo0, fifo1, activeCnt, g_ActiveCtlOff);
+    }
+
+    if (dsi0 != NULL) MmUnmapIoSpace((PVOID)dsi0, SZ_DSI_CTRL);
+    if (dsi1 != NULL) MmUnmapIoSpace((PVOID)dsi1, SZ_DSI_CTRL);
+    return ok;
 }
 
 NTSTATUS DispCommitVidPn(PDXGKRNL_INTERFACE Dxgk, const DXGKARG_COMMITVIDPN *A)
@@ -5455,7 +5821,6 @@ NTSTATUS DispCommitVidPn(PDXGKRNL_INTERFACE Dxgk, const DXGKARG_COMMITVIDPN *A)
             LogPrint("disp: CommitVidPn rotation %ld -> %u\n", prevRot, tgt0Rot);
         }
     }
-
     /* Update live topology mapping (supports PC-only, Second-only, Extend, and Clone!) */
     InterlockedExchange(&g_PostCommitDiag, 10);
     LONG prevTgt0Src = InterlockedExchange(&g_Tgt0SrcId, hasTgt0 ? tgt0Src : -1);
@@ -5482,20 +5847,28 @@ NTSTATUS DispCommitVidPn(PDXGKRNL_INTERFACE Dxgk, const DXGKARG_COMMITVIDPN *A)
              hasTgt1 ? 1u : 0u, tgt1Src, dpTiming.h_active, dpTiming.v_active, dpTiming.refresh_hz,
              srcW[0], srcH[0], srcW[1], srcH[1]);
 
-    if (hasTgt0 && (hz == 60u || hz == 120u)) {
+    if (hasTgt0 && (hz == 60u || hz == 120u || hz == 144u)) {
         LONG prev = InterlockedExchange(&g_TargetHz, (LONG)hz);
+        if (g_HwPanelHz != hz) {
+            if (DispHwSetRefreshHz(hz)) {
+                g_HwPanelHz = hz;
+            }
+            {
+                LARGE_INTEGER qFreq = {0};
+                LARGE_INTEGER qNow = KeQueryPerformanceCounter(&qFreq);
+                if (qFreq.QuadPart > 0) {
+                    InterlockedExchange64(&g_ModeSwitchUntilQpc, qNow.QuadPart + (qFreq.QuadPart / 2LL)); /* 500 ms */
+                }
+                InterlockedExchange(&g_DfpsHoldLogCnt, 0);
+            }
+        }
         if (prev != (LONG)hz && InterlockedCompareExchange(&g_VsyncEnabled, 0, 0) != 0) {
             KIRQL vsIrql;
             KeAcquireSpinLock(&g_VsyncLock, &vsIrql);
             DispVsyncRecomputeLocked(TRUE);
             KeReleaseSpinLock(&g_VsyncLock, vsIrql);
         }
-        if (prev != (LONG)hz) {
-            DispHwSetRefreshHz(hz);
-        }
-        g_HwPanelHz = hz;
     }
-
     /* Route committed primary allocation independently to Target 0 and/or Target 1 */
     {
         BOOLEAN matchTgt0 = (hasTgt0 && ((LONG)A->AffectedVidPnSourceId == tgt0Src ||
@@ -5513,10 +5886,16 @@ NTSTATUS DispCommitVidPn(PDXGKRNL_INTERFACE Dxgk, const DXGKARG_COMMITVIDPN *A)
                 InterlockedExchange64(&g_MpoPendingPresentId, 0);
                 InterlockedExchange64(&g_MpoCommittedPresentId, 0);
                 InterlockedExchange64(&g_MpoLatchedPresentId, 0);
-                g_FlipAlloc = (A740_ALLOCATION *)A->hPrimaryAllocation;
-                g_ShadowDirty = TRUE;
-                if (A->hPrimaryAllocation != NULL) {
-                    kick = TRUE;
+                if (g_ScanCount > 0u && InterlockedCompareExchange(&g_FreezeInFb, 0, 0) != 0) {
+                    /* Keep frozen live desktop in g_FbVa across DFPS switch until first live flip */
+                    g_FlipAlloc = NULL;
+                    g_ShadowDirty = TRUE;
+                } else {
+                    g_FlipAlloc = (A740_ALLOCATION *)A->hPrimaryAllocation;
+                    g_ShadowDirty = TRUE;
+                    if (A->hPrimaryAllocation != NULL) {
+                        kick = TRUE;
+                    }
                 }
             }
             if (matchTgt1) {
@@ -5804,7 +6183,7 @@ static NTSTATUS AddTargetModes(const DXGK_VIDPN_INTERFACE *VidPnIf, D3DKMDT_HVID
     const DXGK_VIDPNTARGETMODESET_INTERFACE *setIf = NULL;
     const D3DKMDT_VIDPN_TARGET_MODE *pinned = NULL;
     NTSTATUS st;
-    static const UINT kHz[2] = { 120u, 60u };
+    static const UINT kHz[3] = { 120u, 144u, 60u };
     ULONG i;
 
     st = VidPnIf->pfnAcquireTargetModeSet(VidPn, TgtId, &hSet, &setIf);
@@ -5863,7 +6242,7 @@ static NTSTATUS AddTargetModes(const DXGK_VIDPN_INTERFACE *VidPnIf, D3DKMDT_HVID
             added++;
         }
     } else {
-        for (i = 0; i < 2; i++) {
+        for (i = 0; i < 3; i++) {
             D3DKMDT_VIDPN_TARGET_MODE *m = NULL;
             st = setIf->pfnCreateNewModeInfo(hSet, &m);
             if (!NT_SUCCESS(st) || m == NULL) {
@@ -6245,7 +6624,7 @@ static NTSTATUS DispCreateAndPinTargetMode(const DXGK_VIDPN_INTERFACE *VidPnIf, 
     if (TgtId == 1u && DpTiming != NULL) {
         FillVideoSignalFromDpTiming(&m->VideoSignalInfo, DpTiming);
     } else {
-        FillVideoSignal(&m->VideoSignalInfo, 120u);
+        FillVideoSignal(&m->VideoSignalInfo, DispGetTargetHz());
     }
     m->Preference = D3DKMDT_MP_PREFERRED;
     modeId = m->Id;
@@ -6333,7 +6712,7 @@ NTSTATUS DispRecommendFunctionalVidPn(PDXGKRNL_INTERFACE Dxgk, const DXGKARG_REC
 NTSTATUS DispRecommendMonitorModes(const DXGKARG_RECOMMENDMONITORMODES *A)
 {
     const DXGK_MONITORSOURCEMODESET_INTERFACE *ifm;
-    static const UINT kHz[2] = { 120u, 60u };
+    static const UINT kHz[3] = { 120u, 144u, 60u };
     ULONG i;
     NTSTATUS st;
 
@@ -6372,7 +6751,7 @@ NTSTATUS DispRecommendMonitorModes(const DXGKARG_RECOMMENDMONITORMODES *A)
         }
         return STATUS_SUCCESS;
     }
-    for (i = 0; i < 2; i++) {
+    for (i = 0; i < 3; i++) {
         D3DKMDT_MONITOR_SOURCE_MODE *m = NULL;
         st = ifm->pfnCreateNewModeInfo(A->hMonitorSourceModeSet, &m);
         if (!NT_SUCCESS(st) || m == NULL) {
@@ -7074,6 +7453,7 @@ static BOOLEAN DispTryImmediateMpoCommit(LONG SnapSeq)
     if (!g_DispStarted || !g_ZeroCopyHwVerified || !g_MdssSmmuActive || g_LutActive ||
         g_MdpVa == NULL || g_DispCcVa == NULL ||
         InterlockedCompareExchange(&g_DisplayBlank, 0, 0) != 0 ||
+        InterlockedCompareExchange(&g_FreezeInFb, 0, 0) != 0 ||
         InterlockedCompareExchange(&g_Tgt0SrcId, 0, 0) < 0 ||
         DispIsTarget0CloneMode()) {
         return FALSE;
