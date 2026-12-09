@@ -371,6 +371,7 @@ VOID     DispSystemDisplayEnable(VOID);
 VOID     DispSystemWrite(PVOID Src, UINT W, UINT H, UINT Stride, UINT X, UINT Y);
 NTSTATUS DispSetSourceAddress(const DXGKARG_SETVIDPNSOURCEADDRESS *A);
 NTSTATUS DispSetVisibility(const DXGKARG_SETVIDPNSOURCEVISIBILITY *A);
+UINT     DispGetTargetHz(VOID);
 UINT     DispGetSourceRefreshHz(UINT SrcId);
 NTSTATUS DispSetPowerState(ULONG Uid, DEVICE_POWER_STATE Ps);
 NTSTATUS DispCommitVidPn(PDXGKRNL_INTERFACE Dxgk, const DXGKARG_COMMITVIDPN *A);
