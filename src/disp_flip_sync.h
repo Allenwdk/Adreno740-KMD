@@ -145,4 +145,41 @@ static inline int a740_disp_present_matches_target(
     return (is_primary_alloc && tgt_src_id >= 0 && tgt_src_id == (int32_t)dst_vidpn) ? 1 : 0;
 }
 
+/*
+ * Determine whether DispWaitBoNotScanning() must block a GPU submit from
+ * overwriting a BO that a display target (Target 0 internal DSI or Target 1
+ * external DP) is currently scanning or has armed in CTL_FLUSH.
+ *
+ * Returns:
+ *   2 : active scanout BO with a DIFFERENT pending replacement BO armed in CTL_FLUSH
+ *       (wait for hardware VBlank latch; caller can use longer wake cap).
+ *   1 : must wait (BO is armed as pending, or active with queued flip / non-compositor client).
+ *  -1 : compositor (allow_no_flip_skip != 0) self-deadlock skip (no replacement flip in flight).
+ *   0 : BO is not scanning on this target.
+ */
+static inline int a740_disp_bo_scan_wait_needed(
+    int is_pending_bo,
+    int is_active_bo,
+    int has_other_pending_bo,
+    int flip_queued,
+    int allow_no_flip_skip
+) {
+    if (is_pending_bo) {
+        return 1;
+    }
+    if (is_active_bo) {
+        if (has_other_pending_bo) {
+            return 2;
+        }
+        if (flip_queued) {
+            return 1;
+        }
+        if (allow_no_flip_skip) {
+            return -1;
+        }
+        return 1;
+    }
+    return 0;
+}
+
 #endif /* A740_DISP_FLIP_SYNC_H */

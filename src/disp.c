@@ -351,6 +351,8 @@ static volatile LONG            g_DpMpoFlushPendingSeq = 0;
 static volatile LONG            g_DpMpoPendingTicks = 0;
 static volatile LONG            g_DpMpoFlushFrameCount = 0;
 static volatile LONG            g_DpMpoFlushNeedsHwCheck = 0;
+static A740_BO * volatile       g_DpActiveScanBo = NULL;  /* BO currently scanned out by DPU9 VIG2/VIG3 (DP) */
+static A740_BO * volatile       g_DpPendingScanBo = NULL; /* BO armed in CTL2_FLUSH awaiting DP INTF_0 VBlank */
 static ULONG                    g_DpScanCount = 0;
 static volatile LONG            g_DpDirectFlipBusy = 0;
 static A740_DP_TIMING           g_DpCommitTiming;
@@ -1714,12 +1716,13 @@ static BOOLEAN VsyncNotifyRoutine(PVOID Ctx)
 
 static VOID DispDpRecordCommittedFlip(PHYSICAL_ADDRESS PrimaryAddr, ULONGLONG PresentId,
                                       BOOLEAN HwAddrChanged, ULONG FrameBeforeFlush,
-                                      ULONG CtlFlushBefore, ULONG FlushMask, BOOLEAN HwCheck)
+                                      ULONG CtlFlushBefore, ULONG FlushMask, BOOLEAN HwCheck,
+                                      A740_BO *NewBo, BOOLEAN UpdateScanBo)
 {
     /* Mirror Target 0 DispRecordCommittedFlip for Target 1 (External DP INTF_0 / CTL_2):
      * promote an already-latched prior flip N before recording N+1, then gate N+1 behind
-     * hardware CTL2_FLUSH clear / INTF_0 frame-counter advance so DWM never overwrites
-     * an actively scanning DP front buffer (eliminates Start Menu / overlay flicker). */
+     * hardware CTL2_FLUSH clear / INTF_0 frame-counter advance so DWM/clients never overwrite
+     * an actively scanning DP front buffer (eliminates fullscreen/overlay flicker). */
     {
         LONG prevSeq = InterlockedCompareExchange(&g_DpMpoFlushPendingSeq, 0, 0);
         if (prevSeq != 0) {
@@ -1730,11 +1733,22 @@ static VOID DispDpRecordCommittedFlip(PHYSICAL_ADDRESS PrimaryAddr, ULONGLONG Pr
                 LONG64 prevCommId = InterlockedCompareExchange64(&g_DpMpoCommittedPresentId, 0, 0);
                 PHYSICAL_ADDRESS prevCommAddr = g_DpCommittedAddr;
                 if (InterlockedCompareExchange(&g_DpMpoFlushPendingSeq, 0, prevSeq) == prevSeq) {
+                    A740_BO *latchedBo = (A740_BO *)InterlockedExchangePointer(
+                        (PVOID volatile *)&g_DpPendingScanBo, NULL);
+                    A740_BO *oldBo = (A740_BO *)InterlockedExchangePointer(
+                        (PVOID volatile *)&g_DpActiveScanBo, latchedBo);
                     if (prevCommId != 0LL) {
                         InterlockedExchange64(&g_DpMpoLatchedPresentId, prevCommId);
                     }
                     g_DpLatchedAddr = prevCommAddr;
                     InterlockedExchange(&g_DpMpoPendingTicks, 0);
+                    if (oldBo != latchedBo) {
+                        if (g_MpoScanReleaseEvtInit && KeGetCurrentIrql() <= DISPATCH_LEVEL) {
+                            KeSetEvent(&g_MpoScanReleaseEvt, IO_NO_INCREMENT, FALSE);
+                        } else {
+                            InterlockedExchange(&g_MpoScanReleased, 1);
+                        }
+                    }
                 }
             }
         }
@@ -1749,12 +1763,27 @@ static VOID DispDpRecordCommittedFlip(PHYSICAL_ADDRESS PrimaryAddr, ULONGLONG Pr
         if (seq == 0) {
             seq = InterlockedIncrement(&g_DpMpoSeqGen);
         }
+        if (UpdateScanBo) {
+            InterlockedExchangePointer((PVOID volatile *)&g_DpPendingScanBo, NewBo);
+        }
         InterlockedExchange(&g_DpMpoFlushFrameCount, (LONG)FrameBeforeFlush);
         InterlockedExchange(&g_DpMpoFlushNeedsHwCheck, HwCheck ? 1 : 0);
         InterlockedExchange(&g_DpMpoPendingTicks, 0);
         KeMemoryBarrier();
         InterlockedExchange(&g_DpMpoFlushPendingSeq, seq);
     } else if (InterlockedCompareExchange(&g_DpMpoFlushPendingSeq, 0, 0) == 0) {
+        if (UpdateScanBo) {
+            A740_BO *oldBo = (A740_BO *)InterlockedExchangePointer(
+                (PVOID volatile *)&g_DpActiveScanBo, NewBo);
+            InterlockedExchangePointer((PVOID volatile *)&g_DpPendingScanBo, NULL);
+            if (oldBo != NewBo) {
+                if (g_MpoScanReleaseEvtInit && KeGetCurrentIrql() <= DISPATCH_LEVEL) {
+                    KeSetEvent(&g_MpoScanReleaseEvt, IO_NO_INCREMENT, FALSE);
+                } else {
+                    InterlockedExchange(&g_MpoScanReleased, 1);
+                }
+            }
+        }
         g_DpLatchedAddr = PrimaryAddr;
         if (PresentId != 0ULL) {
             InterlockedExchange64(&g_DpMpoLatchedPresentId, (LONG64)PresentId);
@@ -1797,6 +1826,13 @@ static BOOLEAN DpVsyncNotifyRoutine(PVOID Ctx)
             LONG64 commId = InterlockedCompareExchange64(&g_DpMpoCommittedPresentId, 0, 0);
             PHYSICAL_ADDRESS commAddr = g_DpCommittedAddr;
             if (InterlockedCompareExchange(&g_DpMpoFlushPendingSeq, 0, dpFlushSeq) == dpFlushSeq) {
+                A740_BO *latchedBo = (A740_BO *)InterlockedExchangePointer(
+                    (PVOID volatile *)&g_DpPendingScanBo, NULL);
+                A740_BO *oldBo = (A740_BO *)InterlockedExchangePointer(
+                    (PVOID volatile *)&g_DpActiveScanBo, latchedBo);
+                if (oldBo != latchedBo) {
+                    InterlockedExchange(&g_MpoScanReleased, 1);
+                }
                 InterlockedExchange64(&g_DpMpoLatchedPresentId, commId);
                 g_DpLatchedAddr = commAddr;
                 InterlockedExchange(&g_DpMpoPendingTicks, 0);
@@ -1909,6 +1945,11 @@ static VOID DpVsyncTimerCb(PEX_TIMER Timer, PVOID Ctx)
     if (g_DispDxgk.DxgkCbSynchronizeExecution != NULL) {
         (void)g_DispDxgk.DxgkCbSynchronizeExecution(
             g_DispDxgk.DeviceHandle, DpVsyncNotifyRoutine, NULL, 0, &ret);
+    }
+    if (g_MpoScanReleaseEvtInit &&
+        (InterlockedExchange(&g_MpoScanReleased, 0) != 0 ||
+         InterlockedCompareExchange(&g_MpoScanWaiters, 0, 0) > 0)) {
+        KeSetEvent(&g_MpoScanReleaseEvt, IO_NO_INCREMENT, FALSE);
     }
     KeAcquireSpinLock(&g_VsyncLock, &irql);
     if (g_DispStarted && g_DpVsyncTimer != NULL && InterlockedCompareExchange(&g_DpVsyncEnabled, 0, 0) != 0) {
@@ -2326,6 +2367,8 @@ NTSTATUS DispStart(PDXGKRNL_INTERFACE Dxgk)
         InterlockedExchangePointer((PVOID volatile *)&g_MpoActiveScanBo[l], NULL);
         InterlockedExchangePointer((PVOID volatile *)&g_MpoPendingScanBo[l], NULL);
     }
+    InterlockedExchangePointer((PVOID volatile *)&g_DpActiveScanBo, NULL);
+    InterlockedExchangePointer((PVOID volatile *)&g_DpPendingScanBo, NULL);
     InterlockedExchange(&g_MpoScanReleased, 0);
     g_DispStarted = TRUE;
 
@@ -2552,6 +2595,8 @@ VOID DispStop(VOID)
         InterlockedExchangePointer((PVOID volatile *)&g_MpoActiveScanBo[l], NULL);
         InterlockedExchangePointer((PVOID volatile *)&g_MpoPendingScanBo[l], NULL);
     }
+    InterlockedExchangePointer((PVOID volatile *)&g_DpActiveScanBo, NULL);
+    InterlockedExchangePointer((PVOID volatile *)&g_DpPendingScanBo, NULL);
     if (g_MpoScanReleaseEvtInit) {
         KeSetEvent(&g_MpoScanReleaseEvt, IO_NO_INCREMENT, FALSE);
     }
@@ -2590,6 +2635,7 @@ VOID DispAllocDestroyed(A740_ALLOCATION *Al)
 {
     BOOLEAN mpoHit = FALSE;
     BOOLEAN mpoHasRemaining = FALSE;
+    BOOLEAN dpBoHit = FALSE;
     if (!g_DispStarted || Al == NULL) {
         return;
     }
@@ -2608,6 +2654,14 @@ VOID DispAllocDestroyed(A740_ALLOCATION *Al)
         }
         if (g_MpoLayers[l].Enabled && g_MpoLayers[l].Alloc != NULL) {
             mpoHasRemaining = TRUE;
+        }
+    }
+    if (Al->Bo != NULL) {
+        if (InterlockedCompareExchangePointer((PVOID volatile *)&g_DpActiveScanBo, NULL, Al->Bo) == Al->Bo) {
+            dpBoHit = TRUE;
+        }
+        if (InterlockedCompareExchangePointer((PVOID volatile *)&g_DpPendingScanBo, NULL, Al->Bo) == Al->Bo) {
+            dpBoHit = TRUE;
         }
     }
     KeMemoryBarrier();
@@ -2649,48 +2703,64 @@ VOID DispAllocDestroyed(A740_ALLOCATION *Al)
         g_DpFlipAlloc = NULL;
     }
     KeReleaseMutex(&g_ScanLock, FALSE);
-    if (mpoHit && g_MpoScanReleaseEvtInit) {
+    if ((mpoHit || dpBoHit) && g_MpoScanReleaseEvtInit) {
         KeSetEvent(&g_MpoScanReleaseEvt, IO_NO_INCREMENT, FALSE);
     }
 }
 
 static BOOLEAN DispIsBoScanningWithFlipInFlight(const A740_BO *Bo, BOOLEAN AllowNoFlipSkip, BOOLEAN *OutHasPendingDiff, BOOLEAN *OutSkippedDeadlock)
 {
-    BOOLEAN flipQueued = (InterlockedCompareExchange(&g_MpoLayerSeq, 0, 0) !=
-                          InterlockedCompareExchange(&g_MpoLastCommittedSeq, 0, 0));
     if (OutHasPendingDiff != NULL) *OutHasPendingDiff = FALSE;
     if (OutSkippedDeadlock != NULL) *OutSkippedDeadlock = FALSE;
-    if (Bo == NULL || !g_DispStarted ||
-        InterlockedCompareExchange(&g_DisplayBlank, 0, 0) != 0 ||
-        InterlockedCompareExchange(&g_MpoActive, 0, 0) == 0) {
+    if (Bo == NULL || !g_DispStarted) {
         return FALSE;
     }
-    for (ULONG l = 0u; l < DPU9_MPO_MAX_PLANES; l++) {
-        A740_BO *pendBo = (A740_BO *)InterlockedCompareExchangePointer((PVOID volatile *)&g_MpoPendingScanBo[l], NULL, NULL);
-        A740_BO *actBo  = (A740_BO *)InterlockedCompareExchangePointer((PVOID volatile *)&g_MpoActiveScanBo[l], NULL, NULL);
-        if (pendBo == Bo) {
-            return TRUE;
-        }
-        if (actBo == Bo) {
-            if (pendBo != NULL && pendBo != Bo) {
+
+    /* Target 0 (Internal Dual-DSI Panel) */
+    if (InterlockedCompareExchange(&g_DisplayBlank, 0, 0) == 0 &&
+        InterlockedCompareExchange(&g_MpoActive, 0, 0) != 0) {
+        BOOLEAN flipQueued = (InterlockedCompareExchange(&g_MpoLayerSeq, 0, 0) !=
+                              InterlockedCompareExchange(&g_MpoLastCommittedSeq, 0, 0));
+        for (ULONG l = 0u; l < DPU9_MPO_MAX_PLANES; l++) {
+            A740_BO *pendBo = (A740_BO *)InterlockedCompareExchangePointer((PVOID volatile *)&g_MpoPendingScanBo[l], NULL, NULL);
+            A740_BO *actBo  = (A740_BO *)InterlockedCompareExchangePointer((PVOID volatile *)&g_MpoActiveScanBo[l], NULL, NULL);
+            int res = a740_disp_bo_scan_wait_needed(
+                pendBo == Bo, actBo == Bo,
+                (pendBo != NULL && pendBo != Bo),
+                flipQueued, AllowNoFlipSkip);
+            if (res == 2) {
                 if (OutHasPendingDiff != NULL) *OutHasPendingDiff = TRUE;
                 return TRUE;
             }
-            if (flipQueued) {
-                /* A replacement flip has already entered SetVidPnSourceAddress and is waiting
-                 * in DispScanThread for its GPU fence before arming g_MpoPendingScanBo. */
+            if (res == 1) {
                 return TRUE;
             }
-            if (AllowNoFlipSkip) {
-                /* Only the compositor itself (dwm.exe) can self-deadlock when no replacement
-                 * flip is in flight; non-compositor DirectComposition clients (Edge/Chrome/apps)
-                 * hand their replacement buffer to dwm.exe asynchronously BEFORE dwm.exe calls
-                 * SetVidPnSourceAddressWithMultiPlaneOverlay3, so skipping for client processes
-                 * lets them clear/overwrite the actively scanning front buffer (white flash!). */
+            if (res < 0) {
                 if (OutSkippedDeadlock != NULL) *OutSkippedDeadlock = TRUE;
-                return FALSE;
             }
+        }
+    }
+
+    /* Target 1 (External DP INTF_0 / CTL_2) — independent of g_DisplayBlank so Second-screen-only
+     * and Extend modes protect active DP zero-copy front buffers from mid-scanout GPU overwrites. */
+    if (InterlockedCompareExchange(&g_DpActive, 0, 0) != 0 &&
+        InterlockedCompareExchange(&g_DpVisible, 0, 0) != 0) {
+        A740_BO *dpPendBo = (A740_BO *)InterlockedCompareExchangePointer((PVOID volatile *)&g_DpPendingScanBo, NULL, NULL);
+        A740_BO *dpActBo  = (A740_BO *)InterlockedCompareExchangePointer((PVOID volatile *)&g_DpActiveScanBo, NULL, NULL);
+        BOOLEAN dpFlipQueued = (InterlockedCompareExchange(&g_DpScanPending, 0, 0) != 0);
+        int res = a740_disp_bo_scan_wait_needed(
+            dpPendBo == Bo, dpActBo == Bo,
+            (dpPendBo != NULL && dpPendBo != Bo),
+            dpFlipQueued, AllowNoFlipSkip);
+        if (res == 2) {
+            if (OutHasPendingDiff != NULL) *OutHasPendingDiff = TRUE;
             return TRUE;
+        }
+        if (res == 1) {
+            return TRUE;
+        }
+        if (res < 0) {
+            if (OutSkippedDeadlock != NULL) *OutSkippedDeadlock = TRUE;
         }
     }
     return FALSE;
@@ -4044,7 +4114,7 @@ VOID DispScanoutWork(VOID)
                             LONG64 dpPend = InterlockedCompareExchange64(&g_DpMpoPendingPresentId, 0, 0);
                             DispDpRecordCommittedFlip(g_DpFlipAddr, (ULONGLONG)dpPend, needFlip,
                                                       dpFrameBefore, dpCtlFlushBefore, dpFlushMask,
-                                                      (g_MdpVa != NULL) ? TRUE : FALSE);
+                                                      (g_MdpVa != NULL) ? TRUE : FALSE, NULL, TRUE);
                             g_DpScanCount++;
                             InterlockedExchange(&g_DpScanPending, 0);
                         }
@@ -4557,7 +4627,12 @@ static VOID DispDpPipelineDisable(VOID)
             KeStallExecutionProcessor(1u);
         }
         g_DpLastDirectPa = 0ULL;
+        InterlockedExchangePointer((PVOID volatile *)&g_DpActiveScanBo, NULL);
+        InterlockedExchangePointer((PVOID volatile *)&g_DpPendingScanBo, NULL);
         InterlockedExchange(&g_DpDirectFlipBusy, 0);
+        if (g_MpoScanReleaseEvtInit && KeGetCurrentIrql() <= DISPATCH_LEVEL) {
+            KeSetEvent(&g_MpoScanReleaseEvt, IO_NO_INCREMENT, FALSE);
+        }
 
         DispDpMakeMdpIo(&io);
         a740_dpu9_dp_disable(&io);
@@ -4658,6 +4733,8 @@ static BOOLEAN DispDpPipelineEnable(const A740_DP_TIMING *Timing)
         InterlockedExchange(&g_DpMpoPendingTicks, 0);
         InterlockedExchange(&g_DpMpoFlushFrameCount, 0);
         InterlockedExchange(&g_DpMpoFlushNeedsHwCheck, 0);
+        InterlockedExchangePointer((PVOID volatile *)&g_DpActiveScanBo, NULL);
+        InterlockedExchangePointer((PVOID volatile *)&g_DpPendingScanBo, NULL);
         g_DpCommittedAddr.QuadPart = 0;
         g_DpLatchedAddr.QuadPart = 0;
         InterlockedExchange(&g_DpVisible, 1);
@@ -4767,7 +4844,7 @@ static BOOLEAN DispTryImmediateDpDirectFlip(A740_ALLOCATION *Al, PHYSICAL_ADDRES
             a740_dpu9_dp_flip_dual(&io, (uint32_t)basePa, srcPitch, dstW, dualLm);
             g_DpLastDirectPa = basePa;
         }
-        DispDpRecordCommittedFlip(PrimaryAddr, PresentId, addrChanged, frameBefore, ctlFlushBefore, dpFlushMask, TRUE);
+        DispDpRecordCommittedFlip(PrimaryAddr, PresentId, addrChanged, frameBefore, ctlFlushBefore, dpFlushMask, TRUE, Al->Bo, TRUE);
         g_DpScanCount++;
         g_DpZeroCopyCount++;
         zcNum = g_DpZeroCopyCount;
@@ -4792,7 +4869,7 @@ static VOID DispDpScanoutWork(VOID)
          * still retire pending PresentId/address so dxgkrnl never hits TDR 0x117 waiting on Target 1! */
         if (g_DispStarted) {
             LONG64 pendingId = InterlockedCompareExchange64(&g_DpMpoPendingPresentId, 0, 0);
-            DispDpRecordCommittedFlip(g_DpFlipAddr, (ULONGLONG)pendingId, FALSE, 0u, 0u, 0u, FALSE);
+            DispDpRecordCommittedFlip(g_DpFlipAddr, (ULONGLONG)pendingId, FALSE, 0u, 0u, 0u, FALSE, NULL, TRUE);
         }
         return;
     }
@@ -4815,7 +4892,7 @@ static VOID DispDpScanoutWork(VOID)
                     if (!superseded) {
                         /* Never flip an unrendered stale backbuffer, while still promoting
                          * latched PresentId/address so dxgkrnl never hits VSync TDR 0x117. */
-                        DispDpRecordCommittedFlip(addr, (ULONGLONG)dpPendingId, FALSE, 0u, 0u, 0u, FALSE);
+                        DispDpRecordCommittedFlip(addr, (ULONGLONG)dpPendingId, FALSE, 0u, 0u, 0u, FALSE, NULL, FALSE);
                     }
                     KeReleaseMutex(&g_ScanLock, FALSE);
                     return;
@@ -4885,7 +4962,7 @@ static VOID DispDpScanoutWork(VOID)
                 }
                 DispDpRecordCommittedFlip(addr, (ULONGLONG)dpPendingId, addrChanged,
                                           frameBefore, ctlFlushBefore, dpFlushMask,
-                                          (g_MdpVa != NULL) ? TRUE : FALSE);
+                                          (g_MdpVa != NULL) ? TRUE : FALSE, al->Bo, TRUE);
                 g_DpScanCount++;
                 g_DpZeroCopyCount++;
                 InterlockedExchange(&g_DpDirectFlipBusy, 0);
@@ -4973,7 +5050,7 @@ static VOID DispDpScanoutWork(VOID)
                     }
                     DispDpRecordCommittedFlip(addr, (ULONGLONG)dpPendingId, addrChanged,
                                               frameBefore, ctlFlushBefore, dpFlushMask,
-                                              (g_MdpVa != NULL) ? TRUE : FALSE);
+                                              (g_MdpVa != NULL) ? TRUE : FALSE, NULL, TRUE);
                 }
                 g_DpScanCount++;
                 if (g_DpScanCount <= 10u || (g_DpScanCount % 300u) == 0u) {
@@ -6028,6 +6105,8 @@ NTSTATUS DispCommitVidPn(PDXGKRNL_INTERFACE Dxgk, const DXGKARG_COMMITVIDPN *A)
                 InterlockedExchange64(&g_DpMpoPendingPresentId, 0);
                 InterlockedExchange64(&g_DpMpoCommittedPresentId, 0);
                 InterlockedExchange64(&g_DpMpoLatchedPresentId, 0);
+                InterlockedExchangePointer((PVOID volatile *)&g_DpActiveScanBo, NULL);
+                InterlockedExchangePointer((PVOID volatile *)&g_DpPendingScanBo, NULL);
                 g_DpCommittedAddr.QuadPart = 0;
                 g_DpLatchedAddr.QuadPart = 0;
                 g_DpFlipAlloc = (A740_ALLOCATION *)A->hPrimaryAllocation;

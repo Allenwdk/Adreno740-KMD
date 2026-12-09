@@ -1398,6 +1398,27 @@ static NTSTATUS APIENTRY TgPresent(const HANDLE hContext, DXGKARG_PRESENT *A)
     ULONG i;
 
     if (A->Flags.Flip || A->Flags.RedirectedFlip) {
+        /* RedirectedFlip (client Flip-Model -> DWM composition):
+         * Turnip/DXVK uses VM_BIND (MSM_SUBMIT_NO_IMPLICIT), so DWM's Ring 0 compositor
+         * submit does not carry the client's BO in snapshot.bos[] and can preempt Ring 2
+         * mid-frame before the client finishes drawing (e.g. missing top/bottom UI bars).
+         * Wait on the source BO's in-flight producer GPU fence before releasing the buffer
+         * to dxgkrnl/DWM; never block DWM's own direct Flip path. */
+        if (A->Flags.RedirectedFlip && src != NULL && src->hDeviceSpecificAllocation != NULL &&
+            KeGetCurrentIrql() == PASSIVE_LEVEL) {
+            A740_ALLOCATION *srcAl = (A740_ALLOCATION *)src->hDeviceSpecificAllocation;
+            if (srcAl->Bo != NULL) {
+                ULONG waitFence = MsmBoMaxInFlightFence(srcAl->Bo);
+                if (waitFence != 0u && !HwIsFenceDonePublic(waitFence)) {
+                    static ULONG s_RedirWaitLogs = 0u;
+                    (void)HwWaitFenceEx(waitFence, 100u, FALSE);
+                    if (++s_RedirWaitLogs <= 8u) {
+                        LogPrint("ddi: RedirectedFlip synced producer fence=%u bo=%u (%ux%u)\n",
+                                 waitFence, srcAl->Bo->Handle, srcAl->Desc.width, srcAl->Desc.height);
+                    }
+                }
+            }
+        }
         return STATUS_SUCCESS;
     }
     if (A->DmaSize < 8u || A->DmaBufferPrivateDataSize < sizeof(A740_CMD) || c == NULL || A->pDmaBuffer == NULL) {
