@@ -360,7 +360,7 @@ NTSTATUS DispStart(PDXGKRNL_INTERFACE Dxgk);
 VOID     DispStop(VOID);
 VOID     DispGetPostInfo(DXGK_DISPLAY_INFORMATION *Info);
 VOID     DispAllocDestroyed(A740_ALLOCATION *Al);
-VOID     DispWaitBoNotScanning(A740_BO *Bo, ULONG TimeoutMs);
+VOID     DispWaitBoNotScanning(A740_BO *Bo, ULONG TimeoutMs, BOOLEAN AllowNoFlipSkip);
 VOID     DispScanoutLock(VOID);
 VOID     DispScanoutUnlock(VOID);
 VOID     DispVsyncEnable(BOOLEAN Enable);

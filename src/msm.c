@@ -3028,7 +3028,7 @@ NTSTATUS MsmEscape(struct topazgpu_escape *E, PVOID Owner)
         }
         KeReleaseMutex(&g_BoLock, FALSE);
         if (bo != NULL) {
-            DispWaitBoNotScanning(bo, w->timeout_ms);
+            DispWaitBoNotScanning(bo, w->timeout_ms, OwnerIsCritical(Owner));
             MsmBoRelease(bo);
         }
         E->ret = 0;

@@ -2654,7 +2654,7 @@ VOID DispAllocDestroyed(A740_ALLOCATION *Al)
     }
 }
 
-static BOOLEAN DispIsBoScanningWithFlipInFlight(const A740_BO *Bo, BOOLEAN *OutHasPendingDiff, BOOLEAN *OutSkippedDeadlock)
+static BOOLEAN DispIsBoScanningWithFlipInFlight(const A740_BO *Bo, BOOLEAN AllowNoFlipSkip, BOOLEAN *OutHasPendingDiff, BOOLEAN *OutSkippedDeadlock)
 {
     BOOLEAN flipQueued = (InterlockedCompareExchange(&g_MpoLayerSeq, 0, 0) !=
                           InterlockedCompareExchange(&g_MpoLastCommittedSeq, 0, 0));
@@ -2681,11 +2681,16 @@ static BOOLEAN DispIsBoScanningWithFlipInFlight(const A740_BO *Bo, BOOLEAN *OutH
                  * in DispScanThread for its GPU fence before arming g_MpoPendingScanBo. */
                 return TRUE;
             }
-            /* Neither hardware nor DispScanThread has any replacement flip in flight for Bo:
-             * blocking here would self-deadlock for the entire 25 ms timeout because no VBlank
-             * can ever replace Bo until the caller finishes rendering and presents! */
-            if (OutSkippedDeadlock != NULL) *OutSkippedDeadlock = TRUE;
-            return FALSE;
+            if (AllowNoFlipSkip) {
+                /* Only the compositor itself (dwm.exe) can self-deadlock when no replacement
+                 * flip is in flight; non-compositor DirectComposition clients (Edge/Chrome/apps)
+                 * hand their replacement buffer to dwm.exe asynchronously BEFORE dwm.exe calls
+                 * SetVidPnSourceAddressWithMultiPlaneOverlay3, so skipping for client processes
+                 * lets them clear/overwrite the actively scanning front buffer (white flash!). */
+                if (OutSkippedDeadlock != NULL) *OutSkippedDeadlock = TRUE;
+                return FALSE;
+            }
+            return TRUE;
         }
     }
     return FALSE;
@@ -2694,11 +2699,11 @@ static BOOLEAN DispIsBoScanningWithFlipInFlight(const A740_BO *Bo, BOOLEAN *OutH
 /* Emulate dxgmms2 primary-scanout write lock for Turnip/DXVK swapchains that submit GPU
  * rendering via DxgkDdiEscape(DRM_MSM_GEM_SUBMIT): block recycling a BO that DPU9 is
  * actively scanning (or has armed in CTL_FLUSH) until VBlank latches the next plane buffer. */
-VOID DispWaitBoNotScanning(A740_BO *Bo, ULONG TimeoutMs)
+VOID DispWaitBoNotScanning(A740_BO *Bo, ULONG TimeoutMs, BOOLEAN AllowNoFlipSkip)
 {
     BOOLEAN hasPend = FALSE, skippedDeadlock = FALSE;
     if (Bo == NULL || !g_MpoScanReleaseEvtInit || KeGetCurrentIrql() != PASSIVE_LEVEL ||
-        !DispIsBoScanningWithFlipInFlight(Bo, &hasPend, &skippedDeadlock)) {
+        !DispIsBoScanningWithFlipInFlight(Bo, AllowNoFlipSkip, &hasPend, &skippedDeadlock)) {
         if (skippedDeadlock) {
             InterlockedIncrement(&g_MpoScanWaitSkipped);
         }
@@ -2714,17 +2719,17 @@ VOID DispWaitBoNotScanning(A740_BO *Bo, ULONG TimeoutMs)
     LONGLONG maxTicks = (freq.QuadPart > 0) ? ((freq.QuadPart * (LONGLONG)TimeoutMs) / 1000LL) : 0LL;
     BOOLEAN timedOut = FALSE;
 
-    for (ULONG iter = 0u; iter < 16u; iter++) {
+    for (ULONG iter = 0u; iter < 32u; iter++) {
         hasPend = FALSE;
         skippedDeadlock = FALSE;
-        if (!DispIsBoScanningWithFlipInFlight(Bo, &hasPend, &skippedDeadlock)) {
+        if (!DispIsBoScanningWithFlipInFlight(Bo, AllowNoFlipSkip, &hasPend, &skippedDeadlock)) {
             if (skippedDeadlock) {
                 InterlockedIncrement(&g_MpoScanWaitSkipped);
             }
             break;
         }
         KeClearEvent(&g_MpoScanReleaseEvt);
-        if (!DispIsBoScanningWithFlipInFlight(Bo, &hasPend, &skippedDeadlock)) {
+        if (!DispIsBoScanningWithFlipInFlight(Bo, AllowNoFlipSkip, &hasPend, &skippedDeadlock)) {
             if (skippedDeadlock) {
                 InterlockedIncrement(&g_MpoScanWaitSkipped);
             }
