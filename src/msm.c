@@ -3018,6 +3018,22 @@ NTSTATUS MsmEscape(struct topazgpu_escape *E, PVOID Owner)
         E->ret = 0;
         return STATUS_SUCCESS;
     }
+    case TOPAZGPU_NR_WAIT_SCANOUT_IDLE: {
+        const struct topazgpu_wait_scanout_idle *w = (const struct topazgpu_wait_scanout_idle *)d;
+        A740_BO *bo = NULL;
+        KeWaitForSingleObject(&g_BoLock, Executive, KernelMode, FALSE, NULL);
+        bo = BoGet(w->handle);
+        if (bo != NULL) {
+            bo->Refs++;
+        }
+        KeReleaseMutex(&g_BoLock, FALSE);
+        if (bo != NULL) {
+            DispWaitBoNotScanning(bo, w->timeout_ms);
+            MsmBoRelease(bo);
+        }
+        E->ret = 0;
+        return STATUS_SUCCESS;
+    }
     case TOPAZGPU_NR_GET_CAP: {
         struct drm_get_cap *cap = (struct drm_get_cap *)d;
         if (cap->capability == DRM_CAP_SYNCOBJ || cap->capability == DRM_CAP_SYNCOBJ_TIMELINE) {

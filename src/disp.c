@@ -221,6 +221,12 @@ static A740_MPO_LAYER_STATE     g_MpoLayers[DPU9_MPO_MAX_PLANES];
 static volatile LONG            g_MpoLayerSeq = 0;      /* Seqlock: odd=writer active, even=stable */
 static volatile LONG            g_MpoLastCommittedSeq = 0; /* Last g_MpoLayerSeq committed to DPU9 HW */
 static A740_MPO_LAYER_LATCH     g_MpoLayerLatch[DPU9_MPO_MAX_PLANES];
+static A740_BO * volatile       g_MpoActiveScanBo[DPU9_MPO_MAX_PLANES];  /* BO currently scanned out by DPU9 */
+static A740_BO * volatile       g_MpoPendingScanBo[DPU9_MPO_MAX_PLANES]; /* BO armed in CTL_FLUSH awaiting VBlank */
+static volatile LONG            g_MpoScanReleased = 0;
+static volatile LONG            g_MpoScanWaitHits = 0;
+static KEVENT                   g_MpoScanReleaseEvt;
+static BOOLEAN                  g_MpoScanReleaseEvtInit = FALSE;
 static A740_MPO_FRAME_PLAN      g_ActiveMpoPlan;        /* Guarded by g_DirectFlipBusy */
 static ULONG                    g_MpoHwCommitCount = 0u;
 static ULONG                    g_MpoFastIflipCount = 0u;
@@ -1382,6 +1388,7 @@ static VOID DispRecordCommittedFlip(PHYSICAL_ADDRESS PrimaryAddr, ULONGLONG Pres
 }
 
 static VOID DispMpoRecordLayerCommit(ULONG LayerIdx, ULONGLONG PresentId,
+                                     A740_BO *NewBo,
                                      BOOLEAN HwChanged, ULONG FrameBeforeFlush,
                                      ULONG FrameAfterFlush,
                                      ULONG CtlFlushBefore, ULONG FlushMask, BOOLEAN HwCheck)
@@ -1402,8 +1409,19 @@ static VOID DispMpoRecordLayerCommit(ULONG LayerIdx, ULONGLONG PresentId,
                                          FrameBeforeFlush, prevFrame, 0)) {
                 LONG64 prevCommId = InterlockedCompareExchange64(&st->CommittedPresentId, 0, 0);
                 if (InterlockedCompareExchange(&st->FlushPendingSeq, 0, prevSeq) == prevSeq) {
+                    A740_BO *latchedBo = (A740_BO *)InterlockedExchangePointer(
+                        (PVOID volatile *)&g_MpoPendingScanBo[LayerIdx], NULL);
+                    A740_BO *oldBo = (A740_BO *)InterlockedExchangePointer(
+                        (PVOID volatile *)&g_MpoActiveScanBo[LayerIdx], latchedBo);
                     InterlockedExchange64(&st->LatchedPresentId, prevCommId);
                     InterlockedExchange(&st->PendingTicks, 0);
+                    if (oldBo != latchedBo) {
+                        if (g_MpoScanReleaseEvtInit && KeGetCurrentIrql() <= DISPATCH_LEVEL) {
+                            KeSetEvent(&g_MpoScanReleaseEvt, IO_NO_INCREMENT, FALSE);
+                        } else {
+                            InterlockedExchange(&g_MpoScanReleased, 1);
+                        }
+                    }
                 }
             }
         }
@@ -1415,6 +1433,7 @@ static VOID DispMpoRecordLayerCommit(ULONG LayerIdx, ULONGLONG PresentId,
         if (seq == 0) {
             seq = InterlockedIncrement(&g_MpoSeqGen);
         }
+        InterlockedExchangePointer((PVOID volatile *)&g_MpoPendingScanBo[LayerIdx], NewBo);
         InterlockedExchange(&st->FlushFrameCount, (LONG)FrameAfterFlush);
         InterlockedExchange(&st->FlushMask, (LONG)(FlushMask ? FlushMask : g_ActiveFlushMask));
         InterlockedExchange(&st->NeedsHwCheck, HwCheck ? 1 : 0);
@@ -1422,7 +1441,17 @@ static VOID DispMpoRecordLayerCommit(ULONG LayerIdx, ULONGLONG PresentId,
         KeMemoryBarrier();
         InterlockedExchange(&st->FlushPendingSeq, seq);
     } else if (InterlockedCompareExchange(&st->FlushPendingSeq, 0, 0) == 0) {
+        A740_BO *oldBo = (A740_BO *)InterlockedExchangePointer(
+            (PVOID volatile *)&g_MpoActiveScanBo[LayerIdx], NewBo);
+        InterlockedExchangePointer((PVOID volatile *)&g_MpoPendingScanBo[LayerIdx], NULL);
         InterlockedExchange64(&st->LatchedPresentId, (LONG64)PresentId);
+        if (oldBo != NewBo) {
+            if (g_MpoScanReleaseEvtInit && KeGetCurrentIrql() <= DISPATCH_LEVEL) {
+                KeSetEvent(&g_MpoScanReleaseEvt, IO_NO_INCREMENT, FALSE);
+            } else {
+                InterlockedExchange(&g_MpoScanReleased, 1);
+            }
+        }
     }
 }
 
@@ -1434,7 +1463,9 @@ static VOID DispMpoSyncTouchedLayers(BOOLEAN HwChanged, ULONG FrameBefore,
     }
     for (ULONG l = 0u; l < DPU9_MPO_MAX_PLANES; l++) {
         if (g_MpoLayers[l].Touched) {
-            DispMpoRecordLayerCommit(l, g_MpoLayers[l].PresentId, HwChanged,
+            A740_BO *bo = (g_MpoLayers[l].Enabled && g_MpoLayers[l].Alloc != NULL)
+                        ? g_MpoLayers[l].Alloc->Bo : NULL;
+            DispMpoRecordLayerCommit(l, g_MpoLayers[l].PresentId, bo, HwChanged,
                                      FrameBefore, FrameBefore, CtlFlushBefore, FlushMask, HwCheck);
         }
     }
@@ -1528,6 +1559,13 @@ static BOOLEAN VsyncNotifyRoutine(PVOID Ctx)
             if (latched) {
                 LONG64 commId = InterlockedCompareExchange64(&st->CommittedPresentId, 0, 0);
                 if (InterlockedCompareExchange(&st->FlushPendingSeq, 0, lSeq) == lSeq) {
+                    A740_BO *latchedBo = (A740_BO *)InterlockedExchangePointer(
+                        (PVOID volatile *)&g_MpoPendingScanBo[l], NULL);
+                    A740_BO *oldBo = (A740_BO *)InterlockedExchangePointer(
+                        (PVOID volatile *)&g_MpoActiveScanBo[l], latchedBo);
+                    if (oldBo != latchedBo) {
+                        InterlockedExchange(&g_MpoScanReleased, 1);
+                    }
                     if (l == 1u) {
                         ULONG vLn = hwCanCheck ? MmioR32(g_MdpVa, DPU_INTF1_OFFSET + DPU_INTF_LINE_COUNT_REG) : 0u;
                         InterlockedExchange(&g_DbgL1VsyncCtlFlush, (LONG)hwCtlFlush);
@@ -1859,6 +1897,9 @@ static VOID VsyncTimerCb(PEX_TIMER Timer, PVOID Ctx)
         (void)g_DispDxgk.DxgkCbSynchronizeExecution(
             g_DispDxgk.DeviceHandle, VsyncNotifyRoutine, NULL, 0, &ret);
     }
+    if (g_MpoScanReleaseEvtInit && InterlockedExchange(&g_MpoScanReleased, 0) != 0) {
+        KeSetEvent(&g_MpoScanReleaseEvt, IO_NO_INCREMENT, FALSE);
+    }
     /* Re-arm one-shot high-res timer phase-locked to hardware DPU9 INTF_1 VBlank */
     KeAcquireSpinLock(&g_VsyncLock, &irql);
     if (g_DispStarted && g_VsyncTimer != NULL && InterlockedCompareExchange(&g_VsyncEnabled, 0, 0) != 0) {
@@ -2161,6 +2202,13 @@ NTSTATUS DispStart(PDXGKRNL_INTERFACE Dxgk)
         return STATUS_INSUFFICIENT_RESOURCES;
     }
     KeInitializeDpc(&g_ScanDpc, ScanDpc, NULL);
+    KeInitializeEvent(&g_MpoScanReleaseEvt, NotificationEvent, FALSE);
+    g_MpoScanReleaseEvtInit = TRUE;
+    for (ULONG l = 0u; l < DPU9_MPO_MAX_PLANES; l++) {
+        InterlockedExchangePointer((PVOID volatile *)&g_MpoActiveScanBo[l], NULL);
+        InterlockedExchangePointer((PVOID volatile *)&g_MpoPendingScanBo[l], NULL);
+    }
+    InterlockedExchange(&g_MpoScanReleased, 0);
     g_DispStarted = TRUE;
 
     /* Hardware-backed EX_TIMER_HIGH_RESOLUTION timers (g_VsyncTimer / g_DpVsyncTimer) already deliver
@@ -2357,6 +2405,13 @@ VOID DispStop(VOID)
     g_FlipAlloc = NULL;
     RtlZeroMemory(g_MpoLayers, sizeof(g_MpoLayers));
     RtlZeroMemory(g_MpoLayerLatch, sizeof(g_MpoLayerLatch));
+    for (ULONG l = 0u; l < DPU9_MPO_MAX_PLANES; l++) {
+        InterlockedExchangePointer((PVOID volatile *)&g_MpoActiveScanBo[l], NULL);
+        InterlockedExchangePointer((PVOID volatile *)&g_MpoPendingScanBo[l], NULL);
+    }
+    if (g_MpoScanReleaseEvtInit) {
+        KeSetEvent(&g_MpoScanReleaseEvt, IO_NO_INCREMENT, FALSE);
+    }
     RtlZeroMemory(&g_ActiveMpoPlan, sizeof(g_ActiveMpoPlan));
     g_LutActive = FALSE;
     if (g_ShadowVa != NULL) {
@@ -2399,6 +2454,10 @@ VOID DispAllocDestroyed(A740_ALLOCATION *Al)
     InterlockedIncrement(&g_MpoLayerSeq);
     KeMemoryBarrier();
     for (ULONG l = 0u; l < DPU9_MPO_MAX_PLANES; l++) {
+        if (Al->Bo != NULL) {
+            (void)InterlockedCompareExchangePointer((PVOID volatile *)&g_MpoActiveScanBo[l], NULL, Al->Bo);
+            (void)InterlockedCompareExchangePointer((PVOID volatile *)&g_MpoPendingScanBo[l], NULL, Al->Bo);
+        }
         if (g_MpoLayers[l].Alloc == Al) {
             g_MpoLayers[l].Enabled = FALSE;
             g_MpoLayers[l].Alloc = NULL;
@@ -2447,6 +2506,66 @@ VOID DispAllocDestroyed(A740_ALLOCATION *Al)
         g_DpFlipAlloc = NULL;
     }
     KeReleaseMutex(&g_ScanLock, FALSE);
+    if (mpoHit && g_MpoScanReleaseEvtInit) {
+        KeSetEvent(&g_MpoScanReleaseEvt, IO_NO_INCREMENT, FALSE);
+    }
+}
+
+static BOOLEAN DispIsBoScanningNow(const A740_BO *Bo)
+{
+    if (Bo == NULL || !g_DispStarted ||
+        InterlockedCompareExchange(&g_DisplayBlank, 0, 0) != 0 ||
+        InterlockedCompareExchange(&g_MpoActive, 0, 0) == 0) {
+        return FALSE;
+    }
+    for (ULONG l = 0u; l < DPU9_MPO_MAX_PLANES; l++) {
+        if (InterlockedCompareExchangePointer((PVOID volatile *)&g_MpoActiveScanBo[l], NULL, NULL) == (PVOID)Bo ||
+            InterlockedCompareExchangePointer((PVOID volatile *)&g_MpoPendingScanBo[l], NULL, NULL) == (PVOID)Bo) {
+            return TRUE;
+        }
+    }
+    return FALSE;
+}
+
+/* Emulate dxgmms2 primary-scanout write lock for Turnip/DXVK swapchains that submit GPU
+ * rendering via DxgkDdiEscape(DRM_MSM_GEM_SUBMIT): block recycling a BO that DPU9 is
+ * actively scanning (or has armed in CTL_FLUSH) until VBlank latches the next plane buffer. */
+VOID DispWaitBoNotScanning(A740_BO *Bo, ULONG TimeoutMs)
+{
+    if (Bo == NULL || !g_MpoScanReleaseEvtInit || KeGetCurrentIrql() != PASSIVE_LEVEL ||
+        !DispIsBoScanningNow(Bo)) {
+        return;
+    }
+    InterlockedIncrement(&g_MpoScanWaitHits);
+    if (TimeoutMs == 0u || TimeoutMs > 40u) {
+        TimeoutMs = 25u;
+    }
+    LARGE_INTEGER freq = { 0 };
+    LARGE_INTEGER t0 = KeQueryPerformanceCounter(&freq);
+    LONGLONG maxTicks = (freq.QuadPart > 0) ? ((freq.QuadPart * (LONGLONG)TimeoutMs) / 1000LL) : 0LL;
+
+    for (ULONG iter = 0u; iter < 12u; iter++) {
+        if (!DispIsBoScanningNow(Bo)) {
+            return;
+        }
+        KeClearEvent(&g_MpoScanReleaseEvt);
+        if (!DispIsBoScanningNow(Bo)) {
+            return;
+        }
+        LARGE_INTEGER now = KeQueryPerformanceCounter(NULL);
+        LONGLONG remMs = (maxTicks > 0 && now.QuadPart >= t0.QuadPart)
+                       ? (((t0.QuadPart + maxTicks - now.QuadPart) * 1000LL) / freq.QuadPart)
+                       : (LONGLONG)TimeoutMs;
+        if (remMs <= 0LL) {
+            return;
+        }
+        if (remMs > 5LL) {
+            remMs = 5LL;
+        }
+        LARGE_INTEGER delay;
+        delay.QuadPart = -(remMs * 10000LL);
+        (void)KeWaitForSingleObject(&g_MpoScanReleaseEvt, Executive, KernelMode, FALSE, &delay);
+    }
 }
 
 VOID DispScanoutLock(VOID)
@@ -4724,6 +4843,13 @@ NTSTATUS DispSetSourceAddress(const DXGKARG_SETVIDPNSOURCEADDRESS *A)
             g_MpoLayers[l].Alloc = NULL;
             g_MpoLayers[l].PresentId = 0ULL;
             InterlockedExchange(&g_MpoLayerLatch[l].Active, 0);
+            InterlockedExchangePointer((PVOID volatile *)&g_MpoActiveScanBo[l], NULL);
+            InterlockedExchangePointer((PVOID volatile *)&g_MpoPendingScanBo[l], NULL);
+        }
+        if (g_MpoScanReleaseEvtInit && KeGetCurrentIrql() <= DISPATCH_LEVEL) {
+            KeSetEvent(&g_MpoScanReleaseEvt, IO_NO_INCREMENT, FALSE);
+        } else {
+            InterlockedExchange(&g_MpoScanReleased, 1);
         }
         KeMemoryBarrier();
         InterlockedIncrement(&g_MpoLayerSeq);
@@ -6825,7 +6951,7 @@ static VOID DispMpoCommitPlanLocked(
                                       (cRes.full_reconfig != 0u ||
                                        (cRes.layer_flushed_mask & (1u << l)) != 0u));
             ULONG fMask = Plan->layer_flush_mask[l] ? Plan->layer_flush_mask[l] : cRes.flush_written;
-            DispMpoRecordLayerCommit(l, Layers[l].PresentId, hwChg,
+            DispMpoRecordLayerCommit(l, Layers[l].PresentId, Layers[l].Alloc->Bo, hwChg,
                                      frameBefore, frameAfter, ctlFlushBefore, fMask, g_IntfTimingValid);
             if (l == 0u) {
                 DispRecordCommittedFlip(Layers[0].SegAddr, Layers[0].PresentId,
@@ -6838,7 +6964,7 @@ static VOID DispMpoCommitPlanLocked(
              * Never clear Active here or dxgkrnl stalls 2000ms and fires TDR 0x117! */
             BOOLEAN hwChg = (BOOLEAN)(cRes.flush_written != 0u && cRes.full_reconfig != 0u);
             ULONG fMask = Plan->sspp_flush_mask | DPU9_MPO_FLUSH_CTL;
-            DispMpoRecordLayerCommit(l, Layers[l].PresentId, hwChg,
+            DispMpoRecordLayerCommit(l, Layers[l].PresentId, NULL, hwChg,
                                      frameBefore, frameAfter, ctlFlushBefore, fMask, g_IntfTimingValid);
         }
     }
@@ -6868,11 +6994,12 @@ static VOID DispMpoCommitPlanLocked(
         ULONG l1BoF = (Layers[1].Alloc && Layers[1].Alloc->Bo) ? Layers[1].Alloc->Bo->LastFence : 0u;
         ULONG l1FastF = (Layers[1].Alloc && Layers[1].Alloc->Bo) ? MsmBoLastFenceFast(Layers[1].Alloc->Bo) : 0u;
         ULONG hwDone = HwCompletedFence();
-        LogPrint("disp: MPO3 HW commit #%u stages=%u pipes=%u iflip=%u(tot=%u) reconfig=%u multiTot=%u fetch=0x%x flush=0x%x udr=%u fr=%u/%u ln=%u flB=0x%x flA=0x%x v=(fl=0x%x,ln=%ld,fr=%ld/%ld,tk=%ld) L0=(%llu,0x%x) L1=(%llu,0x%x,in=0x%x,ctx=%u,pC=%u,inAl=%p,bf=%u,ff=%u,dn=%u,lat=%lld,seq=%ld)\n",
+        LogPrint("disp: MPO3 HW commit #%u stages=%u pipes=%u iflip=%u(tot=%u) reconfig=%u multiTot=%u fetch=0x%x flush=0x%x udr=%u fr=%u/%u ln=%u flB=0x%x flA=0x%x sw=%ld v=(fl=0x%x,ln=%ld,fr=%ld/%ld,tk=%ld) L0=(%llu,0x%x) L1=(%llu,0x%x,in=0x%x,ctx=%u,pC=%u,inAl=%p,bf=%u,ff=%u,dn=%u,lat=%lld,seq=%ld)\n",
                  g_MpoHwCommitCount, Plan->stage_count, Plan->pipe_count,
                  cRes.fast_iflip, g_MpoFastIflipCount, cRes.full_reconfig,
                  g_MpoMultiPlaneCommitCount, Plan->fetch_pipe_active, cRes.flush_written,
                  udrCnt, frameBefore, frameAfter, lineNow, ctlFlushBefore, ctlFlushAfter,
+                 InterlockedCompareExchange(&g_MpoScanWaitHits, 0, 0),
                  (ULONG)InterlockedCompareExchange(&g_DbgL1VsyncCtlFlush, 0, 0),
                  InterlockedCompareExchange(&g_DbgL1VsyncLine, 0, 0),
                  InterlockedCompareExchange(&g_DbgL1VsyncFrame, 0, 0),
