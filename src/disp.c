@@ -5232,66 +5232,13 @@ NTSTATUS DispSetVisibility(const DXGKARG_SETVIDPNSOURCEVISIBILITY *A)
             LogPrint("disp: SetVidPnSourceVisibility(tgt0) src=%u vis=%u\n", A->VidPnSourceId, A->Visible);
         }
         if (!A->Visible) {
-            /* Do NOT power off KTZ8866 physical backlight here: DWM/dxgkrnl toggles
-             * SetVidPnSourceVisibility(0/1) transiently during mode/swapchain switches,
-             * which would strobe the LED backlight! True panel power-off is handled by
-             * DispCommitVidPn (!hasTgt0 / PathPoweredOff), DispSetPowerState, and ConsoleDisplayCb. */
+            /* Do NOT power off KTZ8866 physical backlight or copy 24 MB from WC memory here:
+             * DWM/dxgkrnl toggles SetVidPnSourceVisibility(0->1) repeatedly on ESC / fullscreen
+             * transitions / UAC with no refresh-rate change! True panel power-off is handled by
+             * DispCommitVidPn (!hasTgt0 / PathPoweredOff), DispSetPowerState, and ConsoleDisplayCb,
+             * while DFPS freeze-frame snapshot is taken strictly in DispCommitVidPn when g_HwPanelHz != hz. */
             InterlockedExchange(&g_DisplayBlank, 1);
-            /* Snapshot live desktop into g_FbVa (freeze-frame) so DFPS 120<->144Hz mode switches
-             * never flash black while DWM recreates swapchains. */
-            if (KeGetCurrentIrql() == PASSIVE_LEVEL && g_ScanLockInit && g_FbVa != NULL && g_FbBytes > 0u) {
-                KeWaitForSingleObject(&g_ScanLock, Executive, KernelMode, FALSE, NULL);
-                if (g_LastDirectPa != 0ULL) {
-                    A740_ALLOCATION *al = (A740_ALLOCATION *)InterlockedCompareExchangePointer((PVOID volatile *)&g_FlipAlloc, NULL, NULL);
-                    if (al != NULL && InterlockedCompareExchange(&g_FreezeInFb, 0, 0) == 0) {
-                        if (al->Bo != NULL && al->Bo->LastFence != 0u) {
-                            (void)HwWaitFenceEx(al->Bo->LastFence, 50u, FALSE);
-                        }
-                        if (!DispIsSampledBlack(al)) {
-                            PUCHAR src = AllocPixels(al);
-                            ULONG srcPitch = al->Desc.pitch ? al->Desc.pitch : g_PostInfo.Pitch;
-                            if (src != NULL && srcPitch >= 4u) {
-                                ULONG copyW = g_PostInfo.Width;
-                                ULONG copyH = g_PostInfo.Height;
-                                ULONG pitchW = srcPitch / 4u;
-                                ULONG sizeH = (ULONG)(al->Size / srcPitch);
-                                if (al->Desc.width != 0 && al->Desc.width < copyW) copyW = al->Desc.width;
-                                if (al->Desc.height != 0 && al->Desc.height < copyH) copyH = al->Desc.height;
-                                if (pitchW < copyW) copyW = pitchW;
-                                if (sizeH < copyH) copyH = sizeH;
-                                BOOLEAN isRgba = (al->Desc.format == 32u);
-                                SIZE_T rowBytes = (SIZE_T)copyW * 4u;
-                                for (ULONG row = 0; row < copyH; row++) {
-                                    const UCHAR *srcRow = src + (SIZE_T)row * srcPitch;
-                                    PUCHAR fbRow = (PUCHAR)g_FbVa + (SIZE_T)row * g_PostInfo.Pitch;
-                                    if (isRgba) {
-                                        const ULONG *s32 = (const ULONG *)srcRow;
-                                        PULONG d32 = (PULONG)fbRow;
-                                        for (ULONG x = 0; x < copyW; x++) {
-                                            ULONG px = s32[x];
-                                            d32[x] = (px & 0xFF00FF00u) | ((px & 0x00FF0000u) >> 16) | ((px & 0x000000FFu) << 16);
-                                        }
-                                    } else {
-                                        RtlCopyMemory(fbRow, srcRow, rowBytes);
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    DispRevertToSplashFb();
-                    InterlockedExchange(&g_FreezeInFb, 1);
-                }
-                {
-                    LARGE_INTEGER qFreq = {0};
-                    LARGE_INTEGER qNow = KeQueryPerformanceCounter(&qFreq);
-                    if (qFreq.QuadPart > 0) {
-                        InterlockedExchange64(&g_ModeSwitchUntilQpc, qNow.QuadPart + (qFreq.QuadPart / 2LL)); /* 500 ms */
-                    }
-                    InterlockedExchange(&g_DfpsHoldLogCnt, 0);
-                }
-                g_ShadowDirty = TRUE;
-                KeReleaseMutex(&g_ScanLock, FALSE);
-            }
+            g_ShadowDirty = TRUE;
         } else {
             DispExitLowPower();
             InterlockedExchange(&g_DisplayBlank, 0);
@@ -5850,6 +5797,53 @@ NTSTATUS DispCommitVidPn(PDXGKRNL_INTERFACE Dxgk, const DXGKARG_COMMITVIDPN *A)
     if (hasTgt0 && (hz == 60u || hz == 120u || hz == 144u)) {
         LONG prev = InterlockedExchange(&g_TargetHz, (LONG)hz);
         if (g_HwPanelHz != hz) {
+            /* Snapshot live desktop into g_FbVa ONLY on actual DFPS refresh-rate switches
+             * so 120<->144Hz mode switches stay zero-flash without stalling ESC/fullscreen vis=0! */
+            if (KeGetCurrentIrql() == PASSIVE_LEVEL && g_ScanLockInit && g_FbVa != NULL && g_FbBytes > 0u) {
+                KeWaitForSingleObject(&g_ScanLock, Executive, KernelMode, FALSE, NULL);
+                if (g_LastDirectPa != 0ULL) {
+                    A740_ALLOCATION *al = (A740_ALLOCATION *)InterlockedCompareExchangePointer((PVOID volatile *)&g_FlipAlloc, NULL, NULL);
+                    if (al != NULL && InterlockedCompareExchange(&g_FreezeInFb, 0, 0) == 0) {
+                        if (al->Bo != NULL && al->Bo->LastFence != 0u) {
+                            (void)HwWaitFenceEx(al->Bo->LastFence, 50u, FALSE);
+                        }
+                        if (!DispIsSampledBlack(al)) {
+                            PUCHAR src = AllocPixels(al);
+                            ULONG srcPitch = al->Desc.pitch ? al->Desc.pitch : g_PostInfo.Pitch;
+                            if (src != NULL && srcPitch >= 4u) {
+                                ULONG copyW = g_PostInfo.Width;
+                                ULONG copyH = g_PostInfo.Height;
+                                ULONG pitchW = srcPitch / 4u;
+                                ULONG sizeH = (ULONG)(al->Size / srcPitch);
+                                if (al->Desc.width != 0 && al->Desc.width < copyW) copyW = al->Desc.width;
+                                if (al->Desc.height != 0 && al->Desc.height < copyH) copyH = al->Desc.height;
+                                if (pitchW < copyW) copyW = pitchW;
+                                if (sizeH < copyH) copyH = sizeH;
+                                BOOLEAN isRgba = (al->Desc.format == 32u);
+                                SIZE_T rowBytes = (SIZE_T)copyW * 4u;
+                                for (ULONG row = 0; row < copyH; row++) {
+                                    const UCHAR *srcRow = src + (SIZE_T)row * srcPitch;
+                                    PUCHAR fbRow = (PUCHAR)g_FbVa + (SIZE_T)row * g_PostInfo.Pitch;
+                                    if (isRgba) {
+                                        const ULONG *s32 = (const ULONG *)srcRow;
+                                        PULONG d32 = (PULONG)fbRow;
+                                        for (ULONG x = 0; x < copyW; x++) {
+                                            ULONG px = s32[x];
+                                            d32[x] = (px & 0xFF00FF00u) | ((px & 0x00FF0000u) >> 16) | ((px & 0x000000FFu) << 16);
+                                        }
+                                    } else {
+                                        RtlCopyMemory(fbRow, srcRow, rowBytes);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    DispRevertToSplashFb();
+                    InterlockedExchange(&g_FreezeInFb, 1);
+                }
+                g_ShadowDirty = TRUE;
+                KeReleaseMutex(&g_ScanLock, FALSE);
+            }
             if (DispHwSetRefreshHz(hz)) {
                 g_HwPanelHz = hz;
             }
