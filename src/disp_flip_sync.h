@@ -123,4 +123,26 @@ static inline int a740_disp_flip_wait_aborted(
     return tgt0_blank ? 1 : 0;
 }
 
+/*
+ * Determine whether a DxgkDdiPresent Blt/Fill destination allocation targets
+ * a given display target (Target 0 internal DSI or Target 1 external DP).
+ *
+ * Non-primary offscreen / shadow / staging / GDI / UMD surfaces default to
+ * Desc.vidpn == 0 without TOPAZGPU_ALLOC_F_PRIMARY. In Second-screen-only
+ * (g_Tgt1SrcId == 0) or Clone mode, matching on vidpn alone without requiring
+ * TOPAZGPU_ALLOC_F_PRIMARY would hijack g_DpFlipAlloc with a small offscreen
+ * window surface (e.g. a 1071x76 CEF marquee strip) and stretch it fullscreen.
+ */
+static inline int a740_disp_present_matches_target(
+    int is_current_flip_alloc,
+    int is_primary_alloc,
+    int32_t tgt_src_id,
+    uint32_t dst_vidpn
+) {
+    if (is_current_flip_alloc) {
+        return 1;
+    }
+    return (is_primary_alloc && tgt_src_id >= 0 && tgt_src_id == (int32_t)dst_vidpn) ? 1 : 0;
+}
+
 #endif /* A740_DISP_FLIP_SYNC_H */

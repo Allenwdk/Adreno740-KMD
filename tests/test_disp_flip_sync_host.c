@@ -159,11 +159,44 @@ static void test_target_aware_flip_wait_abort(void) {
     printf("[PASS] test_target_aware_flip_wait_abort\n");
 }
 
+static void test_present_target_primary_guard(void) {
+    /* 1. Second-screen-only (tgt0=-1, tgt1=0):
+     *    Non-primary offscreen / CEF marquee surface (vidpn=0, primary=0, not active flip)
+     *    MUST NEVER match Target 1 (external DP) or Target 0! */
+    assert(a740_disp_present_matches_target(0, 0, -1, 0u) == 0);
+    assert(a740_disp_present_matches_target(0, 0,  0, 0u) == 0);
+
+    /* Real primary on vidpn=0 matches Target 1 only */
+    assert(a740_disp_present_matches_target(0, 1, -1, 0u) == 0);
+    assert(a740_disp_present_matches_target(0, 1,  0, 0u) == 1);
+
+    /* 2. Clone mode (tgt0=0, tgt1=0):
+     *    Non-primary surface rejected on BOTH targets; real primary matches BOTH targets
+     *    (so Clone scaled blit via DispBlitScaledAspect keeps working). */
+    assert(a740_disp_present_matches_target(0, 0, 0, 0u) == 0);
+    assert(a740_disp_present_matches_target(0, 1, 0, 0u) == 1);
+
+    /* 3. Extend mode (tgt0=0, tgt1=1):
+     *    Each primary matches only its own target; non-primary rejected on both. */
+    assert(a740_disp_present_matches_target(0, 1, 0, 0u) == 1);
+    assert(a740_disp_present_matches_target(0, 1, 1, 0u) == 0);
+    assert(a740_disp_present_matches_target(0, 1, 0, 1u) == 0);
+    assert(a740_disp_present_matches_target(0, 1, 1, 1u) == 1);
+    assert(a740_disp_present_matches_target(0, 0, 1, 1u) == 0);
+
+    /* 4. Active flip allocation direct GDI update always matches its target */
+    assert(a740_disp_present_matches_target(1, 0, -1, 0u) == 1);
+    assert(a740_disp_present_matches_target(1, 0,  0, 0u) == 1);
+
+    printf("[PASS] test_present_target_primary_guard\n");
+}
+
 int main(void) {
     test_dpu_latch_confirmation();
     test_mpo3_single_plane_validation();
     test_three_stage_flip_protocol();
     test_target_aware_flip_wait_abort();
-    printf("ALL 4 disp_flip_sync HOST SUITES PASSED!\n");
+    test_present_target_primary_guard();
+    printf("ALL 5 disp_flip_sync HOST SUITES PASSED!\n");
     return 0;
 }

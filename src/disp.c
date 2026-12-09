@@ -3348,22 +3348,31 @@ VOID DispPresentRects(A740_ALLOCATION *Dst, const UCHAR *DstPixels, const RECT *
 {
     ULONG i;
     ULONG dstPitch;
-    BOOLEAN forTgt0, forTgt1;
+    A740_ALLOCATION *curTgt0, *curTgt1;
+    BOOLEAN isPrimary, forTgt0, forTgt1;
 
     if (!g_DispStarted || g_FbVa == NULL || Dst == NULL || DstPixels == NULL || Rects == NULL || Count == 0) {
         return;
     }
-    forTgt0 = (InterlockedCompareExchange(&g_Tgt0SrcId, 0, 0) == (LONG)Dst->Desc.vidpn) || (Dst == g_FlipAlloc);
-    forTgt1 = (InterlockedCompareExchange(&g_Tgt1SrcId, 0, 0) == (LONG)Dst->Desc.vidpn) || (Dst == g_DpFlipAlloc);
+    isPrimary = (BOOLEAN)((Dst->Desc.flags & TOPAZGPU_ALLOC_F_PRIMARY) != 0u);
+    curTgt0 = (A740_ALLOCATION *)InterlockedCompareExchangePointer((PVOID volatile *)&g_FlipAlloc, NULL, NULL);
+    curTgt1 = (A740_ALLOCATION *)InterlockedCompareExchangePointer((PVOID volatile *)&g_DpFlipAlloc, NULL, NULL);
+    forTgt0 = (BOOLEAN)(a740_disp_present_matches_target(
+        Dst == curTgt0, isPrimary,
+        (int32_t)InterlockedCompareExchange(&g_Tgt0SrcId, 0, 0),
+        (uint32_t)Dst->Desc.vidpn) != 0);
+    forTgt1 = (BOOLEAN)(a740_disp_present_matches_target(
+        Dst == curTgt1, isPrimary,
+        (int32_t)InterlockedCompareExchange(&g_Tgt1SrcId, 0, 0),
+        (uint32_t)Dst->Desc.vidpn) != 0);
     if (forTgt1 && InterlockedCompareExchange(&g_DpActive, 0, 0) != 0) {
-        InterlockedExchangePointer((PVOID volatile *)&g_DpFlipAlloc, Dst);
+        if (Dst != curTgt1) {
+            InterlockedExchangePointer((PVOID volatile *)&g_DpFlipAlloc, Dst);
+        }
         InterlockedExchange(&g_DpScanPending, 1);
         DispKickScanout();
     }
     if (!forTgt0) {
-        return;
-    }
-    if (Dst != g_FlipAlloc && !(Dst->Desc.flags & TOPAZGPU_ALLOC_F_PRIMARY)) {
         return;
     }
 
