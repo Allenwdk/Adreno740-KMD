@@ -1225,6 +1225,63 @@ static BOOLEAN DpEnsureQmpGccClocks(DP_KERNEL_IO_CTX *k)
     return ok;
 }
 
+/*
+ * Check whether SM8550 DWC3 USB30 host controller (0x0A600000) is active with
+ * an attached/training USB 2.0 (PORTSC0) or USB 3.0 (PORTSC1) hub/device.
+ *
+ * CRITICAL SM8550 COEXISTENCE INVARIANT:
+ * Under Windows inbox usbxhci.sys, clearing QMP_DP_COM_USB3_MODE (Pin C 4-lane
+ * DP-only) stops QMP's 125 MHz usb3_phy_pipe_clk. If a USB hub/device is
+ * attached or training (e.g. a USB-C monitor's built-in TI TUSB8041 hub
+ * carrying keyboard/mouse or a USB-C dock), usbxhci.sys issues USBCMD.HCRST
+ * when the USB3 link drops, which times out without pipe_clk (Event 14 / Code
+ * 43) and powers down DWC3, killing BOTH USB 3.0 and USB 2.0 permanently until
+ * reboot. Using Pin D (QMP USB3_MODE|DP_MODE, 2-lane DP on TX2/RX2 + live USB3
+ * PHY on TX1/RX1) keeps the native 125 MHz pipe_clk running continuously while
+ * driving 1080p60/1440p60/4K30 (HBR2) or 4K60 (HBR3).
+ */
+static BOOLEAN DpDetectUsbDeviceAttached(DP_KERNEL_IO_CTX *k)
+{
+    PHYSICAL_ADDRESS pa;
+    volatile UCHAR *dwc3;
+    ULONG mstr, snps, cmd, p0, p1, p1Pls;
+    BOOLEAN attached = FALSE;
+
+    if (!k || k->GccVa == NULL) {
+        return FALSE;
+    }
+
+    mstr = DpRd32(k->GccVa, 0x39018u); /* GCC_USB30_PRIM_MASTER_CBCR */
+    if ((mstr & 0x80000001u) != 0x00000001u) {
+        LogPrint("dp: DWC3 USB check mstr=%08x (clock off -> pure DP ok)\n", mstr);
+        return FALSE;
+    }
+
+    pa.QuadPart = 0x0A600000LL;
+    dwc3 = (volatile UCHAR *)MmMapIoSpaceEx(pa, 0x10000u, PAGE_READWRITE | PAGE_NOCACHE);
+    if (dwc3 == NULL) {
+        return FALSE;
+    }
+
+    snps = DpRd32(dwc3, 0xC120u); /* DWC3_GSNPSID */
+    cmd  = DpRd32(dwc3, 0x0020u); /* xHCI USBCMD */
+    p0   = DpRd32(dwc3, 0x0420u); /* xHCI PORTSC0 (USB 2.0) */
+    p1   = DpRd32(dwc3, 0x0430u); /* xHCI PORTSC1 (USB 3.0) */
+    MmUnmapIoSpace((PVOID)dwc3, 0x10000u);
+
+    p1Pls = (p1 >> 5) & 0xFu;
+    /* Treat real USB2/USB3 connection (CCS=1) or active USB3 link (U0..U3) as attached.
+     * Do NOT treat empty port Polling (PLS=7) or Inactive (PLS=6) with CCS=0 as attached,
+     * otherwise pure Pin C 4K60 DP cables falsely downgrade to 2-lane 4K30! */
+    if (snps != 0u && snps != 0xFFFFFFFFu &&
+        ((p0 & 1u) != 0u || (p1 & 1u) != 0u || p1Pls <= 3u)) {
+        attached = TRUE;
+    }
+    LogPrint("dp: DWC3 USB check mstr=%08x snps=%08x cmd=%08x p0=%08x p1=%08x(pls=%u) attached=%u\n",
+             mstr, snps, cmd, p0, p1, p1Pls, attached ? 1u : 0u);
+    return attached;
+}
+
 static VOID DpProcessAltModeEvent(const A740_DP_ALTMODE_EVENT *ev)
 {
     DP_KERNEL_IO_CTX kctx;
@@ -1251,11 +1308,13 @@ static VOID DpProcessAltModeEvent(const A740_DP_ALTMODE_EVENT *ev)
      * Never quiesce or tear down an already-locked link on a redundant hpd=1 re-assert with the
      * same orientation/pin (e.g. USB-C PD power/VDM status resync from QcomUsb); verify DPCD link
      * status + EDID non-destructively first so live fullscreen apps don't black-flash or resize! */
+    BOOLEAN pinMatchesActive = (pin == g_DpState.pin_assign) ||
+                               (pin == A740_DP_PIN_C_4LANE && g_DpState.pin_assign == A740_DP_PIN_D_2LANE);
     BOOLEAN isShortIrq = (ev->hpd_state != 0U && pin != A740_DP_PIN_NONE &&
                           ev->hpd_irq != 0U && g_DpState.connected != 0U && g_DpState.link_trained != 0U);
     BOOLEAN isSameActiveLink = (ev->hpd_state != 0U && pin != A740_DP_PIN_NONE &&
                                 g_DpState.connected != 0U && g_DpState.link_trained != 0U &&
-                                orient == g_DpState.orientation && pin == g_DpState.pin_assign);
+                                orient == g_DpState.orientation && pinMatchesActive);
     if (!isShortIrq && !isSameActiveLink) {
         DispDpQuiescePipelineBeforeClockGate();
     }
@@ -1278,7 +1337,7 @@ static VOID DpProcessAltModeEvent(const A740_DP_ALTMODE_EVENT *ev)
         }
         (VOID)DpConfigureFsa4480(orient, A740_DP_PIN_NONE);
         LogPrint("dp: unplugged -> PS5169+FSA4480 USB-only, DP PHY & clocks torn down\n");
-    } else if ((ev->hpd_irq != 0U || (orient == g_DpState.orientation && pin == g_DpState.pin_assign)) &&
+    } else if ((ev->hpd_irq != 0U || (orient == g_DpState.orientation && pinMatchesActive)) &&
                wasConnected && g_DpState.link_trained) {
         /* Short HPD IRQ or redundant hpd=1 re-assert on an already-trained link:
          * Verify DPCD link status non-destructively first; only quiesce INTF_0 & retrain if link
@@ -1286,9 +1345,11 @@ static VOID DpProcessAltModeEvent(const A740_DP_ALTMODE_EVENT *ev)
         uint8_t lstat[6] = { 0 };
         int dpcdRc = a740_dp_dpcd_read(&io, DPCD_LANE0_1_STATUS, lstat, 6U);
         if (dpcdRc != 0 || !a740_dp_check_eq_done(lstat, g_DpState.active_lanes)) {
-            uint8_t maxPinLanes = (pin == A740_DP_PIN_C_4LANE) ? 4U : 2U;
-            LogPrint("dp: %s -> link lost (rc=%d), quiescing INTF_0 & retraining...\n",
-                     ev->hpd_irq ? "short HPD IRQ" : "re-assert hpd=1", dpcdRc);
+            uint8_t maxPinLanes = (g_DpState.pin_assign == A740_DP_PIN_C_4LANE) ? 4U : 2U;
+            LogPrint("dp: %s -> link lost (rc=%d lstat=%02x.%02x.%02x.%02x.%02x.%02x lanes=%u), quiescing INTF_0 & retraining...\n",
+                     ev->hpd_irq ? "short HPD IRQ" : "re-assert hpd=1", dpcdRc,
+                     lstat[0], lstat[1], lstat[2], lstat[3], lstat[4], lstat[5],
+                     g_DpState.active_lanes);
             DpKernelIoClose(&kctx);
             KeReleaseMutex(&g_DpLock, FALSE);
 
@@ -1296,7 +1357,21 @@ static VOID DpProcessAltModeEvent(const A740_DP_ALTMODE_EVENT *ev)
 
             KeWaitForSingleObject(&g_DpLock, Executive, KernelMode, FALSE, NULL);
             DpKernelIoOpen(&kctx, &io);
-            if (a740_dp_ctrl_train_link(&io, &g_DpState, maxPinLanes) == 0) {
+            /* Stop DISP_CC link/pixel clocks and reset DP controller+PHY before
+             * reprogramming QMP DP PLL so short-HPD retrain succeeds reliably. */
+            a740_dispcc_disable_dp_clks(&io, 0U);
+            g_DpState.stream_active = 0U;
+            g_DpState.audio_enabled = 0U;
+            a740_dp_ctrl_reset(&io);
+            a740_dp_ctrl_phy_reset(&io);
+            DpEnsureQmpGccClocks(&kctx);
+            (void)a740_qmp_dp_com_init(&io, g_DpState.orientation, g_DpState.pin_assign);
+            a740_qmp_v4_dp_aux_init(&io);
+            a740_dp_aux_init_hw(&io);
+            int rtRc = a740_dp_ctrl_train_link(&io, &g_DpState, maxPinLanes);
+            LogPrint("dp: retrain result rc=%d rate=0x%02x lanes=%u\n",
+                     rtRc, g_DpState.active_link_rate, g_DpState.active_lanes);
+            if (rtRc == 0) {
                 uint32_t edidLen = 0U;
                 if (a740_dp_edid_read(&io, g_DpState.edid, sizeof(g_DpState.edid), &edidLen) == 0 &&
                     edidLen >= 128U) {
@@ -1344,19 +1419,22 @@ static VOID DpProcessAltModeEvent(const A740_DP_ALTMODE_EVENT *ev)
                 }
             }
             if (!edidChanged && ev->hpd_irq == 0U) {
-                LogPrint("dp: redundant hpd=1 (orient=%u pin=%u) while link locked & EDID unchanged -> ignored\n",
-                         (ULONG)orient, (ULONG)pin);
+                LogPrint("dp: redundant hpd=1 (orient=%u pin=%u eff=%u) while link locked & EDID unchanged -> ignored\n",
+                         (ULONG)orient, (ULONG)pin, (ULONG)g_DpState.pin_assign);
             }
         }
     } else {
         /* Connected DP Alt-Mode bring-up (INTF_0 already quiesced above!) */
+        A740_DP_PIN_ASSIGN effPin = pin;
         uint8_t maxPinLanes = (pin == A740_DP_PIN_C_4LANE) ? 4U : 2U;
+        BOOLEAN triedCoex2Lane = FALSE;
+
         if (wasConnected || g_DpState.stream_active) {
             /* Cleanly tear down previous stream/clocks on rapid dual-mode HPD re-assert */
             a740_dp_ctrl_teardown(&io, &g_DpState);
         }
         g_DpState.orientation = orient;
-        g_DpState.pin_assign = pin;
+        g_DpState.pin_assign = effPin;
 
         if (a740_dispcc_enable_aux_clk(&io) == 0) {
             g_DpState.clocks_active = 1U;
@@ -1368,22 +1446,53 @@ static VOID DpProcessAltModeEvent(const A740_DP_ALTMODE_EVENT *ev)
                 a740_dp_ctrl_reset(&io);
                 a740_dp_ctrl_phy_reset(&io);
 
-                /* 2. Enable QMP GCC clocks/GDSC, route SBU AUX (FSA4480) & SS lanes (PS5169) */
+                /* 2. Enable QMP GCC clocks/GDSC and check if a USB hub/device is active on DWC3 */
                 DpEnsureQmpGccClocks(&kctx);
-                (VOID)DpConfigureFsa4480(orient, pin);
+                if (effPin == A740_DP_PIN_C_4LANE && DpDetectUsbDeviceAttached(&kctx)) {
+                    effPin = A740_DP_PIN_D_2LANE;
+                    maxPinLanes = 2U;
+                    triedCoex2Lane = TRUE;
+                    g_DpState.pin_assign = effPin;
+                    LogPrint("dp: USB device active on DWC3 -> using QMP Pin D (2-lane DP + 125MHz pipe_clk) with PS5169 Pin %u\n",
+                             (ULONG)pin);
+                }
+
+                /* Route SBU AUX (FSA4480) & SS lanes (PS5169):
+                 * Program PS5169 with the PD-negotiated `pin` (e.g. Pin C -> 0xA0/0xB0) rather than
+                 * forcing 0xE0/0xF0 when the sink negotiated Pin C (4-lane DP), so QMP USB3 RX is
+                 * isolated from the sink's DP Lane 2/3 termination (which otherwise traps PORTSC1
+                 * in SS.Inactive -> Warm Port Reset storms -> VID_0000&PID_0007 -> USB hub hang).
+                 * DP Lane 0/1 routing on TX2/RX2 is identical in 0xA0/0xB0 and 0xE0/0xF0. */
+                (VOID)DpConfigureFsa4480(orient, effPin);
                 DpEnsurePs5169Init(&io);
                 if (a740_ps5169_configure(&io, orient, pin, 1U) != 0) {
                     LogPrint("dp: WARNING PS5169 I2C write failed (continuing)\n");
                 }
 
                 /* 3. Configure QMP DP_COM + QMP v4/v6 DP AUX PHY (AFTER dp_ctrl_phy_reset!) */
-                (void)a740_qmp_dp_com_init(&io, orient, pin);
+                (void)a740_qmp_dp_com_init(&io, orient, effPin);
                 a740_qmp_v4_dp_aux_init(&io);
 
                 /* 4. Enable DP AUX controller */
                 a740_dp_aux_init_hw(&io);
 
                 int rc = a740_dp_ctrl_train_link(&io, &g_DpState, maxPinLanes);
+                if (rc != 0 && triedCoex2Lane) {
+                    /* When a USB hub/device is active on DWC3, NEVER switch QMP to Pin C DP-only
+                     * (0x02 kills the 125 MHz USB3 pipe_clk and freezes DWC3 keyboard/mouse!).
+                     * Retry Pin D 2-lane once after clean DP controller+PHY reset instead. */
+                    LogPrint("dp: Pin D 2-lane coexistence training failed (rc=%d stage=%u sub=%d lstat=%02x.%02x.%02x) -> retrying Pin D (preserving USB pipe_clk)\n",
+                             rc, (ULONG)g_DpState.last_train_stage, (LONG)g_DpState.last_train_sub_rc,
+                             g_DpState.last_lstat[0], g_DpState.last_lstat[1], g_DpState.last_lstat[2]);
+                    a740_dispcc_disable_dp_clks(&io, 0U);
+                    a740_dp_ctrl_reset(&io);
+                    a740_dp_ctrl_phy_reset(&io);
+                    (void)a740_ps5169_configure(&io, orient, pin, 1U);
+                    (void)a740_qmp_dp_com_init(&io, orient, effPin);
+                    a740_qmp_v4_dp_aux_init(&io);
+                    a740_dp_aux_init_hw(&io);
+                    rc = a740_dp_ctrl_train_link(&io, &g_DpState, maxPinLanes);
+                }
                 if (rc == 0) {
                     uint32_t edidLen = 0U;
                     if (a740_dp_edid_read(&io, g_DpState.edid, sizeof(g_DpState.edid), &edidLen) == 0 &&
@@ -1426,8 +1535,11 @@ static VOID DpProcessAltModeEvent(const A740_DP_ALTMODE_EVENT *ev)
                     (VOID)DpKernelI2cRead(&kctx, SHENG_PS5169_I2C_ADDR, 0x40U, &p40);
                     (VOID)DpKernelI2cRead(&kctx, SHENG_PS5169_I2C_ADDR, 0xA0U, &pa0);
                     (VOID)DpKernelI2cRead(&kctx, SHENG_PS5169_I2C_ADDR, 0xA1U, &pa1);
-                    LogPrint("dp: link training failed rc=%d ver=%08x intr=%08x auxCtrl=%08x auxSt=%08x auxPhyInt=%08x\n",
-                             rc, g_DpState.dp_hw_version,
+                    LogPrint("dp: link training failed rc=%d stage=%u sub=%d lstat=%02x.%02x.%02x.%02x.%02x.%02x ver=%08x intr=%08x auxCtrl=%08x auxSt=%08x auxPhyInt=%08x\n",
+                             rc, (ULONG)g_DpState.last_train_stage, (LONG)g_DpState.last_train_sub_rc,
+                             g_DpState.last_lstat[0], g_DpState.last_lstat[1], g_DpState.last_lstat[2],
+                             g_DpState.last_lstat[3], g_DpState.last_lstat[4], g_DpState.last_lstat[5],
+                             g_DpState.dp_hw_version,
                              DpKernelRd32(&kctx, A740_DP_MMIO_DP, DP_REG_INTR_STATUS),
                              DpKernelRd32(&kctx, A740_DP_MMIO_DP, SM8550_DP_AUX_OFFSET + DP_AUX_CTRL),
                              DpKernelRd32(&kctx, A740_DP_MMIO_DP, SM8550_DP_AUX_OFFSET + DP_AUX_STATUS),
@@ -1441,6 +1553,11 @@ static VOID DpProcessAltModeEvent(const A740_DP_ALTMODE_EVENT *ev)
                              DpKernelRd32(&kctx, A740_DP_MMIO_QMP, QMP_V3_DP_PHY_BASE + QSERDES_V6_DP_PHY_STATUS),
                              p40, pa0, pa1,
                              g_DpState.dpcd_raw[0], g_DpState.dpcd_raw[1], g_DpState.dpcd_raw[2]);
+                    /* Always restore QMP USB3_MODE (125MHz pipe_clk) + PS5169/FSA4480 USB-only on failure
+                     * so a failed DP link never leaves DWC3 USB hub/keyboard/mouse frozen! */
+                    a740_dp_ctrl_teardown(&io, &g_DpState);
+                    (VOID)DpConfigureFsa4480(orient, A740_DP_PIN_NONE);
+                    LogPrint("dp: training failed -> restored PS5169+FSA4480+QMP to USB-only\n");
                     if (wasConnected) {
                         notifyHpd = TRUE;
                         notifyState = FALSE;
