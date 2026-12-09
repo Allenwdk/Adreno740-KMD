@@ -363,12 +363,53 @@ static VOID BoRemoveFromPurgeLruLocked(A740_BO *Bo)
     }
 }
 
+/* Lock-free per-BO active device ASID tracker: records every per-device A740_AS ASID
+ * that maps or submits this BO (including Turnip VM_BIND & SET_IOVA), so DIRQL-safe
+ * MsmBoLastFenceFast() and PASSIVE BoMaxInFlightFenceLocked() NEVER miss in-flight GPU work
+ * submitted on dev->MsmAs->Asid (which differs from dev->Process->Asid!). */
+static VOID BoTrackAsid(A740_BO *Bo, USHORT Asid)
+{
+    if (Bo == NULL || Asid == 0u || Asid >= A740_ASID_TABLE_SIZE) {
+        return;
+    }
+    for (ULONG i = 0u; i < A740_BO_MAX_ACTIVE_ASIDS; i++) {
+        LONG cur = InterlockedCompareExchange(&Bo->ActiveAsids[i], 0, 0);
+        if (cur == (LONG)Asid) {
+            return;
+        }
+        if (cur == 0) {
+            if (InterlockedCompareExchange(&Bo->ActiveAsids[i], (LONG)Asid, 0) == 0) {
+                return;
+            }
+            if (InterlockedCompareExchange(&Bo->ActiveAsids[i], 0, 0) == (LONG)Asid) {
+                return;
+            }
+        }
+    }
+    InterlockedExchange(&Bo->ActiveAsids[A740_BO_MAX_ACTIVE_ASIDS - 1u], (LONG)Asid);
+}
+
 /* Compute the highest in-flight GPU fence that could still reference Bo, covering both
  * explicit submit->bos[] (Bo->LastFence) AND BDA / suballocator / global / VM_BIND buffers
- * mapped into any A740_AS (HwAsLastFence(v->As)). Called with g_BoLock HELD. */
+ * mapped into any A740_AS (HwAsLastFence(v->As) + Bo->ActiveAsids[]). Called with g_BoLock HELD. */
 static ULONG BoMaxInFlightFenceLocked(A740_BO *Bo)
 {
     ULONG waitFence = Bo->LastFence;
+    if (Bo->OwnerAsid != 0u) {
+        ULONG oFence = HwAsidLastFence(Bo->OwnerAsid);
+        if (oFence != 0u && (waitFence == 0u || (LONG)(oFence - waitFence) > 0)) {
+            waitFence = oFence;
+        }
+    }
+    for (ULONG i = 0u; i < A740_BO_MAX_ACTIVE_ASIDS; i++) {
+        USHORT asid = (USHORT)InterlockedCompareExchange(&Bo->ActiveAsids[i], 0, 0);
+        if (asid != 0u) {
+            ULONG aFence = HwAsidLastFence(asid);
+            if (aFence != 0u && (waitFence == 0u || (LONG)(aFence - waitFence) > 0)) {
+                waitFence = aFence;
+            }
+        }
+    }
     for (PLIST_ENTRY e = Bo->Vmas.Flink; e != &Bo->Vmas; e = e->Flink) {
         A740_BO_VMA *v = CONTAINING_RECORD(e, A740_BO_VMA, Link);
         if (v->As != NULL) {
@@ -384,7 +425,8 @@ static ULONG BoMaxInFlightFenceLocked(A740_BO *Bo)
 static BOOLEAN BoShrinkableLocked(const A740_BO *Bo)
 {
     return Bo->Madv == MSM_MADV_DONTNEED && Bo->Mdl != NULL &&
-           Bo->Refs == 1 && Bo->SubmitPins == 0u && IsListEmpty(&Bo->Maps);
+           Bo->Refs == 1 && Bo->SubmitPins == 0u && IsListEmpty(&Bo->Maps) &&
+           !DispIsBoScanningNow(Bo);
 }
 
 static BOOLEAN BoShrinkFenceDoneLocked(A740_BO *Bo)
@@ -439,6 +481,17 @@ static VOID BoFreeLockedEx(A740_BO *Bo, BOOLEAN ForceCleanup, BOOLEAN ReplaceWit
     BOOLEAN contig;
 
     if (!ForceCleanup) {
+        if (DispIsBoScanningNow(Bo)) {
+            Bo->Refs = 1; /* Retain storage if scanout still owns the last reference. */
+            KeReleaseMutex(&g_BoLock, FALSE);
+            BOOLEAN idle = DispWaitBoNotScanning(Bo, 40u);
+            KeWaitForSingleObject(&g_BoLock, Executive, KernelMode, FALSE, NULL);
+            if (!idle) {
+                LogPrint("msm: retain BO %u (panel scanout still active)\n", Bo->Handle);
+                return;
+            }
+            if (BoDropRefLocked(Bo) != 0) return;
+        }
         for (ULONG iter = 0u; iter < 4000u; iter++) {
             if (Bo->SubmitPins > 0u) {
                 Bo->Refs = 1; /* keep alive while unlocked */
@@ -596,6 +649,7 @@ static NTSTATUS BoEnsureVmaLocked(A740_BO *Bo, A740_AS *As, PULONGLONG OutIova)
     v->Iova = iova;
     v->Softpinned = FALSE;
     InsertTailList(&Bo->Vmas, &v->Link);
+    BoTrackAsid(Bo, HwAsId(As));
     if (Bo->Iova == 0ULL) {
         Bo->Iova = iova;
         Bo->PrimaryAs = As;
@@ -1367,18 +1421,22 @@ static NTSTATUS GemNew(struct drm_msm_gem_new *A, PVOID Owner)
     BOOLEAN scanoutHint = MsmHasScanoutHint(PsGetCurrentThreadId());
     BOOLEAN seenHint = (InterlockedCompareExchange(&g_SeenScanoutHint, 0, 0) != 0);
     BOOLEAN scatteredWc = FALSE;
-    if (((A->flags & MSM_BO_SCANOUT) != 0u) ||
-        DispNeedsContiguousScanout(alignedSize, scanoutHint, seenHint, isCritical)) {
+    BOOLEAN wantWc = ((A->flags & MSM_BO_SCANOUT) != 0u) ||
+                     DispNeedsWcScanout(alignedSize, scanoutHint, seenHint, isCritical);
+    if (wantWc) {
         if (DispMdssSmmuStage1Active()) {
             /* MDSS SMMU Stage-1 active: allocate scattered 4KB MmWriteCombined pages anywhere in
-             * 8..16 GB RAM (preferring >4 GiB) -> ZERO <4 GiB contiguous fragmentation, NEVER fails
-             * on hot-plug or long uptime, and 100% zero-copy coherent with GPU + DPU9! */
+             * 8..16 GB RAM for ALL displayable/MPO planes (DWM 3048x2032, Edge 3048x1936, video
+             * overlays, DirectComposition swapchains) -> ZERO <4 GiB contiguous pressure AND 100%
+             * GPU->DPU9 non-coherent DMA coherency (eliminates white/stale cacheline flashing!). */
             mdl = TgAllocScatteredWcMdl(alignedSize);
             if (mdl != NULL) {
                 scatteredWc = TRUE;
             }
         }
-        if (mdl == NULL) {
+        if (mdl == NULL &&
+            (((A->flags & MSM_BO_SCANOUT) != 0u) ||
+             DispNeedsContiguousScanout(alignedSize, scanoutHint, seenHint, isCritical))) {
             mdl = TgAllocContiguousMdl(alignedSize, &kva);
             if (mdl == NULL) {
                 SIZE_T target = (alignedSize * 4 > (128ULL * 1024ULL * 1024ULL))
@@ -1443,6 +1501,16 @@ static NTSTATUS GemNew(struct drm_msm_gem_new *A, PVOID Owner)
     bo->ScatteredWc = scatteredWc;
     bo->MdssIova = 0u;
     bo->OwnerAsid = ownerAsid;
+    for (ULONG k = 0u; k < A740_BO_MAX_ACTIVE_ASIDS; k++) {
+        bo->ActiveAsids[k] = 0;
+    }
+    if (Owner != NULL) {
+        A740_DEVICE *ownDev = (A740_DEVICE *)Owner;
+        A740_AS *devAs = (A740_AS *)InterlockedCompareExchangePointer((PVOID volatile *)&ownDev->MsmAs, NULL, NULL);
+        if (devAs != NULL) {
+            BoTrackAsid(bo, HwAsId(devAs));
+        }
+    }
     bo->LastFence = 0u;
     bo->LastRing = 0xFFFFFFFFu;
 
@@ -1657,6 +1725,7 @@ static NTSTATUS GemInfo(struct drm_msm_gem_info *A, PVOID Owner)
                 }
             }
             if (NT_SUCCESS(st)) {
+                BoTrackAsid(bo, HwAsId(as));
                 if (bo->Iova == 0ULL || bo->PrimaryAs == as) {
                     bo->Iova = req;
                     bo->PrimaryAs = as;
@@ -2474,7 +2543,7 @@ static NTSTATUS Submit(struct drm_msm_gem_submit *A, PVOID Owner)
 
     /* Phase 1 (under g_BoLock): validate handles, pin temporary BO refs, resolve per-AS VMAs */
     ULONG targetRing = 2u;
-    ULONG crossRingWaitFence = 0u;
+    ULONG crossRingWaitFence[A740_NR_RINGS] = { 0u };
     KeWaitForSingleObject(&g_BoLock, Executive, KernelMode, FALSE, NULL);
     if (snapshot.queueid >= 1u && snapshot.queueid <= A740_MAX_SUBMITQUEUES &&
         g_SubmitQueues[snapshot.queueid].Active) {
@@ -2500,17 +2569,18 @@ static NTSTATUS Submit(struct drm_msm_gem_submit *A, PVOID Owner)
         bo->Refs++;
         bo->SubmitPins++;
         pinnedBos[pinnedCount++] = bo;
-        if (bo->LastFence != 0u && bo->LastRing != 0xFFFFFFFFu &&
-            bo->LastRing != targetRing &&
+        if (bo->LastFence != 0u && bo->LastRing < A740_NR_RINGS && bo->LastRing != targetRing &&
             !HwIsFenceDonePublic(bo->LastFence)) {
-            if (crossRingWaitFence == 0u || (LONG)(bo->LastFence - crossRingWaitFence) > 0) {
-                crossRingWaitFence = bo->LastFence;
+            ULONG *dependency = &crossRingWaitFence[bo->LastRing];
+            if (*dependency == 0u || (LONG)(bo->LastFence - *dependency) > 0) {
+                *dependency = bo->LastFence;
             }
         }
         st = BoEnsureVmaLocked(bo, submitAs, &boIovas[i]);
         if (!NT_SUCCESS(st)) {
             break;
         }
+        BoTrackAsid(bo, HwAsId(submitAs));
     }
     if (NT_SUCCESS(st)) {
         for (i = 0; i < snapshot.nr_cmds; i++) {
@@ -2580,11 +2650,18 @@ static NTSTATUS Submit(struct drm_msm_gem_submit *A, PVOID Owner)
         g_LastSubmitOwner = NULL;
     }
 
-    /* Phase 1.5 (OUTSIDE g_BoLock & g_HwLock): mainline drm_sched cross-ring BO dependency sync.
+    /* Phase 1.5 (OUTSIDE g_BoLock & g_HwLock): mainline Linux drm_sched cross-ring BO dependency sync.
      * Wait on any shared BO's in-flight fence from another hardware ring BEFORE submitting to
-     * targetRing, preventing both cross-ring tearing and GPU-side priority-inversion deadlocks. */
-    if (crossRingWaitFence != 0u) {
-        (void)HwWaitFence(crossRingWaitFence, 500u);
+     * targetRing, preventing both cross-ring tearing and GPU-side priority-inversion deadlocks.
+     * Matching Linux msm_gem_submit.c + drm_sched: a cross-ring dependency waiter NEVER wedges/resets
+     * the GPU on timeout; the producer ring's own hangcheck wait (5000ms + a6xx_progress) is authoritative. */
+    ULONGLONG syncDeadline = KeQueryInterruptTime() + (ULONGLONG)A740_CROSS_RING_SYNC_TIMEOUT_MS * 10000u;
+    for (ULONG ring = 0u; ring < A740_NR_RINGS; ring++) {
+        ULONG dependency = crossRingWaitFence[ring];
+        if (dependency == 0u || HwIsFenceDonePublic(dependency)) continue;
+        ULONGLONG now = KeQueryInterruptTime();
+        if (syncDeadline <= now) break;
+        (void)HwWaitFenceEx(dependency, (ULONG)((syncDeadline - now + 9999u) / 10000u), FALSE);
     }
 
     st = HwSubmitPrioEx(submitPrio, submitAs, ib, dw, ibCtxRestore, n_ib, &fence);
@@ -2843,6 +2920,9 @@ static NTSTATUS VmBind(struct drm_msm_vm_bind *A, PVOID Owner)
             }
             st = HwAsMapMdlSubrangeNoFlush(targetAs, op->iova, mdl, (SIZE_T)op->obj_offset,
                                            (SIZE_T)op->range, ro, coherent, &needTlbFlush);
+            if (NT_SUCCESS(st)) {
+                BoTrackAsid(bo, HwAsId(targetAs));
+            }
             KeWaitForSingleObject(&g_BoLock, Executive, KernelMode, FALSE, NULL);
             if (BoDropRefLocked(bo) == 0) {
                 BoFreeLocked(bo, FALSE);
@@ -3014,6 +3094,22 @@ NTSTATUS MsmEscape(struct topazgpu_escape *E, PVOID Owner)
     case TOPAZGPU_NR_SCANOUT_HINT: {
         ULONG en = *(const ULONG *)d;
         MsmSetScanoutHint(PsGetCurrentThreadId(), (BOOLEAN)(en != 0u));
+        E->ret = 0;
+        return STATUS_SUCCESS;
+    }
+    case TOPAZGPU_NR_WAIT_SCANOUT_IDLE: {
+        const struct topazgpu_wait_scanout_idle *w = (const struct topazgpu_wait_scanout_idle *)d;
+        A740_BO *bo = NULL;
+        KeWaitForSingleObject(&g_BoLock, Executive, KernelMode, FALSE, NULL);
+        bo = BoGet(w->handle);
+        if (bo != NULL) {
+            bo->Refs++;
+        }
+        KeReleaseMutex(&g_BoLock, FALSE);
+        if (bo != NULL) {
+            (void)DispWaitBoNotScanning(bo, w->timeout_ms);
+            MsmBoRelease(bo);
+        }
         E->ret = 0;
         return STATUS_SUCCESS;
     }
@@ -3579,6 +3675,15 @@ ULONG MsmBoLastFenceFast(A740_BO *Bo)
         ULONG asFence = HwAsidLastFence(Bo->OwnerAsid);
         if (asFence != 0u && (fence == 0u || (LONG)(asFence - fence) > 0)) {
             fence = asFence;
+        }
+    }
+    for (ULONG i = 0u; i < A740_BO_MAX_ACTIVE_ASIDS; i++) {
+        USHORT asid = (USHORT)InterlockedCompareExchange(&Bo->ActiveAsids[i], 0, 0);
+        if (asid != 0u) {
+            ULONG asFence = HwAsidLastFence(asid);
+            if (asFence != 0u && (fence == 0u || (LONG)(asFence - fence) > 0)) {
+                fence = asFence;
+            }
         }
     }
     return fence;

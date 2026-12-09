@@ -6,6 +6,8 @@
 #include "disp_vblank.h"
 #include "a740_power_ioctl.h"
 
+#include "disp_mpo.h"
+
 /* Official WDK 10.0.26100 structs from d3dkmdt.h (DXGK_NODE_PERFDATA, DXGK_ADAPTER_PERFDATA,
  * DXGK_ADAPTER_PERFDATACAPS, DXGK_GPUVERSION) — zero hand-packed layout mismatches! */
 
@@ -680,11 +682,16 @@ static NTSTATUS QueryAdapterInfoInner(const A740_ADAPTER *A, const DXGKARG_QUERY
         c->SupportSmoothRotation = TRUE;
         c->SupportPerEngineTDR = FALSE;
         c->SupportDirectFlip = TRUE;
+        c->SupportMultiPlaneOverlay = TRUE;
+        c->SupportMultiPlaneOverlayImmediateFlip = FALSE; /* DPU9 Video-Mode DSI CTL_FLUSH latches strictly on VBlank; FALSE prevents early front-buffer release */
+        c->MaxOverlayPlanes = DPU9_MPO_MAX_PLANES;
         c->GpuEngineTopology.NbAsymetricProcessingNodes = A740_NUM_NODES;
         c->GammaRampCaps.Gamma_Rgb256x3x16 = 1;
         c->FlipCaps.FlipOnVSyncMmIo = 1;
         c->FlipCaps.FlipImmediateMmIo = 1;
+        c->FlipCaps.FlipIndependent = 1;
         c->MaxQueuedFlipOnVSync = 1;
+        c->MaxQueuedMultiPlaneOverlayFlipVSync = 1;
         c->MemoryManagementCaps.DedicatedPagingEngine = 0; /* MUST be 0 on WDDM 2.0+ or dxgkrnl rejects user CreateContextVirtual on Copy/Paging node! */
         c->MemoryManagementCaps.SectionBackedPrimary = 1;
         c->MemoryManagementCaps.CrossAdapterResource = 0;
@@ -2226,6 +2233,7 @@ static NTSTATUS APIENTRY TgCollectDbgInfo(const HANDLE hAdapter, const DXGKARG_C
     LogPrint("TDR: CollectDbgInfo reason=0x%x block=%s fsr=0x%x far=0x%llx asid=%u bo=%u/%lluKB dn=%lluKB\n",
              A ? A->Reason : 0u, fi.BlockName, fi.Fsr, fi.Far, (ULONG)fi.ActiveAsid,
              boCount, boBytes / 1024ULL, dnBytes / 1024ULL);
+    DispLogMpoState();
     if (A != NULL && A->pBuffer != NULL && A->BufferSize > 0u) {
         CHAR summary[512];
         SIZE_T len = 0;

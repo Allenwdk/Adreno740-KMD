@@ -7,19 +7,26 @@ static void test_dpu_latch_confirmation(void) {
     const uint32_t mask = 0x3u; /* VIG0 + VIG1 */
 
     /* Early software VSync before real VBlank: CTL_FLUSH still armed AND frame counter unchanged -> NOT latched */
-    assert(a740_dpu_is_flip_latched(mask, mask, 100u, 100u, 1) == 0);
+    assert(a740_dpu_is_flip_latched(mask, mask, 100u, 100u) == 0);
 
     /* Real VBlank occurred: CTL_FLUSH self-cleared by hardware -> LATCHED */
-    assert(a740_dpu_is_flip_latched(0u, mask, 100u, 100u, 1) == 1);
+    assert(a740_dpu_is_flip_latched(0u, mask, 100u, 100u) == 1);
 
-    /* Real VBlank occurred: INTF_1 frame counter incremented even if another bit in CTL_FLUSH set -> LATCHED */
-    assert(a740_dpu_is_flip_latched(mask, mask, 101u, 100u, 1) == 1);
+    /* Unrelated plane bits still set in CTL_FLUSH, our layer bits cleared -> LATCHED */
+    assert(a740_dpu_is_flip_latched(0x1800u, mask, 101u, 100u) == 1);
 
-    /* 32-bit wraparound of frame counter -> LATCHED */
-    assert(a740_dpu_is_flip_latched(mask, mask, 0u, 0xFFFFFFFFu, 1) == 1);
+    /* SM8550 DPU9 PROG_FETCH deadline miss: INTF_1 frame counter incremented (100->101)
+     * BUT our CTL_FLUSH bits (0x3) are STILL armed -> hardware is STILL scanning the old
+     * front buffer for frame 101 -> MUST return 0 (NOT latched!) */
+    assert(a740_dpu_is_flip_latched(mask, mask, 101u, 100u) == 0);
 
-    /* Safety timeout after 2 VSync ticks (e.g., blanked display) -> LATCHED */
-    assert(a740_dpu_is_flip_latched(mask, mask, 100u, 100u, 2) == 1);
+    /* Without flush mask (active_flush_mask == 0), fall back to frame counter (including wraparound) */
+    assert(a740_dpu_is_flip_latched(0u, 0u, 100u, 100u) == 0);
+    assert(a740_dpu_is_flip_latched(0u, 0u, 101u, 100u) == 1);
+    assert(a740_dpu_is_flip_latched(0u, 0u, 0u, 0xFFFFFFFFu) == 1);
+
+    /* An inaccessible CTL must not release the scanout BO. */
+    assert(a740_dpu_is_flip_latched(UINT32_MAX, mask, 101u, 100u) == 0);
 
     printf("[PASS] test_dpu_latch_confirmation\n");
 }
@@ -60,7 +67,6 @@ typedef struct {
     int64_t  latched_id;
     int32_t  seq_gen;
     int32_t  flush_pending_seq;
-    int32_t  pending_ticks;
     uint32_t flush_frame_cnt;
     int      hw_check;
 } SimMpoState;
@@ -72,7 +78,6 @@ static void sim_commit(SimMpoState *s, int64_t id, uint32_t frame_cnt, int hw_ch
         if (seq == 0) seq = ++s->seq_gen;
         s->flush_frame_cnt = frame_cnt;
         s->hw_check = 1;
-        s->pending_ticks = 0;
         s->flush_pending_seq = seq;
     } else if (s->flush_pending_seq == 0) {
         s->latched_id = id;
@@ -82,15 +87,13 @@ static void sim_commit(SimMpoState *s, int64_t id, uint32_t frame_cnt, int hw_ch
 static int64_t sim_vsync(SimMpoState *s, uint32_t ctl_flush, uint32_t mask, uint32_t cur_frame) {
     int32_t seq = s->flush_pending_seq;
     if (seq != 0) {
-        int32_t ticks = ++s->pending_ticks;
         int latched = s->hw_check
-            ? a740_dpu_is_flip_latched(ctl_flush, mask, cur_frame, s->flush_frame_cnt, ticks)
+            ? a740_dpu_is_flip_latched(ctl_flush, mask, cur_frame, s->flush_frame_cnt)
             : 1;
         if (latched && s->flush_pending_seq == seq) {
             s->latched_id = s->committed_id;
             s->flush_pending_seq = 0;
-            s->pending_ticks = 0;
-        }
+            }
     }
     return s->latched_id;
 }
@@ -139,11 +142,35 @@ static void test_dp_staging_requires_dma_latch(void)
     assert(a740_dp_staging_latched(0u, dma0, 0u, 0xfffffffeu));
 }
 
+static void test_target_aware_flip_wait_abort(void) {
+    /* 1. Second-screen-only (Target 0 blanked, DP active & visible):
+     *    Target 1 (DP) MUST NOT abort; Target 0 (internal panel) MUST abort! */
+    assert(a740_disp_flip_wait_aborted(1, 1, 1, 1, 1) == 0);
+    assert(a740_disp_flip_wait_aborted(1, 0, 1, 1, 1) == 1);
+
+    /* 2. Extended / Clone (both active): neither aborts */
+    assert(a740_disp_flip_wait_aborted(1, 0, 0, 1, 1) == 0);
+    assert(a740_disp_flip_wait_aborted(1, 1, 0, 1, 1) == 0);
+
+    /* 3. DP inactive or blanked -> DP target aborts; Target 0 still runs */
+    assert(a740_disp_flip_wait_aborted(1, 1, 0, 0, 1) == 1);
+    assert(a740_disp_flip_wait_aborted(1, 1, 0, 1, 0) == 1);
+    assert(a740_disp_flip_wait_aborted(1, 0, 0, 0, 0) == 0);
+
+    /* 4. Display stopped -> both abort */
+    assert(a740_disp_flip_wait_aborted(0, 0, 0, 1, 1) == 1);
+    assert(a740_disp_flip_wait_aborted(0, 1, 0, 1, 1) == 1);
+
+    printf("[PASS] test_target_aware_flip_wait_abort\n");
+}
+
 int main(void) {
     test_dpu_latch_confirmation();
     test_mpo3_single_plane_validation();
     test_three_stage_flip_protocol();
     test_dp_staging_requires_dma_latch();
-    printf("ALL 4 disp_flip_sync HOST SUITES PASSED!\n");
+
+    test_target_aware_flip_wait_abort();
+    printf("ALL 5 disp_flip_sync HOST SUITES PASSED!\n");
     return 0;
 }

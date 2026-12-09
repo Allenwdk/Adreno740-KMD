@@ -566,13 +566,16 @@ NTSTATUS EngSubmitNodePrioEx(ULONG NodeOrdinal, const VOID *Cmds, ULONG Bytes, U
     ULONG node = (NodeOrdinal < A740_NUM_NODES) ? NodeOrdinal : 0u;
     ULONG ring = A740SchedClampPrio(IsPaging ? 0u : Prio);
     BOOLEAN telemetry = (BOOLEAN)A740IsTelemetry(node, Bytes, IsPaging, OwnerPid);
-    ULONG hwFence = (!telemetry && !IsPaging && Bytes == 0u) ? HwRingLastSubmittedFence(ring) : 0u;
+    ULONG hwFence = 0u;
+    if (!telemetry && !IsPaging && Bytes == 0u) {
+        hwFence = OwnerPid != 0u ? HwLastSubmittedFenceForPid(OwnerPid) : HwRingLastSubmittedFence(ring);
+    }
     LARGE_INTEGER subQpc = KeQueryPerformanceCounter(NULL);
 
     if (g_Thread == NULL) {
         return STATUS_DEVICE_NOT_READY;
     }
-    if (IsPaging || (ring == 0u && InterlockedCompareExchange(&g_QueueDepth, 0, 0) > 0)) {
+    if (!telemetry) {
         InterlockedExchange(&g_AbortStall, 1);
     }
     if (Bytes == 0u) {

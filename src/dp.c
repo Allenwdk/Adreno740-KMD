@@ -1368,7 +1368,8 @@ static VOID DpProcessAltModeEvent(const A740_DP_ALTMODE_EVENT *ev)
         }
         if (!a740_dp_check_eq_done(lstat, g_DpState.active_lanes)) {
             uint8_t maxPinLanes = (pin == A740_DP_PIN_C_4LANE) ? 4U : 2U;
-            LogPrint("dp: short HPD IRQ -> link lost, quiescing INTF_0 & retraining...\n");
+            LogPrint("dp: %s -> link lost, quiescing INTF_0 & retraining...\n",
+                     ev->hpd_irq ? "short HPD IRQ" : "re-assert hpd=1");
             DpKernelIoClose(&kctx);
             KeReleaseMutex(&g_DpLock, FALSE);
 
@@ -1404,9 +1405,10 @@ static VOID DpProcessAltModeEvent(const A740_DP_ALTMODE_EVENT *ev)
             }
         } else {
             /* Link stayed trained, but Dual-Mode monitors (e.g. 4K160 <-> 1080p320) can change EDID
-             * across a short HPD IRQ: re-read EDID and bounce HPD if the EDID changed! */
+             * across an HPD event: re-read EDID and bounce HPD ONLY if the EDID changed! */
             uint8_t newEdid[512];
             uint32_t newLen = 0U;
+            BOOLEAN edidChanged = FALSE;
             RtlZeroMemory(newEdid, sizeof(newEdid));
             if (a740_dp_edid_read(&io, newEdid, sizeof(newEdid), &newLen) == 0 && newLen >= 128U) {
                 if (newLen != g_DpState.edid_len ||
@@ -1421,11 +1423,17 @@ static VOID DpProcessAltModeEvent(const A740_DP_ALTMODE_EVENT *ev)
                     g_DpState.active_timing = g_DpState.supported_modes[0];
                     notifyHpd = TRUE;
                     notifyState = TRUE;
-                    LogPrint("dp: short HPD IRQ -> EDID changed (%uB modes=%u pref=%ux%u@%uHz), bouncing HPD\n",
+                    edidChanged = TRUE;
+                    LogPrint("dp: %s -> EDID changed (%uB modes=%u pref=%ux%u@%uHz), bouncing HPD\n",
+                             ev->hpd_irq ? "short HPD IRQ" : "re-assert hpd=1",
                              newLen, g_DpState.supported_mode_count,
                              g_DpState.active_timing.h_active, g_DpState.active_timing.v_active,
                              g_DpState.active_timing.refresh_hz);
                 }
+            }
+            if (!edidChanged && ev->hpd_irq == 0U) {
+                LogPrint("dp: redundant hpd=1 (orient=%u pin=%u) while link locked & EDID unchanged -> ignored\n",
+                         (ULONG)orient, (ULONG)pin);
             }
         }
     } else {
