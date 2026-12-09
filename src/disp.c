@@ -5841,7 +5841,16 @@ static NTSTATUS AddSourceModes(const DXGK_VIDPN_INTERFACE *VidPnIf, D3DKMDT_HVID
     const DXGK_VIDPNSOURCEMODESET_INTERFACE *setIf = NULL;
     const D3DKMDT_VIDPN_SOURCE_MODE *pinned = NULL;
     NTSTATUS st;
-    static const D3DDDIFORMAT kFmts[2] = { D3DDDIFMT_A8R8G8B8, D3DDDIFMT_X8R8G8B8 };
+    /* DXGI display-mode enumeration is per-format: GetDisplayModeList(R8G8B8A8_UNORM) only
+     * returns modes whose WDDM source-mode pixel format is the RGBA byte order, while
+     * B8G8R8A8_UNORM maps from A8R8G8B8/X8R8G8B8. 3DMark's DX12 workloads (and Futuremark
+     * dxinfo) enumerate R8G8B8A8_UNORM and fail with "Display mode list not found for given
+     * format" when only BGRA-order modes exist (seen on uke: R8G8B8A8 = 0 modes, B8G8R8A8 = 2).
+     * Expose both byte orders so common DXGI formats see a non-empty mode list. */
+    static const D3DDDIFORMAT kFmts[4] = {
+        D3DDDIFMT_A8R8G8B8, D3DDDIFMT_X8R8G8B8,
+        D3DDDIFMT_A8B8G8R8, D3DDDIFMT_X8B8G8R8,
+    };
     UINT modeW[16], modeH[16], modeStride[16];
     ULONG modeCount = 0u;
     UINT panelW = g_PostInfo.Width ? g_PostInfo.Width : SHENG_FB_WIDTH;
@@ -5935,7 +5944,7 @@ static NTSTATUS AddSourceModes(const DXGK_VIDPN_INTERFACE *VidPnIf, D3DKMDT_HVID
         return st;
     }
     for (ULONG mIdx = 0u; mIdx < modeCount; mIdx++) {
-        for (ULONG i = 0u; i < 2u; i++) {
+        for (ULONG i = 0u; i < (ULONG)(sizeof(kFmts) / sizeof(kFmts[0])); i++) {
             D3DKMDT_VIDPN_SOURCE_MODE *m = NULL;
             st = setIf->pfnCreateNewModeInfo(hSet, &m);
             if (!NT_SUCCESS(st) || m == NULL) {
