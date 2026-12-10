@@ -438,7 +438,11 @@ int a740_mpo_plan_frame(
         scaled = (final_sw != final_dw || final_sh != final_dh) ? 1U : 0U;
         if (scaled) {
 #ifdef ADRENO_TARGET_UKE
-            /* A wide scaled layer needs a continuous QSEED phase across the seam. */
+            /* Keep wide cross-seam scaled layers on DWM GPU composition on SM7675 DPU 10.1:
+             * seamless dual-SSPP QSEED4 scaling across the LM0/LM1 seam requires synchronized
+             * shared phase_step, signed 21-bit PHASE_INIT_{YH,UH}, QSEED_PRELOAD adjustment,
+             * and SW Pixel Extension (PE_*_LR/REQ) seam overfetch, none of which are hardware-
+             * verified on UKE yet (mpo_write_sspp currently writes PHASE_INIT=0 and PE_*_LR=0). */
             if (final_dw > half_w || final_sw > half_w) {
                 if (out_failing_plane) *out_failing_plane = i;
                 return 0;
@@ -868,6 +872,8 @@ static void mpo_program_sspp_full(const A740_MPO_HW_IO *io, const A740_MPO_HW_PI
     if (hp->is_vig) {
         uint32_t qbase = off + DPU9_MPO_VIG_QSEED_BASE;
         if (hp->scaler_en) {
+            /* Single-pipe scaling starts at phase 0; wide cross-seam scaling is rejected on UKE
+             * until cross-seam PHASE_INIT_{YH,UH} + QSEED_PRELOAD + PE_*_LR overfetch are verified. */
             mpo_wr32(io, qbase + DPU9_MPO_QSEED_PHASE_INIT_YH, 0U);
             mpo_wr32(io, qbase + DPU9_MPO_QSEED_PHASE_INIT_YV, 0U);
             mpo_wr32(io, qbase + DPU9_MPO_QSEED_PHASE_INIT_UH, 0U);
