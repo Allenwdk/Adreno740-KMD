@@ -332,6 +332,9 @@ static ULONG             g_HfiSeq = 8u;
 static BOOLEAN           g_IfpcEnabled = FALSE;
 static volatile LONG     g_CurrentFState = 0;
 static volatile LONGLONG g_CurrentFreqHz = (LONGLONG)A740_MAX_FREQ_HZ;
+#ifdef ADRENO_TARGET_UKE
+static volatile LONG     g_DcvsOppIdx;
+#endif
 typedef struct _A740_FENCE_WAITER {
     LIST_ENTRY Link;
     KEVENT     Event;
@@ -2193,14 +2196,16 @@ static BOOLEAN BootPowerAndGmuLocked(PUCHAR fwBuf)
         hfiMsg[0] = 1u; hfiMsg[1] = 1u; hfiMsg[2] = 1u;
         if (!HfiSendWait(hfiVa, 7u, 30u, hfiMsg, 3u, "DCVS_VOTE")) return FALSE;
         hfiMsg[0] = 1u; hfiMsg[1] = 9u; hfiMsg[2] = 6u;
-        if (!HfiSendWait(hfiVa, 8u, 30u, hfiMsg, 3u, "DCVS_VOTE_TURBO")) {
+        BOOLEAN turboOk = HfiSendWait(hfiVa, 8u, 30u, hfiMsg, 3u, "DCVS_VOTE_TURBO");
+        if (!turboOk) {
             LogPrint("hw: DCVS_VOTE_TURBO(9,6) failed, keeping initial vote\n");
         }
         g_IfpcEnabled = FALSE;
         g_HfiVa = hfiVa;
         g_HfiSeq = 10u;
         InterlockedExchange(&g_CurrentFState, 0);
-        InterlockedExchange64(&g_CurrentFreqHz, (LONGLONG)A740_MAX_FREQ_HZ);
+        InterlockedExchange(&g_DcvsOppIdx, turboOk ? (LONG)(A740_ACTIVE_OPP_COUNT - 1u) : 0L);
+        InterlockedExchange64(&g_CurrentFreqHz, (LONGLONG)(turboOk ? kUkeGpuOpps[9].Hz : kUkeGpuOpps[1].Hz));
         LogPrint("hw: UKE GMU HFI/ACD ready gv1=%x gv9=%x sh0=%x mc0=%x acv=%x cn0=%x mask=%x PLL0 L=%x\n",
                  gv[1], gv[9], bcms[0].Address, bcms[1].Address, bcms[2].Address, cn0Raw.Addr,
                  ddrWaitMask, R32(g_Gpucc, GPUCC_PLL0_BASE + PLL_OFF_L_VAL));
@@ -3373,7 +3378,9 @@ static BOOLEAN ProgramCb0Locked(BOOLEAN SplitMode)
     ULONGLONG ttbr1 = SplitMode ? (g_Cb0KernL1Pa | ((ULONGLONG)A740_ASID_KERNEL_CB0 << 48))
                                 : ((ULONGLONG)A740_ASID_KERNEL_CB0 << 48);
 #ifdef ADRENO_TARGET_UKE
-    ULONG actlr = 0x0000032Bu; /* Includes PREFETCH_DEEP (0x300) | CPRE (0x2) | CMTLB (0x1) */
+    /* Mainline arm-smmu-qcom.c: PREFETCH_DEEP (3<<8) | CPRE (1<<1) | CMTLB (1<<0) = 0x303
+     * Do not set bit 5 (PRR) on uke since PRR physical address registers are not programmed. */
+    ULONG actlr = 0x00000303u;
 #else
     /* Mainline arm-smmu-qcom.c: PREFETCH_DEEP (3<<8) | CPRE (1<<1) | CMTLB (1<<0) = 0x303 */
     ULONG actlr = 0x00000303u;
@@ -5688,7 +5695,13 @@ static A740_GPU_THERMAL_STATE g_GpuThermState;
 static VOID HwDcvsResetStateLocked(VOID)
 {
     LARGE_INTEGER now = KeQueryPerformanceCounter(NULL);
+#ifdef ADRENO_TARGET_UKE
+    LONGLONG curHz = InterlockedCompareExchange64(&g_CurrentFreqHz, 0, 0);
+    InterlockedExchange(&g_DcvsOppIdx,
+                        (curHz == (LONGLONG)kUkeGpuOpps[1].Hz) ? 0L : (LONG)(A740_ACTIVE_OPP_COUNT - 1u));
+#else
     InterlockedExchange(&g_DcvsOppIdx, (LONG)(A740_ACTIVE_OPP_COUNT - 1u));
+#endif
     g_IdleSavedOppIdx = 0u;
     InterlockedExchange(&g_GpuInactive, 0);
     InterlockedExchange(&g_DcvsWakeBoostPending, 0);

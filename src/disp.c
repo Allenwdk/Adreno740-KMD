@@ -2133,19 +2133,18 @@ static VOID DispWaveReleaseIrqLocked(ULONG Mask, BOOLEAN MmioReady)
     ULONG owned = Mask & g_WaveOwned;
     g_WaveOwned &= ~owned;
     g_WaveDeferredMask |= owned;
-    for (ULONG attempt = 0; attempt < 2 && g_WaveDeferredMask != 0u && MmioReady; ++attempt) {
+    if (g_WaveDeferredMask != 0u && MmioReady) {
         ULONG enabled = MmioR32(g_MdpVa, UKE_DPU_INTR_ENABLE);
-        if (enabled == MAXULONG) {
-            break;
-        }
-        if (enabled & g_WaveDeferredMask) {
-            MmioW32(g_MdpVa, UKE_DPU_INTR_ENABLE, enabled & ~g_WaveDeferredMask);
-            enabled = MmioR32(g_MdpVa, UKE_DPU_INTR_ENABLE);
-        }
-        if (enabled != MAXULONG && (enabled & g_WaveDeferredMask) == 0u) {
-            MmioW32(g_MdpVa, UKE_DPU_INTR_CLEAR, g_WaveDeferredMask);
-            (void)MmioR32(g_MdpVa, UKE_DPU_INTR_STATUS);
-            g_WaveDeferredMask = 0;
+        if (enabled != MAXULONG) {
+            if (enabled & g_WaveDeferredMask) {
+                MmioW32(g_MdpVa, UKE_DPU_INTR_ENABLE, enabled & ~g_WaveDeferredMask);
+                enabled = MmioR32(g_MdpVa, UKE_DPU_INTR_ENABLE);
+            }
+            if (enabled != MAXULONG && (enabled & g_WaveDeferredMask) == 0u) {
+                MmioW32(g_MdpVa, UKE_DPU_INTR_CLEAR, g_WaveDeferredMask);
+                (void)MmioR32(g_MdpVa, UKE_DPU_INTR_STATUS);
+                g_WaveDeferredMask = 0;
+            }
         }
     }
 }
@@ -2289,13 +2288,13 @@ BOOLEAN DispVblankIsr(VOID)
             }
         }
     }
+    DispWaveUnlock(irql);
     if (changed) {
         KeInsertQueueDpc(&g_WaveWakeDpc, NULL, NULL);
     }
     if (notify) {
         KeInsertQueueDpc(&g_WaveDpc, NULL, NULL);
     }
-    DispWaveUnlock(irql);
     return pending != 0u;
 }
 
@@ -2382,13 +2381,14 @@ static VOID DispWaveThread(PVOID Context)
         KeAcquireSpinLock(&g_VsyncLock, &vsIrql);
         uint64_t now = (uint64_t)KeQueryPerformanceCounter(NULL).QuadPart;
         KIRQL irql = DispWaveLock();
+        BOOLEAN ready = DispWaveMmioReady();
         if (g_WaveDeferredMask != 0u && g_WaveVblank && !g_WaveStopping && !g_DispLowPower) {
-            DispWaveReleaseIrqLocked(0, DispWaveMmioReady());
+            DispWaveReleaseIrqLocked(0, ready);
         }
         for (ULONG target = 0; target < RTL_NUMBER_OF(g_WaveTarget); ++target) {
             A740_VBLANK *v = &g_WaveTarget[target];
             if (A740VblankExpire(v, now)) {
-                DispWaveReleaseIrqLocked(kWaveIrq[target], DispWaveMmioReady());
+                DispWaveReleaseIrqLocked(kWaveIrq[target], ready);
                 DispWavePublishLocked(target, WaveTimeout);
             }
             if (v->deadline != 0 && (deadline == 0 || v->deadline < deadline)) {
@@ -5778,14 +5778,28 @@ NTSTATUS DispSetPowerState(ULONG Uid, DEVICE_POWER_STATE Ps, POWER_ACTION Action
             InterlockedExchange(&g_DisplayBlank, 1);
 #ifdef ADRENO_TARGET_UKE
             DispWavePanelPower(TRUE);
-#endif
-            InterlockedExchange(&g_TargetDbv, 0);
-#ifdef ADRENO_TARGET_UKE
             systemDown = systemDown || g_UkeSystemPowerDown != 0;
             if (!systemDown) {
                 InterlockedExchange(&g_UkeTargetPct, 0);
             }
-#endif
+            if (KeGetCurrentIrql() == PASSIVE_LEVEL) {
+                if (!systemDown) {
+                    if (UkeBacklightSetPct(0u)) {
+                        InterlockedExchange(&g_UkeAppliedPct, 0);
+                    }
+                }
+                if (g_ScanLockInit && g_FbVa != NULL && g_FbBytes > 0u) {
+                    KeWaitForSingleObject(&g_ScanLock, Executive, KernelMode, FALSE, NULL);
+                    DispRevertToSplashFb();
+                    RtlZeroMemory(g_FbVa, g_FbBytes);
+                    g_ShadowDirty = TRUE;
+                    KeReleaseMutex(&g_ScanLock, FALSE);
+                }
+            } else if (!systemDown && g_BrightThread != NULL) {
+                KeSetEvent(&g_BrightKick, IO_NO_INCREMENT, FALSE);
+            }
+#else
+            InterlockedExchange(&g_TargetDbv, 0);
             if (KeGetCurrentIrql() == PASSIVE_LEVEL) {
                 if (!systemDown) {
                     (VOID)DispHwSetDbv(0u);
@@ -5801,6 +5815,7 @@ NTSTATUS DispSetPowerState(ULONG Uid, DEVICE_POWER_STATE Ps, POWER_ACTION Action
             } else if (!systemDown && g_BrightThread != NULL) {
                 KeSetEvent(&g_BrightKick, IO_NO_INCREMENT, FALSE);
             }
+#endif
             if (Uid == DISPLAY_ADAPTER_HW_ID) {
                 if (KeGetCurrentIrql() == PASSIVE_LEVEL && g_ScanLockInit &&
                     InterlockedCompareExchange(&g_DpActive, 0, 0) != 0 &&
@@ -5818,12 +5833,22 @@ NTSTATUS DispSetPowerState(ULONG Uid, DEVICE_POWER_STATE Ps, POWER_ACTION Action
             LONG pct = InterlockedCompareExchange(&g_BrightnessPct, 0, 0);
             if (pct < 0) pct = 0;
             if (pct > 100) pct = 100;
-            USHORT dbv = g_PctToDbv[pct];
             DispExitLowPower();
             InterlockedExchange(&g_DisplayBlank, 0);
 #ifdef ADRENO_TARGET_UKE
             DispWavePanelPower(FALSE);
-#endif
+            InterlockedExchange(&g_UkeTargetPct, pct);
+            g_ShadowDirty = TRUE;
+            DispKickScanout();
+            if (KeGetCurrentIrql() == PASSIVE_LEVEL) {
+                if (UkeBacklightSetPct((UCHAR)pct)) {
+                    InterlockedExchange(&g_UkeAppliedPct, pct);
+                }
+            } else if (g_BrightThread != NULL) {
+                KeSetEvent(&g_BrightKick, IO_NO_INCREMENT, FALSE);
+            }
+#else
+            USHORT dbv = g_PctToDbv[pct];
             InterlockedExchange(&g_TargetDbv, (LONG)dbv);
             g_ShadowDirty = TRUE;
             DispKickScanout();
@@ -5833,6 +5858,7 @@ NTSTATUS DispSetPowerState(ULONG Uid, DEVICE_POWER_STATE Ps, POWER_ACTION Action
             } else if (g_BrightThread != NULL) {
                 KeSetEvent(&g_BrightKick, IO_NO_INCREMENT, FALSE);
             }
+#endif
         }
     } else if (Uid == 1u) {
         if (Ps != PowerDeviceD0) {
@@ -6381,7 +6407,48 @@ NTSTATUS DispCommitVidPn(PDXGKRNL_INTERFACE Dxgk, const DXGKARG_COMMITVIDPN *A)
      * removed from active topology (e.g. "Second screen only") or powered off; restore when back! */
 #ifdef ADRENO_TARGET_UKE
     DispWavePanelPower(!hasTgt0 || A->Flags.PathPoweredOff);
-#endif
+    if (!hasTgt0 || A->Flags.PathPoweredOff) {
+        if (prevTgt0Src >= 0 || InterlockedCompareExchange(&g_UkeAppliedPct, 0, 0) != 0) {
+            InterlockedExchange(&g_DisplayBlank, 1);
+            InterlockedExchange(&g_UkeTargetPct, 0);
+            if (KeGetCurrentIrql() == PASSIVE_LEVEL) {
+                if (g_ScanLockInit && g_FbVa != NULL && g_FbBytes > 0u) {
+                    KeWaitForSingleObject(&g_ScanLock, Executive, KernelMode, FALSE, NULL);
+                    g_FlipAlloc = NULL;
+                    DispRevertToSplashFb();
+                    RtlZeroMemory(g_FbVa, g_FbBytes);
+                    g_ShadowDirty = TRUE;
+                    KeReleaseMutex(&g_ScanLock, FALSE);
+                }
+                if (UkeBacklightSetPct(0u)) {
+                    InterlockedExchange(&g_UkeAppliedPct, 0);
+                }
+                LogPrint("disp: CommitVidPn Target 0 OFF (hasTgt0=%u pwrOff=%u) -> FB blanked & backlight=0\n",
+                         hasTgt0 ? 1u : 0u, A->Flags.PathPoweredOff);
+            } else if (g_BrightThread != NULL) {
+                KeSetEvent(&g_BrightKick, IO_NO_INCREMENT, FALSE);
+            }
+        }
+    } else {
+        InterlockedExchange(&g_DisplayBlank, 0);
+        if (prevTgt0Src < 0 || InterlockedCompareExchange(&g_UkeAppliedPct, 0, 0) <= 0) {
+            LONG pct = InterlockedCompareExchange(&g_BrightnessPct, 0, 0);
+            if (pct < 0) pct = 0;
+            if (pct > 100) pct = 100;
+            InterlockedExchange(&g_UkeTargetPct, pct);
+            g_ShadowDirty = TRUE;
+            if (KeGetCurrentIrql() == PASSIVE_LEVEL) {
+                if (UkeBacklightSetPct((UCHAR)pct)) {
+                    InterlockedExchange(&g_UkeAppliedPct, pct);
+                }
+                LogPrint("disp: CommitVidPn Target 0 ON -> restored backlight pct=%ld\n", pct);
+            } else if (g_BrightThread != NULL) {
+                KeSetEvent(&g_BrightKick, IO_NO_INCREMENT, FALSE);
+            }
+            DispKickScanout();
+        }
+    }
+#else
     if (!hasTgt0 || A->Flags.PathPoweredOff) {
         if (prevTgt0Src >= 0 || InterlockedCompareExchange(&g_AppliedDbv, 0, 0) != 0) {
             InterlockedExchange(&g_DisplayBlank, 1);
@@ -6424,6 +6491,7 @@ NTSTATUS DispCommitVidPn(PDXGKRNL_INTERFACE Dxgk, const DXGKARG_COMMITVIDPN *A)
             DispKickScanout();
         }
     }
+#endif
 
     /* Target 1 (External DisplayPort): start/reconfigure or tear down DPU9 INTF_0 + DP video */
     if (hasTgt1 && !A->Flags.PathPoweredOff) {
