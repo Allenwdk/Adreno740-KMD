@@ -1523,21 +1523,20 @@ static VOID DpProcessAltModeEvent(const A740_DP_ALTMODE_EVENT *ev)
         g_DpState.orientation = orient;
         g_DpState.pin_assign = effPin;
 
-#ifdef ADRENO_TARGET_UKE
-        if (!UkeUsbPhyRouteDpAux((orient == A740_DP_ORIENT_REVERSE) ? 1 : 0)) {
-            LogPrint("dp: WARNING uke_usb_phy WCD939x DP AUX route failed (continuing)\n");
-        }
-        (void)a740_qmp_dp_com_init(&io, orient, pin);
-        a740_qmp_v4_dp_aux_init(&io);
-#endif
-
         if (a740_dispcc_enable_aux_clk(&io) == 0) {
             g_DpState.clocks_active = 1U;
             g_DpState.dp_hw_version = DpKernelRd32(&kctx, A740_DP_MMIO_DP, DP_REG_HW_VERSION);
             g_DpState.hw_present = (g_DpState.dp_hw_version != 0U && g_DpState.dp_hw_version != 0xFFFFFFFFU) ? 1U : 0U;
 
             if (g_DpState.hw_present) {
-#ifndef ADRENO_TARGET_UKE
+#ifdef ADRENO_TARGET_UKE
+                /* Route WCD939x SBU AUX and initialize QMP DP PHY only after DISP_CC AUX clock & HW presence check. */
+                if (!UkeUsbPhyRouteDpAux((orient == A740_DP_ORIENT_REVERSE) ? 1 : 0)) {
+                    LogPrint("dp: WARNING uke_usb_phy WCD939x DP AUX route failed (continuing)\n");
+                }
+                (void)a740_qmp_dp_com_init(&io, orient, pin);
+                a740_qmp_v4_dp_aux_init(&io);
+#else
                 /* 1. Reset DP controller and DP PHY BEFORE configuring QMP DP PHY! */
                 a740_dp_ctrl_reset(&io);
                 a740_dp_ctrl_phy_reset(&io);

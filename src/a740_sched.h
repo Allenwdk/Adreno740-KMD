@@ -159,8 +159,13 @@
 #define A740_GPU_TRIP1_MC                   90000
 #define A740_GPU_TRIP_HYST_MC               2000
 #define A740_GPU_TREND_DEADBAND_MC          1000
+#ifdef ADRENO_TARGET_UKE
+#define A740_GPU_TRIP0_MAX_COOL             6u   /* Hold >= 500 MHz (OPP2) floor below 90C hot trip (9 OPPs: 0..8) */
+#define A740_GPU_MAX_COOL_STATE             8u   /* Full 255 MHz (OPP0) safety floor at >= 90C hot trip */
+#else
 #define A740_GPU_TRIP0_MAX_COOL             4u   /* Hold >= 401 MHz floor below 90C hot trip */
 #define A740_GPU_MAX_COOL_STATE             7u   /* Full 220 MHz safety floor at >= 90C hot trip */
+#endif
 #define A740_INACTIVE_PERIOD_MS             600u
 #define A740_DFSO_UPTHRESHOLD               28ULL
 #define A740_DFSO_DOWNDIFFERENTIAL          10ULL
