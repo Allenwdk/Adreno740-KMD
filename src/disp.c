@@ -6312,8 +6312,21 @@ static NTSTATUS AddSourceModes(const DXGK_VIDPN_INTERFACE *VidPnIf, D3DKMDT_HVID
     const DXGK_VIDPNSOURCEMODESET_INTERFACE *setIf = NULL;
     const D3DKMDT_VIDPN_SOURCE_MODE *pinned = NULL;
     NTSTATUS st;
-    static const D3DDDIFORMAT kFmts[2] = { D3DDDIFMT_A8R8G8B8, D3DDDIFMT_X8R8G8B8 };
-    UINT modeW[16], modeH[16], modeStride[16];
+    static const D3DDDIFORMAT kFmts[3] = {
+        D3DDDIFMT_A8R8G8B8,
+        D3DDDIFMT_X8R8G8B8,
+        D3DDDIFMT_A8B8G8R8
+    };
+    static const struct { UINT w; UINT h; } kScaledInternal[] = {
+        { 1920u, 1280u },
+        { 1920u, 1080u },
+        { 1600u,  900u },
+        { 1440u,  960u },
+        { 1280u,  720u },
+        { 1024u,  768u },
+        {  800u,  600u },
+    };
+    UINT modeW[32], modeH[32], modeStride[32];
     ULONG modeCount = 0u;
     UINT panelW = g_PostInfo.Width ? g_PostInfo.Width : SHENG_FB_WIDTH;
     UINT panelH = g_PostInfo.Height ? g_PostInfo.Height : SHENG_FB_HEIGHT;
@@ -6344,7 +6357,7 @@ static NTSTATUS AddSourceModes(const DXGK_VIDPN_INTERFACE *VidPnIf, D3DKMDT_HVID
         for (ULONG _k = 0u; _k < modeCount; _k++) { \
             if (modeW[_k] == (_w) && modeH[_k] == (_h)) { _dup = TRUE; break; } \
         } \
-        if (!_dup && modeCount < 16u && (_w) > 0u && (_h) > 0u) { \
+        if (!_dup && modeCount < 32u && (_w) > 0u && (_h) > 0u) { \
             modeW[modeCount] = (_w); \
             modeH[modeCount] = (_h); \
             modeStride[modeCount] = (_st); \
@@ -6361,6 +6374,15 @@ static NTSTATUS AddSourceModes(const DXGK_VIDPN_INTERFACE *VidPnIf, D3DKMDT_HVID
             ULONG orientMask = a740_rot_source_mode_mask((uint32_t)PathRot);
             if ((orientMask & A740_SRC_MODE_LANDSCAPE) != 0u) {
                 APPEND_SRC_MODE(panelW, panelH, panelStride);
+                if (a740_rot_normalize((uint32_t)PathRot) == A740_ROT_IDENTITY) {
+                    for (ULONG si = 0u; si < (ULONG)(sizeof(kScaledInternal) / sizeof(kScaledInternal[0])); si++) {
+                        UINT sw = kScaledInternal[si].w;
+                        UINT sh = kScaledInternal[si].h;
+                        if (sw < panelW && sh <= panelH) {
+                            APPEND_SRC_MODE(sw, sh, sw * 4u);
+                        }
+                    }
+                }
             }
             if ((orientMask & A740_SRC_MODE_PORTRAIT) != 0u) {
                 APPEND_SRC_MODE(panelH, panelW, panelH * 4u);
@@ -6406,7 +6428,7 @@ static NTSTATUS AddSourceModes(const DXGK_VIDPN_INTERFACE *VidPnIf, D3DKMDT_HVID
         return st;
     }
     for (ULONG mIdx = 0u; mIdx < modeCount; mIdx++) {
-        for (ULONG i = 0u; i < 2u; i++) {
+        for (ULONG i = 0u; i < 3u; i++) {
             D3DKMDT_VIDPN_SOURCE_MODE *m = NULL;
             st = setIf->pfnCreateNewModeInfo(hSet, &m);
             if (!NT_SUCCESS(st) || m == NULL) {
@@ -6678,12 +6700,22 @@ NTSTATUS DispEnumCofuncModality(PDXGKRNL_INTERFACE Dxgk, const DXGKARG_ENUMVIDPN
                 RtlZeroMemory(&p.ContentTransformation.RotationSupport, sizeof(p.ContentTransformation.RotationSupport));
                 if (path->VidPnTargetId == 0u && path->VidPnSourceId < 2u) {
                     UINT sId = path->VidPnSourceId;
-                    UINT supMask = a740_rot_support_mask(hasPinnedSrc[sId] ? 1 : 0, pinnedSrcW[sId], pinnedSrcH[sId]);
-                    p.ContentTransformation.RotationSupport.Identity  = (supMask & A740_ROT_SUP_IDENTITY) ? 1u : 0u;
-                    p.ContentTransformation.RotationSupport.Rotate90  = (supMask & A740_ROT_SUP_90)       ? 1u : 0u;
-                    p.ContentTransformation.RotationSupport.Rotate180 = (supMask & A740_ROT_SUP_180)      ? 1u : 0u;
-                    p.ContentTransformation.RotationSupport.Rotate270 = (supMask & A740_ROT_SUP_270)      ? 1u : 0u;
-                    p.ContentTransformation.RotationSupport.Offset0   = 1u;
+                    UINT panelW = g_PostInfo.Width ? g_PostInfo.Width : SHENG_FB_WIDTH;
+                    UINT panelH = g_PostInfo.Height ? g_PostInfo.Height : SHENG_FB_HEIGHT;
+                    BOOLEAN isScaledSrc = (BOOLEAN)(hasPinnedSrc[sId] &&
+                                                    pinnedSrcW[sId] > 0u && pinnedSrcH[sId] > 0u &&
+                                                    (pinnedSrcW[sId] != panelW || pinnedSrcH[sId] != panelH));
+                    if (isScaledSrc) {
+                        p.ContentTransformation.RotationSupport.Identity = 1u;
+                        p.ContentTransformation.RotationSupport.Offset0  = 1u;
+                    } else {
+                        UINT supMask = a740_rot_support_mask(hasPinnedSrc[sId] ? 1 : 0, pinnedSrcW[sId], pinnedSrcH[sId]);
+                        p.ContentTransformation.RotationSupport.Identity  = (supMask & A740_ROT_SUP_IDENTITY) ? 1u : 0u;
+                        p.ContentTransformation.RotationSupport.Rotate90  = (supMask & A740_ROT_SUP_90)       ? 1u : 0u;
+                        p.ContentTransformation.RotationSupport.Rotate180 = (supMask & A740_ROT_SUP_180)      ? 1u : 0u;
+                        p.ContentTransformation.RotationSupport.Rotate270 = (supMask & A740_ROT_SUP_270)      ? 1u : 0u;
+                        p.ContentTransformation.RotationSupport.Offset0   = 1u;
+                    }
                 } else {
                     p.ContentTransformation.RotationSupport.Identity = 1u;
                     p.ContentTransformation.RotationSupport.Offset0  = 1u;
