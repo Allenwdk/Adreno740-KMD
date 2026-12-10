@@ -191,12 +191,39 @@ static void test_present_target_primary_guard(void) {
     printf("[PASS] test_present_target_primary_guard\n");
 }
 
+static void test_bo_scan_wait_predicate(void) {
+    /* 1. BO not scanning or pending -> no wait */
+    assert(a740_disp_bo_scan_wait_needed(0, 0, 0, 0, 0) == 0);
+    assert(a740_disp_bo_scan_wait_needed(0, 0, 1, 1, 1) == 0);
+
+    /* 2. BO armed in CTL_FLUSH / CTL2_FLUSH awaiting VBlank -> MUST wait */
+    assert(a740_disp_bo_scan_wait_needed(1, 0, 0, 0, 0) == 1);
+    assert(a740_disp_bo_scan_wait_needed(1, 0, 0, 0, 1) == 1);
+
+    /* 3. Active BO with a DIFFERENT replacement BO armed -> return 2 (hasPend=TRUE) for both DWM and clients */
+    assert(a740_disp_bo_scan_wait_needed(0, 1, 1, 0, 0) == 2);
+    assert(a740_disp_bo_scan_wait_needed(0, 1, 1, 0, 1) == 2);
+
+    /* 4. Active BO with flip queued in DispScanThread -> MUST wait */
+    assert(a740_disp_bo_scan_wait_needed(0, 1, 0, 1, 0) == 1);
+    assert(a740_disp_bo_scan_wait_needed(0, 1, 0, 1, 1) == 1);
+
+    /* 5. Active BO with no replacement flip armed yet:
+     *    - Non-compositor client (allow_no_flip_skip=0, e.g. osu!lazer / DirectComposition): MUST wait!
+     *    - Compositor (allow_no_flip_skip=1, dwm.exe): return -1 (skip to prevent self-deadlock). */
+    assert(a740_disp_bo_scan_wait_needed(0, 1, 0, 0, 0) == 1);
+    assert(a740_disp_bo_scan_wait_needed(0, 1, 0, 0, 1) == -1);
+
+    printf("[PASS] test_bo_scan_wait_predicate\n");
+}
+
 int main(void) {
     test_dpu_latch_confirmation();
     test_mpo3_single_plane_validation();
     test_three_stage_flip_protocol();
     test_target_aware_flip_wait_abort();
     test_present_target_primary_guard();
-    printf("ALL 5 disp_flip_sync HOST SUITES PASSED!\n");
+    test_bo_scan_wait_predicate();
+    printf("ALL 6 disp_flip_sync HOST SUITES PASSED!\n");
     return 0;
 }

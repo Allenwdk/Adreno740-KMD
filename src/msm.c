@@ -51,11 +51,13 @@ typedef struct _A740_SUBMITQUEUE {
 } A740_SUBMITQUEUE;
 
 static KMUTEX           g_BoLock;
+static KMUTEX           g_CrossRingSubmitLock;
 static KMUTEX           g_SyncLock;
 static KEVENT           g_SyncEvent;
 static A740_SYNCOBJ    *g_SyncObjs = NULL;
 static LIST_ENTRY       g_Bos;
 static LIST_ENTRY       g_DontNeedLru;
+static LIST_ENTRY       g_SharedBos;
 static LIST_ENTRY       g_Owns;
 static LIST_ENTRY       g_MapHash[MAP_HASH_BUCKETS];
 static A740_BO         *g_BoTable[BO_MAX];
@@ -72,11 +74,134 @@ static BOOLEAN          g_ShrinkStopInit = FALSE;
 static PETHREAD         g_ShrinkThread = NULL;
 static PCALLBACK_OBJECT g_DmaBufCbObj = NULL;
 static PVOID            g_DmaBufCbReg = NULL;
+static KSPIN_LOCK       g_DwmComposeLock;
+static KEVENT           g_DwmComposeEvent;
+static KDPC             g_DwmComposeWakeDpc;
+static volatile LONG    g_DwmComposeReady = 0;
+static volatile LONG    g_DwmSubmitSeq = 1;
+static volatile LONG    g_DwmLastFlipSubmitSeq = 1;
+static volatile LONG    g_DwmLastRing0Fence = 0;
+static volatile LONGLONG g_DwmLastSubmitQpc = 0;
+static volatile LONGLONG g_DwmLastFlipQpc = 0;
 
 static VOID MsmShrinkerStart(VOID);
 static VOID MsmShrinkerStop(VOID);
 static VOID MsmDmaBufInit(VOID);
 static VOID MsmDmaBufCleanup(VOID);
+
+static VOID MsmDwmComposeWakeDpcRoutine(
+    PKDPC Dpc, PVOID DeferredContext, PVOID SystemArgument1, PVOID SystemArgument2)
+{
+    UNREFERENCED_PARAMETER(Dpc);
+    UNREFERENCED_PARAMETER(DeferredContext);
+    UNREFERENCED_PARAMETER(SystemArgument1);
+    UNREFERENCED_PARAMETER(SystemArgument2);
+    if (InterlockedCompareExchange(&g_DwmComposeReady, 0, 0) == 0) {
+        return;
+    }
+    KeAcquireSpinLockAtDpcLevel(&g_DwmComposeLock);
+    KeSetEvent(&g_DwmComposeEvent, IO_NO_INCREMENT, FALSE);
+    KeReleaseSpinLockFromDpcLevel(&g_DwmComposeLock);
+}
+
+VOID MsmNotifyCompositorFlip(VOID)
+{
+    if (InterlockedCompareExchange(&g_DwmComposeReady, 0, 0) == 0) {
+        return;
+    }
+    LONG subSeq = InterlockedCompareExchange(&g_DwmSubmitSeq, 0, 0);
+    InterlockedExchange(&g_DwmLastFlipSubmitSeq, subSeq);
+    LARGE_INTEGER now = KeQueryPerformanceCounter(NULL);
+    InterlockedExchange64(&g_DwmLastFlipQpc, now.QuadPart);
+    if (KeGetCurrentIrql() <= DISPATCH_LEVEL) {
+        KIRQL irql;
+        KeAcquireSpinLock(&g_DwmComposeLock, &irql);
+        KeSetEvent(&g_DwmComposeEvent, IO_NO_INCREMENT, FALSE);
+        KeReleaseSpinLock(&g_DwmComposeLock, irql);
+    } else {
+        KeInsertQueueDpc(&g_DwmComposeWakeDpc, NULL, NULL);
+    }
+}
+
+static ULONG MsmWaitDwmComposeIdle(ULONG LastSeenSeq, ULONG TimeoutMs)
+{
+    ULONG curFlipSeq = (ULONG)InterlockedCompareExchange(&g_DwmLastFlipSubmitSeq, 0, 0);
+    if (InterlockedCompareExchange(&g_DwmComposeReady, 0, 0) == 0 ||
+        KeGetCurrentIrql() != PASSIVE_LEVEL) {
+        return curFlipSeq;
+    }
+    LARGE_INTEGER freq = { 0 };
+    LARGE_INTEGER now = KeQueryPerformanceCounter(&freq);
+    if (freq.QuadPart <= 0) {
+        return curFlipSeq;
+    }
+    LONGLONG lastFlip = InterlockedCompareExchange64(&g_DwmLastFlipQpc, 0, 0);
+    LONGLONG lastSub  = InterlockedCompareExchange64(&g_DwmLastSubmitQpc, 0, 0);
+    LONGLONG activeWin = (freq.QuadPart * 150LL) / 1000LL;
+    BOOLEAN dwmActive = (BOOLEAN)((lastFlip > 0 && (now.QuadPart - lastFlip) <= activeWin) ||
+                                  (lastSub  > 0 && (now.QuadPart - lastSub)  <= activeWin));
+    if (!dwmActive) {
+        return curFlipSeq;
+    }
+    if (TimeoutMs < 80u) {
+        TimeoutMs = 80u;
+    } else if (TimeoutMs > 100u) {
+        TimeoutMs = 100u;
+    }
+    if (LastSeenSeq != 0u) {
+        LONGLONG maxTicks = (freq.QuadPart * (LONGLONG)TimeoutMs) / 1000LL;
+        LONGLONG t0 = now.QuadPart;
+        BOOLEAN waited = FALSE;
+        BOOLEAN timedOut = FALSE;
+        for (ULONG iter = 0u; iter < 16u; iter++) {
+            KIRQL irql;
+            KeAcquireSpinLock(&g_DwmComposeLock, &irql);
+            curFlipSeq = (ULONG)InterlockedCompareExchange(&g_DwmLastFlipSubmitSeq, 0, 0);
+            ULONG curSubSeq = (ULONG)InterlockedCompareExchange(&g_DwmSubmitSeq, 0, 0);
+            /* Wait until DWM has completed at least one NEW Ring 0 submit + primary flip
+             * strictly after LastSeenSeq, AND no newer Ring 0 submit is still mid-flight. */
+            BOOLEAN needWait = ((LONG)(curFlipSeq - LastSeenSeq) <= 0) ||
+                               ((LONG)(curSubSeq - curFlipSeq) > 0);
+            if (needWait) {
+                KeClearEvent(&g_DwmComposeEvent);
+            }
+            KeReleaseSpinLock(&g_DwmComposeLock, irql);
+            if (!needWait) {
+                break;
+            }
+            LARGE_INTEGER cur = KeQueryPerformanceCounter(NULL);
+            LONGLONG remTicks = (t0 + maxTicks) - cur.QuadPart;
+            if (remTicks <= 0LL) {
+                timedOut = TRUE;
+                break;
+            }
+            LONGLONG rem100ns = (remTicks * 10000000LL) / freq.QuadPart;
+            if (rem100ns <= 0LL) {
+                timedOut = TRUE;
+                break;
+            }
+            LARGE_INTEGER due;
+            due.QuadPart = -rem100ns;
+            waited = TRUE;
+            (void)KeWaitForSingleObject(&g_DwmComposeEvent, Executive, KernelMode, FALSE, &due);
+        }
+        curFlipSeq = (ULONG)InterlockedCompareExchange(&g_DwmLastFlipSubmitSeq, 0, 0);
+        if (waited) {
+            static LONG s_DwmWaitLogs = 0;
+            if (timedOut || InterlockedIncrement(&s_DwmWaitLogs) <= 8) {
+                LogPrint("msm: dwm-compose wait seq=%u->%u fence=%ld to=%u\n",
+                         LastSeenSeq, curFlipSeq,
+                         InterlockedCompareExchange(&g_DwmLastRing0Fence, 0, 0),
+                         timedOut ? 1u : 0u);
+            }
+        }
+    }
+    ULONG dwmFence = (ULONG)InterlockedCompareExchange(&g_DwmLastRing0Fence, 0, 0);
+    if (dwmFence != 0u && !HwIsFenceDonePublic(dwmFence)) {
+        (void)HwWaitFenceEx(dwmFence, TimeoutMs, FALSE);
+    }
+    return curFlipSeq;
+}
 
 VOID MsmResetLastOwner(VOID)
 {
@@ -86,12 +211,14 @@ VOID MsmResetLastOwner(VOID)
 VOID MsmInit(VOID)
 {
     KeInitializeMutex(&g_BoLock, 0);
+    KeInitializeMutex(&g_CrossRingSubmitLock, 0);
     KeInitializeMutex(&g_SyncLock, 0);
     KeInitializeEvent(&g_SyncEvent, NotificationEvent, FALSE);
     g_SyncObjs = (A740_SYNCOBJ *)ExAllocatePool2(POOL_FLAG_NON_PAGED,
                                                  sizeof(A740_SYNCOBJ) * SYNCOBJ_MAX, A740_POOL_TAG);
     InitializeListHead(&g_Bos);
     InitializeListHead(&g_DontNeedLru);
+    InitializeListHead(&g_SharedBos);
     InitializeListHead(&g_Owns);
     for (ULONG bi = 0u; bi < MAP_HASH_BUCKETS; bi++) {
         InitializeListHead(&g_MapHash[bi]);
@@ -108,6 +235,15 @@ VOID MsmInit(VOID)
     KeInitializeEvent(&g_ShrinkStopEvent, NotificationEvent, FALSE);
     g_ShrinkStopInit = TRUE;
     g_ShrinkThread = NULL;
+    KeInitializeSpinLock(&g_DwmComposeLock);
+    KeInitializeEvent(&g_DwmComposeEvent, NotificationEvent, FALSE);
+    KeInitializeDpc(&g_DwmComposeWakeDpc, MsmDwmComposeWakeDpcRoutine, NULL);
+    InterlockedExchange(&g_DwmSubmitSeq, 1);
+    InterlockedExchange(&g_DwmLastFlipSubmitSeq, 1);
+    InterlockedExchange(&g_DwmLastRing0Fence, 0);
+    InterlockedExchange64(&g_DwmLastSubmitQpc, 0);
+    InterlockedExchange64(&g_DwmLastFlipQpc, 0);
+    InterlockedExchange(&g_DwmComposeReady, 1);
     HwInit();
     MsmShrinkerStart();
     MsmDmaBufInit();
@@ -311,12 +447,42 @@ static VOID BoDetachMapsLocked(A740_BO *Bo, PEPROCESS OnlyProcess, PLIST_ENTRY O
     }
 }
 
+static VOID BoUpdateSharedListLocked(A740_BO *Bo)
+{
+    A740_AS *firstAs = NULL;
+    BOOLEAN shared = FALSE;
+    if (Bo == NULL) {
+        return;
+    }
+    for (PLIST_ENTRY e = Bo->Vmas.Flink; e != &Bo->Vmas; e = e->Flink) {
+        A740_BO_VMA *v = CONTAINING_RECORD(e, A740_BO_VMA, Link);
+        if (v->As == NULL) continue;
+        if (firstAs == NULL) {
+            firstAs = v->As;
+        } else if (v->As != firstAs) {
+            shared = TRUE;
+            break;
+        }
+    }
+    if (shared && !Bo->OnSharedList) {
+        InsertTailList(&g_SharedBos, &Bo->SharedLink);
+        Bo->OnSharedList = TRUE;
+    } else if (!shared && Bo->OnSharedList) {
+        RemoveEntryList(&Bo->SharedLink);
+        Bo->OnSharedList = FALSE;
+    }
+}
+
 static VOID BoDetachAllVmasLocked(A740_BO *Bo, PLIST_ENTRY OutList)
 {
     InitializeListHead(OutList);
     while (!IsListEmpty(&Bo->Vmas)) {
         PLIST_ENTRY e = RemoveHeadList(&Bo->Vmas);
         InsertTailList(OutList, e);
+    }
+    if (Bo->OnSharedList) {
+        RemoveEntryList(&Bo->SharedLink);
+        Bo->OnSharedList = FALSE;
     }
     Bo->Iova = 0ULL;
     Bo->PrimaryAs = NULL;
@@ -564,6 +730,7 @@ static NTSTATUS BoEnsureVmaLocked(A740_BO *Bo, A740_AS *As, PULONGLONG OutIova)
     v->Iova = iova;
     v->Softpinned = FALSE;
     InsertTailList(&Bo->Vmas, &v->Link);
+    BoUpdateSharedListLocked(Bo);
     BoTrackAsid(Bo, HwAsId(As));
     if (Bo->Iova == 0ULL) {
         Bo->Iova = iova;
@@ -737,6 +904,7 @@ static VOID BoDetachAsVmaLocked(A740_BO *Bo, A740_AS *As, PLIST_ENTRY OutList)
     v = BoFindVmaLocked(Bo, As);
     if (v != NULL) {
         RemoveEntryList(&v->Link);
+        BoUpdateSharedListLocked(Bo);
         if (Bo->PrimaryAs == As) {
             Bo->Iova = 0ULL;
             Bo->PrimaryAs = NULL;
@@ -1425,6 +1593,8 @@ static NTSTATUS GemNew(struct drm_msm_gem_new *A, PVOID Owner)
     bo->PrimaryAs = NULL;
     bo->Contiguous = contig;
     bo->ScatteredWc = scatteredWc;
+    bo->IsCompositorBo = isCritical;
+    bo->PresentedDwmSubmitSeq = 0u;
     bo->MdssIova = 0u;
     bo->OwnerAsid = ownerAsid;
     for (ULONG k = 0u; k < A740_BO_MAX_ACTIVE_ASIDS; k++) {
@@ -1647,6 +1817,7 @@ static NTSTATUS GemInfo(struct drm_msm_gem_info *A, PVOID Owner)
                     v2->Iova = req;
                     v2->Softpinned = TRUE;
                     InsertTailList(&bo->Vmas, &v2->Link);
+                    BoUpdateSharedListLocked(bo);
                     consumedAsRef = TRUE;
                 }
             }
@@ -1662,6 +1833,7 @@ static NTSTATUS GemInfo(struct drm_msm_gem_info *A, PVOID Owner)
             A740_BO_VMA *v2 = BoFindVmaLocked(bo, as);
             if (v2 != NULL) {
                 RemoveEntryList(&v2->Link);
+                BoUpdateSharedListLocked(bo);
                 if (bo->PrimaryAs == as) {
                     bo->Iova = 0ULL;
                     bo->PrimaryAs = NULL;
@@ -2469,7 +2641,8 @@ static NTSTATUS Submit(struct drm_msm_gem_submit *A, PVOID Owner)
 
     /* Phase 1 (under g_BoLock): validate handles, pin temporary BO refs, resolve per-AS VMAs */
     ULONG targetRing = 2u;
-    ULONG crossRingWaitFence = 0u;
+    ULONG crossRingWaitFences[A740_NR_RINGS] = { 0 };
+    BOOLEAN hasSharedPeer = FALSE;
     KeWaitForSingleObject(&g_BoLock, Executive, KernelMode, FALSE, NULL);
     if (snapshot.queueid >= 1u && snapshot.queueid <= A740_MAX_SUBMITQUEUES &&
         g_SubmitQueues[snapshot.queueid].Active) {
@@ -2495,11 +2668,13 @@ static NTSTATUS Submit(struct drm_msm_gem_submit *A, PVOID Owner)
         bo->Refs++;
         bo->SubmitPins++;
         pinnedBos[pinnedCount++] = bo;
-        if (bo->LastFence != 0u && bo->LastRing != 0xFFFFFFFFu &&
+        if (bo->LastFence != 0u && bo->LastRing < A740_NR_RINGS &&
             bo->LastRing != targetRing &&
             !HwIsFenceDonePublic(bo->LastFence)) {
-            if (crossRingWaitFence == 0u || (LONG)(bo->LastFence - crossRingWaitFence) > 0) {
-                crossRingWaitFence = bo->LastFence;
+            hasSharedPeer = TRUE;
+            if (crossRingWaitFences[bo->LastRing] == 0u ||
+                (LONG)(bo->LastFence - crossRingWaitFences[bo->LastRing]) > 0) {
+                crossRingWaitFences[bo->LastRing] = bo->LastFence;
             }
         }
         st = BoEnsureVmaLocked(bo, submitAs, &boIovas[i]);
@@ -2507,6 +2682,33 @@ static NTSTATUS Submit(struct drm_msm_gem_submit *A, PVOID Owner)
             break;
         }
         BoTrackAsid(bo, HwAsId(submitAs));
+    }
+    /* Cross-ASID shared-BO dependency sync (covers Turnip SET_IOVA / external swapchain BOs
+     * shared between client Ring 2 and DWM Ring 0 that are not passed in snapshot.bos[]). */
+    if (NT_SUCCESS(st) && submitAs != NULL) {
+        for (PLIST_ENTRY se = g_SharedBos.Flink; se != &g_SharedBos; se = se->Flink) {
+            A740_BO *sbo = CONTAINING_RECORD(se, A740_BO, SharedLink);
+            if (BoFindVmaLocked(sbo, submitAs) == NULL) {
+                continue;
+            }
+            hasSharedPeer = TRUE;
+            for (PLIST_ENTRY ve = sbo->Vmas.Flink; ve != &sbo->Vmas; ve = ve->Flink) {
+                A740_BO_VMA *v = CONTAINING_RECORD(ve, A740_BO_VMA, Link);
+                if (v->As == NULL || v->As == submitAs) {
+                    continue;
+                }
+                for (ULONG r = 0u; r < A740_NR_RINGS; r++) {
+                    if (r == targetRing) continue;
+                    ULONG rf = HwAsLastRingFence(v->As, r);
+                    if (rf != 0u && !HwIsFenceDonePublic(rf)) {
+                        if (crossRingWaitFences[r] == 0u ||
+                            (LONG)(rf - crossRingWaitFences[r]) > 0) {
+                            crossRingWaitFences[r] = rf;
+                        }
+                    }
+                }
+            }
+        }
     }
     if (NT_SUCCESS(st)) {
         for (i = 0; i < snapshot.nr_cmds; i++) {
@@ -2578,14 +2780,77 @@ static NTSTATUS Submit(struct drm_msm_gem_submit *A, PVOID Owner)
 
     /* Phase 1.5 (OUTSIDE g_BoLock & g_HwLock): mainline Linux drm_sched cross-ring BO dependency sync.
      * Wait on any shared BO's in-flight fence from another hardware ring BEFORE submitting to
-     * targetRing, preventing both cross-ring tearing and GPU-side priority-inversion deadlocks.
-     * Matching Linux msm_gem_submit.c + drm_sched: a cross-ring dependency waiter NEVER wedges/resets
-     * the GPU on timeout; the producer ring's own hangcheck wait (5000ms + a6xx_progress) is authoritative. */
-    if (crossRingWaitFence != 0u) {
-        (void)HwWaitFenceEx(crossRingWaitFence, A740_CROSS_RING_SYNC_TIMEOUT_MS, FALSE);
+     * targetRing, and serialize [peer-idle check -> HwSubmitPrioEx] under g_CrossRingSubmitLock
+     * for shared-BO participants so DWM Ring 0 and client Ring 2 can NEVER race past Phase 1
+     * simultaneously and preempt each other mid-frame (eliminates Phase 1 -> HwSubmitPrioEx TOCTOU). */
+    for (ULONG r = 0u; r < A740_NR_RINGS; r++) {
+        if (crossRingWaitFences[r] != 0u) {
+            static LONG s_XringSyncLogs = 0;
+            if (InterlockedIncrement(&s_XringSyncLogs) <= 12) {
+                LogPrint("msm: cross-ring sync targetRing=%u asid=%u waiting ring=%u fence=%u\n",
+                         targetRing, (ULONG)HwAsId(submitAs), r, crossRingWaitFences[r]);
+            }
+            (void)HwWaitFenceEx(crossRingWaitFences[r], A740_CROSS_RING_SYNC_TIMEOUT_MS, FALSE);
+        }
     }
 
-    st = HwSubmitPrioEx(submitPrio, submitAs, ib, dw, ibCtxRestore, n_ib, &fence);
+    if (hasSharedPeer && submitAs != NULL) {
+        for (ULONG attempt = 0u; attempt < 8u; attempt++) {
+            ULONG retryFences[A740_NR_RINGS] = { 0 };
+            BOOLEAN needWait = FALSE;
+            KeWaitForSingleObject(&g_CrossRingSubmitLock, Executive, KernelMode, FALSE, NULL);
+            KeWaitForSingleObject(&g_BoLock, Executive, KernelMode, FALSE, NULL);
+            for (i = 0; i < pinnedCount; i++) {
+                A740_BO *bo = pinnedBos[i];
+                if (bo->LastFence != 0u && bo->LastRing < A740_NR_RINGS &&
+                    bo->LastRing != targetRing &&
+                    !HwIsFenceDonePublic(bo->LastFence)) {
+                    needWait = TRUE;
+                    if (retryFences[bo->LastRing] == 0u ||
+                        (LONG)(bo->LastFence - retryFences[bo->LastRing]) > 0) {
+                        retryFences[bo->LastRing] = bo->LastFence;
+                    }
+                }
+            }
+            for (PLIST_ENTRY se = g_SharedBos.Flink; se != &g_SharedBos; se = se->Flink) {
+                A740_BO *sbo = CONTAINING_RECORD(se, A740_BO, SharedLink);
+                if (BoFindVmaLocked(sbo, submitAs) == NULL) {
+                    continue;
+                }
+                for (PLIST_ENTRY ve = sbo->Vmas.Flink; ve != &sbo->Vmas; ve = ve->Flink) {
+                    A740_BO_VMA *v = CONTAINING_RECORD(ve, A740_BO_VMA, Link);
+                    if (v->As == NULL || v->As == submitAs) {
+                        continue;
+                    }
+                    for (ULONG r = 0u; r < A740_NR_RINGS; r++) {
+                        if (r == targetRing) continue;
+                        ULONG rf = HwAsLastRingFence(v->As, r);
+                        if (rf != 0u && !HwIsFenceDonePublic(rf)) {
+                            needWait = TRUE;
+                            if (retryFences[r] == 0u || (LONG)(rf - retryFences[r]) > 0) {
+                                retryFences[r] = rf;
+                            }
+                        }
+                    }
+                }
+            }
+            KeReleaseMutex(&g_BoLock, FALSE);
+            if (!needWait || attempt == 7u) {
+                st = HwSubmitPrioEx(submitPrio, submitAs, ib, dw, ibCtxRestore, n_ib, &fence);
+                KeReleaseMutex(&g_CrossRingSubmitLock, FALSE);
+                break;
+            }
+            /* Release g_CrossRingSubmitLock BEFORE sleeping on peer GPU fence (zero deadlock risk). */
+            KeReleaseMutex(&g_CrossRingSubmitLock, FALSE);
+            for (ULONG r = 0u; r < A740_NR_RINGS; r++) {
+                if (retryFences[r] != 0u) {
+                    (void)HwWaitFenceEx(retryFences[r], A740_CROSS_RING_SYNC_TIMEOUT_MS, FALSE);
+                }
+            }
+        }
+    } else {
+        st = HwSubmitPrioEx(submitPrio, submitAs, ib, dw, ibCtxRestore, n_ib, &fence);
+    }
 
     if (snapshot.nr_in_syncobjs > 0u || snapshot.nr_out_syncobjs > 0u ||
         (snapshot.flags & MSM_SUBMIT_NO_IMPLICIT) != 0u) {
@@ -2607,6 +2872,14 @@ static NTSTATUS Submit(struct drm_msm_gem_submit *A, PVOID Owner)
      * g_BoLock acquisition BEFORE signaling out_syncobjs (cuts per-submit g_BoLock roundtrips
      * from 3 -> 2 while deferring any Refs==1->0 BoFreeLocked() until after out_syncobjs). */
     if (NT_SUCCESS(st) && n_ib > 0) {
+        if (targetRing == 0u && OwnerIsCritical(Owner)) {
+            LONG subSeq = InterlockedIncrement(&g_DwmSubmitSeq);
+            if (subSeq == 0) {
+                InterlockedIncrement(&g_DwmSubmitSeq);
+            }
+            InterlockedExchange(&g_DwmLastRing0Fence, (LONG)fence);
+            InterlockedExchange64(&g_DwmLastSubmitQpc, KeQueryPerformanceCounter(NULL).QuadPart);
+        }
         ULONG deferredCount = 0u;
         KeWaitForSingleObject(&g_BoLock, Executive, KernelMode, FALSE, NULL);
         g_LastSubmitOwner = Owner;
@@ -3020,15 +3293,37 @@ NTSTATUS MsmEscape(struct topazgpu_escape *E, PVOID Owner)
     }
     case TOPAZGPU_NR_WAIT_SCANOUT_IDLE: {
         const struct topazgpu_wait_scanout_idle *w = (const struct topazgpu_wait_scanout_idle *)d;
+        A740_DEVICE *dev = (A740_DEVICE *)Owner;
+        BOOLEAN isCrit = OwnerIsCritical(Owner);
+        USHORT ownerAsid = OwnerProcessAsid(Owner);
+        BOOLEAN sharedWithDwm = FALSE;
+        ULONG lastSeenSeq = 0u;
         A740_BO *bo = NULL;
         KeWaitForSingleObject(&g_BoLock, Executive, KernelMode, FALSE, NULL);
         bo = BoGet(w->handle);
         if (bo != NULL) {
             bo->Refs++;
+            if (!isCrit && dev != NULL) {
+                sharedWithDwm = bo->OnSharedList;
+                lastSeenSeq = dev->LastDwmComposeSeq;
+                dev->LastWaitScanBoHandle = bo->Handle;
+            }
         }
         KeReleaseMutex(&g_BoLock, FALSE);
         if (bo != NULL) {
-            DispWaitBoNotScanning(bo, w->timeout_ms, OwnerIsCritical(Owner));
+            DispWaitBoNotScanning(bo, w->timeout_ms, isCrit);
+            if (!isCrit && sharedWithDwm && dev != NULL) {
+                ULONG subSeq = (ULONG)InterlockedCompareExchange(&g_DwmSubmitSeq, 0, 0);
+                ULONG flipSeq = (ULONG)InterlockedCompareExchange(&g_DwmLastFlipSubmitSeq, 0, 0);
+                BOOLEAN dwmComposing = (BOOLEAN)(!DispIsOwnerAsidScanning(ownerAsid) ||
+                                                 ((LONG)(subSeq - flipSeq) > 0));
+                if (dwmComposing) {
+                    ULONG newSeq = MsmWaitDwmComposeIdle(lastSeenSeq, w->timeout_ms);
+                    dev->LastDwmComposeSeq = newSeq;
+                } else {
+                    dev->LastDwmComposeSeq = flipSeq;
+                }
+            }
             MsmBoRelease(bo);
         }
         E->ret = 0;
@@ -3505,6 +3800,13 @@ VOID MsmCleanup(VOID)
 {
     PLIST_ENTRY e, next;
 
+    if (InterlockedExchange(&g_DwmComposeReady, 0) != 0) {
+        KIRQL irql;
+        KeAcquireSpinLock(&g_DwmComposeLock, &irql);
+        KeSetEvent(&g_DwmComposeEvent, IO_NO_INCREMENT, FALSE);
+        KeReleaseSpinLock(&g_DwmComposeLock, irql);
+        KeFlushQueuedDpcs();
+    }
     MsmDmaBufCleanup();
     MsmShrinkerStop();
     if (g_Bos.Flink != NULL) {
