@@ -100,12 +100,14 @@ typedef struct _A740_BO_VMA {
 typedef struct _A740_BO {
     LIST_ENTRY Link;
     LIST_ENTRY PurgeLink;
+    LIST_ENTRY SharedLink;
     ULONG      Handle;
     LONG       Refs;
     SIZE_T     Size;
     ULONG      Flags;
     ULONG      Madv;       /* MSM_MADV_WILLNEED / MSM_MADV_DONTNEED / __MSM_MADV_PURGED */
     BOOLEAN    OnPurgeLru;
+    BOOLEAN    OnSharedList;
     PMDL       Mdl;
     PVOID      KernelVa;
     ULONGLONG  Iova;       /* Primary/default IOVA (kept in sync with primary VMA) */
@@ -113,6 +115,8 @@ typedef struct _A740_BO {
     BOOLEAN    Softpinned;
     BOOLEAN    Contiguous;
     BOOLEAN    ScatteredWc; /* Scattered 4KB MmWriteCombined pages (zero <4GB contig pressure!) */
+    BOOLEAN    IsCompositorBo; /* Allocated by DWM / critical compositor process */
+    ULONG      PresentedDwmSubmitSeq; /* g_DwmSubmitSeq when client rotated this swapchain BO out */
     ULONG      MdssIova;    /* Cached 32-bit MDSS SMMU Stage-1 IOVA (0x40000000..0x7FFFFFFF), 0 if unmapped */
     USHORT     OwnerAsid;
     volatile LONG ActiveAsids[A740_BO_MAX_ACTIVE_ASIDS]; /* Lock-free per-device ASIDs (incl. VM_BIND / SET_IOVA) for DIRQL fence sync */
@@ -180,6 +184,8 @@ typedef struct _A740_DEVICE {
     LIST_ENTRY    OwnedBos; /* Per-device BO_OWN list (O(K) MsmReleaseOwner, guarded by g_BoLock) */
     HANDLE        hRtDevice;
     ULONG         Pasid;
+    ULONG         LastWaitScanBoHandle; /* Previous swapchain BO rotated through WAIT_SCANOUT_IDLE */
+    ULONG         LastDwmComposeSeq;    /* Last g_DwmLastFlipSubmitSeq observed by this client */
     BOOLEAN       CtxRestoreDone;
 } A740_DEVICE;
 
@@ -283,6 +289,7 @@ ULONGLONG HwAsTtbr0Pa(const A740_AS *As);
 USHORT    HwAsId(const A740_AS *As);
 PVOID     HwAsProcessTag(const A740_AS *As);
 ULONG     HwAsLastFence(const A740_AS *As);
+ULONG     HwAsLastRingFence(const A740_AS *As, ULONG Ring);
 ULONG     HwAsidLastFence(USHORT Asid);
 ULONGLONG HwAsVaAlloc(A740_AS *As, SIZE_T Size);
 BOOLEAN   HwAsVaReserve(A740_AS *As, ULONGLONG Va, SIZE_T Size);
@@ -326,6 +333,7 @@ VOID     MsmCleanup(VOID);
 NTSTATUS MsmEscape(struct topazgpu_escape *Esc, PVOID Owner);
 VOID     MsmReleaseOwner(PVOID Owner);
 VOID     MsmResetLastOwner(VOID);
+VOID     MsmNotifyCompositorFlip(VOID);
 A740_BO *MsmBoCreate(SIZE_T Size);
 A740_BO *MsmBoCreateContiguous(SIZE_T Size);
 VOID     MsmRemapAllBos(VOID);
@@ -361,6 +369,7 @@ VOID     DispStop(VOID);
 VOID     DispGetPostInfo(DXGK_DISPLAY_INFORMATION *Info);
 VOID     DispAllocDestroyed(A740_ALLOCATION *Al);
 VOID     DispWaitBoNotScanning(A740_BO *Bo, ULONG TimeoutMs, BOOLEAN AllowNoFlipSkip);
+BOOLEAN  DispIsOwnerAsidScanning(USHORT OwnerAsid);
 VOID     DispScanoutLock(VOID);
 VOID     DispScanoutUnlock(VOID);
 VOID     DispVsyncEnable(BOOLEAN Enable);

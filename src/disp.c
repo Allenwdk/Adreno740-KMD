@@ -290,6 +290,8 @@ static volatile LONG            g_MpoLastCommittedSeq = 0; /* Last g_MpoLayerSeq
 static A740_MPO_LAYER_LATCH     g_MpoLayerLatch[DPU9_MPO_MAX_PLANES];
 static A740_BO * volatile       g_MpoActiveScanBo[DPU9_MPO_MAX_PLANES];  /* BO currently scanned out by DPU9 */
 static A740_BO * volatile       g_MpoPendingScanBo[DPU9_MPO_MAX_PLANES]; /* BO armed in CTL_FLUSH awaiting VBlank */
+static volatile LONG            g_MpoActiveScanOwnerAsid[DPU9_MPO_MAX_PLANES];
+static volatile LONG            g_MpoPendingScanOwnerAsid[DPU9_MPO_MAX_PLANES];
 static volatile LONG            g_MpoScanReleased = 0;
 static volatile LONG            g_MpoScanWaitHits = 0;
 static volatile LONG            g_MpoScanWaiters = 0;
@@ -353,6 +355,8 @@ static volatile LONG            g_DpMpoFlushFrameCount = 0;
 static volatile LONG            g_DpMpoFlushNeedsHwCheck = 0;
 static A740_BO * volatile       g_DpActiveScanBo = NULL;  /* BO currently scanned out by DPU9 VIG2/VIG3 (DP) */
 static A740_BO * volatile       g_DpPendingScanBo = NULL; /* BO armed in CTL2_FLUSH awaiting DP INTF_0 VBlank */
+static volatile LONG            g_DpActiveScanOwnerAsid = 0;
+static volatile LONG            g_DpPendingScanOwnerAsid = 0;
 static ULONG                    g_DpScanCount = 0;
 static volatile LONG            g_DpDirectFlipBusy = 0;
 static A740_DP_TIMING           g_DpCommitTiming;
@@ -1503,8 +1507,10 @@ static VOID DispMpoRecordLayerCommit(ULONG LayerIdx, ULONGLONG PresentId,
                 if (InterlockedCompareExchange(&st->FlushPendingSeq, 0, prevSeq) == prevSeq) {
                     A740_BO *latchedBo = (A740_BO *)InterlockedExchangePointer(
                         (PVOID volatile *)&g_MpoPendingScanBo[LayerIdx], NULL);
+                    LONG latchedAsid = InterlockedExchange(&g_MpoPendingScanOwnerAsid[LayerIdx], 0);
                     A740_BO *oldBo = (A740_BO *)InterlockedExchangePointer(
                         (PVOID volatile *)&g_MpoActiveScanBo[LayerIdx], latchedBo);
+                    InterlockedExchange(&g_MpoActiveScanOwnerAsid[LayerIdx], latchedAsid);
                     InterlockedExchange64(&st->LatchedPresentId, prevCommId);
                     InterlockedExchange(&st->PendingTicks, 0);
                     if (oldBo != latchedBo) {
@@ -1526,6 +1532,7 @@ static VOID DispMpoRecordLayerCommit(ULONG LayerIdx, ULONGLONG PresentId,
             seq = InterlockedIncrement(&g_MpoSeqGen);
         }
         InterlockedExchangePointer((PVOID volatile *)&g_MpoPendingScanBo[LayerIdx], NewBo);
+        InterlockedExchange(&g_MpoPendingScanOwnerAsid[LayerIdx], NewBo ? (LONG)NewBo->OwnerAsid : 0);
         InterlockedExchange(&st->FlushFrameCount, (LONG)FrameAfterFlush);
         InterlockedExchange(&st->FlushMask, (LONG)(FlushMask ? FlushMask : g_ActiveFlushMask));
         InterlockedExchange(&st->NeedsHwCheck, HwCheck ? 1 : 0);
@@ -1535,7 +1542,9 @@ static VOID DispMpoRecordLayerCommit(ULONG LayerIdx, ULONGLONG PresentId,
     } else if (InterlockedCompareExchange(&st->FlushPendingSeq, 0, 0) == 0) {
         A740_BO *oldBo = (A740_BO *)InterlockedExchangePointer(
             (PVOID volatile *)&g_MpoActiveScanBo[LayerIdx], NewBo);
+        InterlockedExchange(&g_MpoActiveScanOwnerAsid[LayerIdx], NewBo ? (LONG)NewBo->OwnerAsid : 0);
         InterlockedExchangePointer((PVOID volatile *)&g_MpoPendingScanBo[LayerIdx], NULL);
+        InterlockedExchange(&g_MpoPendingScanOwnerAsid[LayerIdx], 0);
         InterlockedExchange64(&st->LatchedPresentId, (LONG64)PresentId);
         if (oldBo != NewBo) {
             if (g_MpoScanReleaseEvtInit && KeGetCurrentIrql() <= DISPATCH_LEVEL) {
@@ -1544,6 +1553,9 @@ static VOID DispMpoRecordLayerCommit(ULONG LayerIdx, ULONGLONG PresentId,
                 InterlockedExchange(&g_MpoScanReleased, 1);
             }
         }
+    }
+    if (LayerIdx == 0u && HwChanged && NewBo != NULL && NewBo->IsCompositorBo) {
+        MsmNotifyCompositorFlip();
     }
 }
 
@@ -1653,8 +1665,10 @@ static BOOLEAN VsyncNotifyRoutine(PVOID Ctx)
                 if (InterlockedCompareExchange(&st->FlushPendingSeq, 0, lSeq) == lSeq) {
                     A740_BO *latchedBo = (A740_BO *)InterlockedExchangePointer(
                         (PVOID volatile *)&g_MpoPendingScanBo[l], NULL);
+                    LONG latchedAsid = InterlockedExchange(&g_MpoPendingScanOwnerAsid[l], 0);
                     A740_BO *oldBo = (A740_BO *)InterlockedExchangePointer(
                         (PVOID volatile *)&g_MpoActiveScanBo[l], latchedBo);
+                    InterlockedExchange(&g_MpoActiveScanOwnerAsid[l], latchedAsid);
                     if (oldBo != latchedBo) {
                         InterlockedExchange(&g_MpoScanReleased, 1);
                     }
@@ -1735,8 +1749,10 @@ static VOID DispDpRecordCommittedFlip(PHYSICAL_ADDRESS PrimaryAddr, ULONGLONG Pr
                 if (InterlockedCompareExchange(&g_DpMpoFlushPendingSeq, 0, prevSeq) == prevSeq) {
                     A740_BO *latchedBo = (A740_BO *)InterlockedExchangePointer(
                         (PVOID volatile *)&g_DpPendingScanBo, NULL);
+                    LONG latchedAsid = InterlockedExchange(&g_DpPendingScanOwnerAsid, 0);
                     A740_BO *oldBo = (A740_BO *)InterlockedExchangePointer(
                         (PVOID volatile *)&g_DpActiveScanBo, latchedBo);
+                    InterlockedExchange(&g_DpActiveScanOwnerAsid, latchedAsid);
                     if (prevCommId != 0LL) {
                         InterlockedExchange64(&g_DpMpoLatchedPresentId, prevCommId);
                     }
@@ -1765,6 +1781,7 @@ static VOID DispDpRecordCommittedFlip(PHYSICAL_ADDRESS PrimaryAddr, ULONGLONG Pr
         }
         if (UpdateScanBo) {
             InterlockedExchangePointer((PVOID volatile *)&g_DpPendingScanBo, NewBo);
+            InterlockedExchange(&g_DpPendingScanOwnerAsid, NewBo ? (LONG)NewBo->OwnerAsid : 0);
         }
         InterlockedExchange(&g_DpMpoFlushFrameCount, (LONG)FrameBeforeFlush);
         InterlockedExchange(&g_DpMpoFlushNeedsHwCheck, HwCheck ? 1 : 0);
@@ -1775,7 +1792,9 @@ static VOID DispDpRecordCommittedFlip(PHYSICAL_ADDRESS PrimaryAddr, ULONGLONG Pr
         if (UpdateScanBo) {
             A740_BO *oldBo = (A740_BO *)InterlockedExchangePointer(
                 (PVOID volatile *)&g_DpActiveScanBo, NewBo);
+            InterlockedExchange(&g_DpActiveScanOwnerAsid, NewBo ? (LONG)NewBo->OwnerAsid : 0);
             InterlockedExchangePointer((PVOID volatile *)&g_DpPendingScanBo, NULL);
+            InterlockedExchange(&g_DpPendingScanOwnerAsid, 0);
             if (oldBo != NewBo) {
                 if (g_MpoScanReleaseEvtInit && KeGetCurrentIrql() <= DISPATCH_LEVEL) {
                     KeSetEvent(&g_MpoScanReleaseEvt, IO_NO_INCREMENT, FALSE);
@@ -1788,6 +1807,9 @@ static VOID DispDpRecordCommittedFlip(PHYSICAL_ADDRESS PrimaryAddr, ULONGLONG Pr
         if (PresentId != 0ULL) {
             InterlockedExchange64(&g_DpMpoLatchedPresentId, (LONG64)PresentId);
         }
+    }
+    if (UpdateScanBo && HwAddrChanged && NewBo != NULL && NewBo->IsCompositorBo) {
+        MsmNotifyCompositorFlip();
     }
 }
 
@@ -1828,8 +1850,10 @@ static BOOLEAN DpVsyncNotifyRoutine(PVOID Ctx)
             if (InterlockedCompareExchange(&g_DpMpoFlushPendingSeq, 0, dpFlushSeq) == dpFlushSeq) {
                 A740_BO *latchedBo = (A740_BO *)InterlockedExchangePointer(
                     (PVOID volatile *)&g_DpPendingScanBo, NULL);
+                LONG latchedAsid = InterlockedExchange(&g_DpPendingScanOwnerAsid, 0);
                 A740_BO *oldBo = (A740_BO *)InterlockedExchangePointer(
                     (PVOID volatile *)&g_DpActiveScanBo, latchedBo);
+                InterlockedExchange(&g_DpActiveScanOwnerAsid, latchedAsid);
                 if (oldBo != latchedBo) {
                     InterlockedExchange(&g_MpoScanReleased, 1);
                 }
@@ -2834,6 +2858,30 @@ VOID DispWaitBoNotScanning(A740_BO *Bo, ULONG TimeoutMs, BOOLEAN AllowNoFlipSkip
     if (timedOut) {
         InterlockedIncrement(&g_MpoScanWaitTimeouts);
     }
+}
+
+BOOLEAN DispIsOwnerAsidScanning(USHORT OwnerAsid)
+{
+    if (OwnerAsid == 0u || !g_DispStarted) {
+        return FALSE;
+    }
+    if (InterlockedCompareExchange(&g_DisplayBlank, 0, 0) == 0 &&
+        InterlockedCompareExchange(&g_MpoActive, 0, 0) != 0) {
+        for (ULONG l = 0u; l < DPU9_MPO_MAX_PLANES; l++) {
+            if (InterlockedCompareExchange(&g_MpoActiveScanOwnerAsid[l], 0, 0) == (LONG)OwnerAsid ||
+                InterlockedCompareExchange(&g_MpoPendingScanOwnerAsid[l], 0, 0) == (LONG)OwnerAsid) {
+                return TRUE;
+            }
+        }
+    }
+    if (InterlockedCompareExchange(&g_DpActive, 0, 0) != 0 &&
+        InterlockedCompareExchange(&g_DpVisible, 0, 0) != 0) {
+        if (InterlockedCompareExchange(&g_DpActiveScanOwnerAsid, 0, 0) == (LONG)OwnerAsid ||
+            InterlockedCompareExchange(&g_DpPendingScanOwnerAsid, 0, 0) == (LONG)OwnerAsid) {
+            return TRUE;
+        }
+    }
+    return FALSE;
 }
 
 VOID DispScanoutLock(VOID)
