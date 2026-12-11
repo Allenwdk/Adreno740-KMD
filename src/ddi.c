@@ -6,6 +6,8 @@
 #include "disp_vblank.h"
 #include "a740_power_ioctl.h"
 
+#include "disp_mpo.h"
+
 /* Official WDK 10.0.26100 structs from d3dkmdt.h (DXGK_NODE_PERFDATA, DXGK_ADAPTER_PERFDATA,
  * DXGK_ADAPTER_PERFDATACAPS, DXGK_GPUVERSION) — zero hand-packed layout mismatches! */
 
@@ -680,11 +682,16 @@ static NTSTATUS QueryAdapterInfoInner(const A740_ADAPTER *A, const DXGKARG_QUERY
         c->SupportSmoothRotation = TRUE;
         c->SupportPerEngineTDR = FALSE;
         c->SupportDirectFlip = TRUE;
+        c->SupportMultiPlaneOverlay = TRUE;
+        c->SupportMultiPlaneOverlayImmediateFlip = FALSE; /* DPU9 Video-Mode DSI CTL_FLUSH latches strictly on VBlank; FALSE prevents early front-buffer release */
+        c->MaxOverlayPlanes = DPU9_MPO_MAX_PLANES;
         c->GpuEngineTopology.NbAsymetricProcessingNodes = A740_NUM_NODES;
         c->GammaRampCaps.Gamma_Rgb256x3x16 = 1;
         c->FlipCaps.FlipOnVSyncMmIo = 1;
         c->FlipCaps.FlipImmediateMmIo = 1;
+        c->FlipCaps.FlipIndependent = 1;
         c->MaxQueuedFlipOnVSync = 1;
+        c->MaxQueuedMultiPlaneOverlayFlipVSync = 1;
         c->MemoryManagementCaps.DedicatedPagingEngine = 0; /* MUST be 0 on WDDM 2.0+ or dxgkrnl rejects user CreateContextVirtual on Copy/Paging node! */
         c->MemoryManagementCaps.SectionBackedPrimary = 1;
         c->MemoryManagementCaps.CrossAdapterResource = 0;
@@ -1519,6 +1526,8 @@ static NTSTATUS APIENTRY TgGetStandardAllocationDriverData(const HANDLE hAdapter
         d.format = A->pCreateSharedPrimarySurfaceData->Format;
         d.vidpn = A->pCreateSharedPrimarySurfaceData->VidPnSourceId;
         d.flags = TOPAZGPU_ALLOC_F_PRIMARY;
+        d.reserved[2] = A->pCreateSharedPrimarySurfaceData->RefreshRate.Numerator;
+        d.reserved[3] = A->pCreateSharedPrimarySurfaceData->RefreshRate.Denominator;
         break;
     case D3DKMDT_STANDARDALLOCATION_SHADOWSURFACE:
         d.width = A->pCreateShadowSurfaceData->Width;
@@ -1661,6 +1670,27 @@ static NTSTATUS APIENTRY TgPresent(const HANDLE hContext, DXGKARG_PRESENT *A)
     ULONG i;
 
     if (A->Flags.Flip || A->Flags.RedirectedFlip) {
+        /* RedirectedFlip (client Flip-Model -> DWM composition):
+         * Turnip/DXVK uses VM_BIND (MSM_SUBMIT_NO_IMPLICIT), so DWM's Ring 0 compositor
+         * submit does not carry the client's BO in snapshot.bos[] and can preempt Ring 2
+         * mid-frame before the client finishes drawing (e.g. missing top/bottom UI bars).
+         * Wait on the source BO's in-flight producer GPU fence before releasing the buffer
+         * to dxgkrnl/DWM; never block DWM's own direct Flip path. */
+        if (A->Flags.RedirectedFlip && src != NULL && src->hDeviceSpecificAllocation != NULL &&
+            KeGetCurrentIrql() == PASSIVE_LEVEL) {
+            A740_ALLOCATION *srcAl = (A740_ALLOCATION *)src->hDeviceSpecificAllocation;
+            if (srcAl->Bo != NULL) {
+                ULONG waitFence = MsmBoMaxInFlightFence(srcAl->Bo);
+                if (waitFence != 0u && !HwIsFenceDonePublic(waitFence)) {
+                    static ULONG s_RedirWaitLogs = 0u;
+                    (void)HwWaitFenceEx(waitFence, 100u, FALSE);
+                    if (++s_RedirWaitLogs <= 8u) {
+                        LogPrint("ddi: RedirectedFlip synced producer fence=%u bo=%u (%ux%u)\n",
+                                 waitFence, srcAl->Bo->Handle, srcAl->Desc.width, srcAl->Desc.height);
+                    }
+                }
+            }
+        }
         return STATUS_SUCCESS;
     }
     if (A->DmaSize < 8u || A->DmaBufferPrivateDataSize < sizeof(A740_CMD) || c == NULL || A->pDmaBuffer == NULL) {
@@ -2226,6 +2256,7 @@ static NTSTATUS APIENTRY TgCollectDbgInfo(const HANDLE hAdapter, const DXGKARG_C
     LogPrint("TDR: CollectDbgInfo reason=0x%x block=%s fsr=0x%x far=0x%llx asid=%u bo=%u/%lluKB dn=%lluKB\n",
              A ? A->Reason : 0u, fi.BlockName, fi.Fsr, fi.Far, (ULONG)fi.ActiveAsid,
              boCount, boBytes / 1024ULL, dnBytes / 1024ULL);
+    DispLogMpoState();
     if (A != NULL && A->pBuffer != NULL && A->BufferSize > 0u) {
         CHAR summary[512];
         SIZE_T len = 0;
