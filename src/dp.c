@@ -2209,6 +2209,63 @@ NTSTATUS DpAudioConfigure(uint32_t sample_rate_hz, uint32_t channels,
     return STATUS_SUCCESS;
 }
 
+VOID DpSuspendForPowerDown(VOID)
+{
+    if (KeGetCurrentIrql() != PASSIVE_LEVEL || !g_DpLockInit) {
+        return;
+    }
+    if (g_DpState.audio_enabled) {
+        (VOID)DpAudioConfigure(0U, 0U, 0U, FALSE);
+    }
+    KeWaitForSingleObject(&g_DpLock, Executive, KernelMode, FALSE, NULL);
+    if (g_DpState.connected || g_DpState.link_trained ||
+        g_DpState.stream_active || g_DpState.clocks_active) {
+        DP_KERNEL_IO_CTX kctx;
+        A740_DP_HW_IO io;
+        DpKernelIoOpen(&kctx, &io);
+        a740_dp_ctrl_teardown(&io, &g_DpState);
+        DpKernelIoClose(&kctx);
+    }
+    g_DpState.clocks_active = 0U;
+    g_DpState.connected = 0U;
+    g_DpState.link_trained = 0U;
+    g_DpState.stream_active = 0U;
+    g_DpState.audio_enabled = 0U;
+    g_DpState.orientation = A740_DP_ORIENT_NONE;
+    g_DpState.pin_assign = A740_DP_PIN_NONE;
+    g_DpState.active_link_rate = 0U;
+    g_DpState.active_lanes = 0U;
+    g_DpState.edid_len = 0U;
+    g_DpState.supported_mode_count = 0U;
+    KeReleaseMutex(&g_DpLock, FALSE);
+
+    if (g_DpIpcInit) {
+        KIRQL irql;
+        KeAcquireSpinLock(&g_DpIpcLock, &irql);
+        g_DpHasPending = FALSE;
+        g_DpPendingPacked = 0u;
+        KeReleaseSpinLock(&g_DpIpcLock, irql);
+    }
+    InterlockedExchange(&g_DpHpdBounceHidden, 0);
+    LogPrint("dp: S4 power-down teardown complete (link_trained=0 clocks_active=0)\n");
+}
+
+VOID DpResumeFromPowerDown(VOID)
+{
+    if (KeGetCurrentIrql() != PASSIVE_LEVEL) {
+        return;
+    }
+    if (g_DpLockInit) {
+        KeWaitForSingleObject(&g_DpLock, Executive, KernelMode, FALSE, NULL);
+        g_DpState.clocks_active = 0U;
+        g_DpState.link_trained = 0U;
+        g_DpState.stream_active = 0U;
+        g_DpState.audio_enabled = 0U;
+        KeReleaseMutex(&g_DpLock, FALSE);
+    }
+    DpRequestAltModeResync();
+}
+
 VOID DpStop(VOID)
 {
     if (g_DpAltModeReg != NULL) {

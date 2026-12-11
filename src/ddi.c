@@ -325,6 +325,7 @@ static NTSTATUS TgStartDevice(const PVOID Ctx, PDXGK_START_INFO StartInfo, PDXGK
     RtlCopyMemory(&a->Dxgk, Dxgk, sizeof(a->Dxgk));
     a->DpuLine = TgHasDpuLine(&a->Dxgk);
     HwBindInterruptLock(&a->Dxgk);
+    HwPreloadFirmwareCache();
     if (!g_GartLockInit) {
         KeInitializeMutex(&g_GartLock, 0);
         g_GartLockInit = TRUE;
@@ -733,7 +734,18 @@ NTSTATUS A740BoundedIoctl(A740_IOCTL_ENDPOINT Endpoint, PCUNICODE_STRING DeviceN
 static NTSTATUS TgSetPowerState(const PVOID Ctx, ULONG Uid, DEVICE_POWER_STATE Ps, POWER_ACTION Action)
 {
     UNREFERENCED_PARAMETER(Ctx);
-    return DispSetPowerState(Uid, Ps, Action);
+    if (Uid == DISPLAY_ADAPTER_HW_ID && Ps == PowerDeviceD0) {
+        DispResumeMdssSmmu();
+        NTSTATUS hardware = HwAdapterResume();
+        NTSTATUS display = DispSetPowerState(Uid, Ps, Action);
+        return NT_SUCCESS(hardware) ? display : hardware;
+    }
+    NTSTATUS status = DispSetPowerState(Uid, Ps, Action);
+    if (Uid == DISPLAY_ADAPTER_HW_ID && Ps != PowerDeviceD0 && NT_SUCCESS(status)) {
+        BOOLEAN coldPowerDown = A740PowerIsSystemDown((unsigned)Action) != 0;
+        HwAdapterSuspend(coldPowerDown);
+    }
+    return status;
 }
 
 static VOID TgResetDevice(const PVOID Ctx)
@@ -2627,7 +2639,7 @@ static VOID APIENTRY TgSetStablePowerState(const HANDLE hAdapter,
 static NTSTATUS APIENTRY TgSetPowerComponentFState(const HANDLE hAdapter, UINT ComponentIndex, UINT FState)
 {
     A740_ADAPTER *a = (A740_ADAPTER *)hAdapter;
-    if (ComponentIndex == 0u) {
+    if (ComponentIndex == 0u && !HwIsAdapterInD3()) {
         EngNotifyFState(FState);
     }
     if (a != NULL && a->Dxgk.DxgkCbCompleteFStateTransition != NULL) {

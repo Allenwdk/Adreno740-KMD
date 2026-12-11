@@ -4068,3 +4068,24 @@ VOID MsmRemapAllBos(VOID)
     KeReleaseMutex(&g_BoLock, FALSE);
     LogPrint("msm: post-recovery BO state refreshed (bos=%u, TTBR0 pagetables preserved)\n", cleared);
 }
+
+VOID MsmClearAllMdssIovas(VOID)
+{
+    PLIST_ENTRY e;
+    ULONG cleared = 0u;
+
+    if (g_Bos.Flink == NULL) {
+        return;
+    }
+    KeWaitForSingleObject(&g_BoLock, Executive, KernelMode, FALSE, NULL);
+    for (e = g_Bos.Flink; e != &g_Bos; e = e->Flink) {
+        A740_BO *bo = CONTAINING_RECORD(e, A740_BO, Link);
+        if (InterlockedExchange((LONG volatile *)&bo->MdssIova, 0) != 0) {
+            cleared++;
+        }
+    }
+    KeReleaseMutex(&g_BoLock, FALSE);
+    if (cleared > 0u) {
+        LogPrint("msm: cleared %u cached MDSS Stage-1 IOVAs for S4 power-down\n", cleared);
+    }
+}

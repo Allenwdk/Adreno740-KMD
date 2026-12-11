@@ -120,6 +120,8 @@ static BOOLEAN                  g_MdssSmmuAllocatedSmr[8];
 static BOOLEAN                  g_MdssSmmuAttempted = FALSE;
 static BOOLEAN                  g_MdssSmmuActive = FALSE;
 static volatile LONG            g_MdssSmmuStage1 = 0;
+static BOOLEAN                  g_MdssNeedResumeSmmu = FALSE;
+static BOOLEAN                  g_DpNeedResumeResync = FALSE;
 static KMUTEX                   g_MdssIovaLock;
 static BOOLEAN                  g_MdssIovaLockInit = FALSE;
 static ULONGLONG               *g_MdssL1Va = NULL;
@@ -6208,7 +6210,7 @@ NTSTATUS DispSetSourceAddress(const DXGKARG_SETVIDPNSOURCEADDRESS *A)
 
 static volatile LONG g_VsyncSuspended = 0;
 
-static VOID DispEnterLowPower(VOID)
+static VOID DispEnterLowPowerEx(BOOLEAN NotifyFState)
 {
     KIRQL irql;
     if (InterlockedExchange(&g_DispLowPower, 1) != 0) {
@@ -6217,7 +6219,13 @@ static VOID DispEnterLowPower(VOID)
 #ifdef ADRENO_TARGET_UKE
     if (g_WaveVblank) {
         DispWaveRefresh();
-        EngNotifyFState(2u);
+        if (NotifyFState) {
+            if (!HwIsAdapterInD3()) {
+                EngNotifyFState(2u);
+            }
+        } else {
+            EngCancelPendingFState();
+        }
         return;
     }
 #endif
@@ -6238,7 +6246,18 @@ static VOID DispEnterLowPower(VOID)
         (VOID)ExCancelTimer(g_DpVsyncTimer, NULL);
     }
     KeReleaseSpinLock(&g_VsyncLock, irql);
-    EngNotifyFState(2u);
+    if (NotifyFState) {
+        if (!HwIsAdapterInD3()) {
+            EngNotifyFState(2u);
+        }
+    } else {
+        EngCancelPendingFState();
+    }
+}
+
+static VOID DispEnterLowPower(VOID)
+{
+    DispEnterLowPowerEx(TRUE);
 }
 
 static VOID DispExitLowPower(VOID)
@@ -6283,6 +6302,44 @@ static NTSTATUS DispConsoleDisplayCb(LPCGUID SettingGuid, PVOID Value, ULONG Val
         DispExitLowPower();
     }
     return STATUS_SUCCESS;
+}
+
+static VOID DispSuspendMdssSmmuLocked(VOID)
+{
+    if (g_MdssIovaLockInit) {
+        KeWaitForSingleObject(&g_MdssIovaLock, Executive, KernelMode, FALSE, NULL);
+    }
+    DispRestoreMdssSmmu();
+    g_MdssSmmuAttempted = FALSE;
+    g_MdssNeedResumeSmmu = TRUE;
+    if (g_MdssIovaLockInit) {
+        KeReleaseMutex(&g_MdssIovaLock, FALSE);
+    }
+    LogPrint("disp: S4 MDSS SMMU torn down (active=0 stage1=0)\n");
+}
+
+VOID DispResumeMdssSmmu(VOID)
+{
+    if (KeGetCurrentIrql() != PASSIVE_LEVEL || !g_DispStarted) {
+        return;
+    }
+    if (!g_MdssNeedResumeSmmu && g_MdssSmmuActive) {
+        return;
+    }
+    if (g_ScanLockInit) {
+        KeWaitForSingleObject(&g_ScanLock, Executive, KernelMode, FALSE, NULL);
+    }
+    g_MdssNeedResumeSmmu = FALSE;
+    if (!g_MdssSmmuActive && g_DispCcVa != NULL && IsG116GateOpen(g_DispCcVa, FALSE)) {
+        g_MdssSmmuAttempted = TRUE;
+        BOOLEAN ok = DispSetupMdssSmmuBypass();
+        LogPrint("disp: S4 MDSS SMMU rebuild ok=%u active=%u stage1=%ld\n",
+                 ok ? 1u : 0u, g_MdssSmmuActive ? 1u : 0u,
+                 InterlockedCompareExchange(&g_MdssSmmuStage1, 0, 0));
+    }
+    if (g_ScanLockInit) {
+        KeReleaseMutex(&g_ScanLock, FALSE);
+    }
 }
 
 C_ASSERT((int)PowerActionHibernate == A740_POWER_HIBERNATE);
@@ -6350,12 +6407,31 @@ NTSTATUS DispSetPowerState(ULONG Uid, DEVICE_POWER_STATE Ps, POWER_ACTION Action
             }
 #endif
             if (Uid == DISPLAY_ADAPTER_HW_ID) {
-                if (KeGetCurrentIrql() == PASSIVE_LEVEL && g_ScanLockInit &&
-                    InterlockedCompareExchange(&g_DpActive, 0, 0) != 0 &&
-                    DispDpQuiescePipelineBeforeClockGate()) {
-                    DpStopVideoStream();
+                if (KeGetCurrentIrql() == PASSIVE_LEVEL) {
+                    if (g_ScanLockInit && InterlockedCompareExchange(&g_DpActive, 0, 0) != 0 &&
+                        DispDpQuiescePipelineBeforeClockGate()) {
+                        if (systemDown) {
+                            DpSuspendForPowerDown();
+                            g_DpNeedResumeResync = TRUE;
+                        } else {
+                            DpStopVideoStream();
+                        }
+                    } else if (systemDown) {
+                        DpSuspendForPowerDown();
+                        g_DpNeedResumeResync = TRUE;
+                    }
+                    if (systemDown) {
+                        if (g_ScanLockInit) {
+                            KeWaitForSingleObject(&g_ScanLock, Executive, KernelMode, FALSE, NULL);
+                            DispSuspendMdssSmmuLocked();
+                            KeReleaseMutex(&g_ScanLock, FALSE);
+                        } else {
+                            DispSuspendMdssSmmuLocked();
+                        }
+                        MsmClearAllMdssIovas();
+                    }
                 }
-                DispEnterLowPower();
+                DispEnterLowPowerEx(FALSE);
             } else if (InterlockedCompareExchange(&g_DpActive, 0, 0) == 0 &&
                        InterlockedCompareExchange(&g_Tgt1SrcId, 0, 0) < 0) {
                 /* Only pause VSync / drop GPU to F2 when Target 1 (DP) is NOT active!
@@ -6366,6 +6442,9 @@ NTSTATUS DispSetPowerState(ULONG Uid, DEVICE_POWER_STATE Ps, POWER_ACTION Action
             LONG pct = InterlockedCompareExchange(&g_BrightnessPct, 0, 0);
             if (pct < 0) pct = 0;
             if (pct > 100) pct = 100;
+            if (Uid == DISPLAY_ADAPTER_HW_ID) {
+                DispResumeMdssSmmu();
+            }
             DispExitLowPower();
             InterlockedExchange(&g_DisplayBlank, 0);
 #ifdef ADRENO_TARGET_UKE
@@ -6392,6 +6471,11 @@ NTSTATUS DispSetPowerState(ULONG Uid, DEVICE_POWER_STATE Ps, POWER_ACTION Action
                 KeSetEvent(&g_BrightKick, IO_NO_INCREMENT, FALSE);
             }
 #endif
+            if (Uid == DISPLAY_ADAPTER_HW_ID && g_DpNeedResumeResync &&
+                KeGetCurrentIrql() == PASSIVE_LEVEL) {
+                g_DpNeedResumeResync = FALSE;
+                DpResumeFromPowerDown();
+            }
         }
     } else if (Uid == 1u) {
         if (Ps != PowerDeviceD0) {
