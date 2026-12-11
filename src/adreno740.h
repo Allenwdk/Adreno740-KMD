@@ -16,16 +16,37 @@
 #include "msm_drm_k.h"
 #include "adreno740_escape.h"
 #include "a740_sched.h"
+#ifdef ADRENO_TARGET_UKE
+#include "uke_a732_cfg.h"
+#endif
 
 #define A740_POOL_TAG       '047A'
 
+#ifdef ADRENO_TARGET_UKE
+/* Adreno 732 (SM7675 / Cliffs, uke) identity and memory geometry */
+#define A740_CHIP_ID          UKE_A732_CHIP_ID
+#define A740_GPU_ID           UKE_A732_GPU_ID
+#define A740_GMU_CHIP_ID      UKE_A732_GMU_CHIP_ID
+#define A740_GMEM_BASE        UKE_A732_GMEM_BASE
+#define A740_GMEM_SIZE        UKE_A732_GMEM_SIZE
+#define A740_HBB              16ULL
+#define A740_MAX_FREQ_HZ      UKE_A732_MAX_FREQ_HZ
+#define A740_ACTIVE_OPP_COUNT 9u
+#define A740_ADAPTER_NAME     L"Adreno 732"
+#define A740_BIOS_VERSION     L"A732.1000.0001"
+#else
 /* Adreno 740 (SM8550) identity and memory geometry */
-#define A740_CHIP_ID        0x43050a01ULL
-#define A740_GPU_ID         740ULL
-#define A740_GMEM_BASE      0x01000000ULL
-#define A740_GMEM_SIZE      0x00300000ULL   /* 3 MiB GMEM */
-#define A740_HBB            16ULL
-#define A740_MAX_FREQ_HZ    680000000ULL
+#define A740_CHIP_ID          0x43050a01ULL
+#define A740_GPU_ID           740ULL
+#define A740_GMU_CHIP_ID      0x07020100U
+#define A740_GMEM_BASE        0x01000000ULL
+#define A740_GMEM_SIZE        0x00300000ULL   /* 3 MiB GMEM */
+#define A740_HBB              16ULL
+#define A740_MAX_FREQ_HZ      680000000ULL
+#define A740_ACTIVE_OPP_COUNT 8u
+#define A740_ADAPTER_NAME     L"Adreno 740"
+#define A740_BIOS_VERSION     L"A740.4001.0018"
+#endif
 #define A740_UCHE_TRAP      0x0001FFFFFFFFF000ULL /* 49-bit top page in TTBR1 (matches hw.c 0x0E09/0x0E0A) */
 #define A740_SMMU_PA_LIMIT  0x0000000FFFFFFFFFLL  /* 36-bit OAS (< 64 GB) */
 
@@ -152,6 +173,7 @@ typedef struct _A740_PROCESS {
     USHORT                  Asid;
     USHORT                  Reserved0;
     ULONG                   CtxSeqno;
+    ULONG                   OwnerPid;
     D3DGPU_PHYSICAL_ADDRESS RootPageTable;
     UINT                    NumRootEntries;
     ULONGLONG               Ttbr0Pa;
@@ -173,6 +195,7 @@ typedef struct _A740_ADAPTER {
     PDEVICE_OBJECT    Pdo;
     DXGKRNL_INTERFACE Dxgk;
     BOOLEAN           Started;
+    BOOLEAN           DpuLine;
     ULONG             LastSubmittedFence[A740_NUM_NODES];
     ULONG             LastCompletedFence[A740_NUM_NODES];
 } A740_ADAPTER;
@@ -237,7 +260,13 @@ VOID A740SmcCall(ULONGLONG Regs[8]);
 
 /* hw.c */
 VOID      HwInit(VOID);
+VOID      HwSetDisableHw3D(BOOLEAN Disable);
+BOOLEAN   HwIsDisableHw3D(VOID);
+#ifdef ADRENO_TARGET_UKE
+VOID      HwSetSmcSkip(ULONG Fid1, ULONG Fid2);
+#endif
 VOID      HwBindInterruptLock(PDXGKRNL_INTERFACE Dxgk);
+VOID      HwBeginStop(VOID);
 BOOLEAN   HwStart(VOID);
 VOID      HwHaltForCleanup(VOID);
 VOID      HwStop(VOID);
@@ -251,6 +280,7 @@ BOOLEAN   HwSplitPagetables(VOID);
 ULONGLONG HwKernVaBase(VOID);
 ULONGLONG HwUserVaEnd(VOID);
 ULONGLONG HwTimestamp(VOID);
+BOOLEAN   HwReadGpuTimestamp(PULONGLONG Value);
 ULONG     HwCompletedFence(VOID);
 BOOLEAN   HwIsFenceDonePublic(ULONG Fence);
 ULONG     HwLastSubmittedFence(VOID);
@@ -266,7 +296,8 @@ NTSTATUS  HwSetPowerFState(UINT FState);
 UINT      HwCurrentFState(VOID);
 ULONGLONG HwCurrentFreqHz(VOID);
 BOOLEAN   HwIfpcEnabled(VOID);
-BOOLEAN   HwIsr(PBOOLEAN QueueDpc);
+VOID      HwRecordInterruptEntry(VOID);
+BOOLEAN   HwIsr(PBOOLEAN QueueDpc, BOOLEAN RequirePending);
 VOID      HwDpc(VOID);
 ULONG     HwIrqCount(VOID);
 ULONGLONG HwReadGpuBusyCycles(VOID);
@@ -274,6 +305,7 @@ VOID      HwAccountBusyCycles(VOID);
 ULONG     HwTakePidBusyUs(ULONG Pid, BOOLEAN SweepOrphans, ULONG MaxUs);
 VOID      HwRefundPidBusyUs(ULONG Pid, ULONG UnspentUs);
 VOID      HwDebitPidBusyUs(ULONG Pid, ULONG OvershootUs);
+#define A740_PID_BUSY_SLOTS 32u
 ULONG     HwLastSubmittedFenceForPid(ULONG Pid);
 ULONG     HwReadTsens(VOID);
 
@@ -365,7 +397,8 @@ VOID     EngKickScanout(VOID);
 VOID     EngNotifyFState(UINT FState);
 
 /* disp.c */
-NTSTATUS DispStart(PDXGKRNL_INTERFACE Dxgk);
+NTSTATUS DispStart(PDXGKRNL_INTERFACE Dxgk, BOOLEAN DpuLine);
+BOOLEAN  DispVblankIsr(VOID);
 VOID     DispStop(VOID);
 VOID     DispGetPostInfo(DXGK_DISPLAY_INFORMATION *Info);
 VOID     DispAllocDestroyed(A740_ALLOCATION *Al);
@@ -383,8 +416,17 @@ NTSTATUS DispSetSourceAddress(const DXGKARG_SETVIDPNSOURCEADDRESS *A);
 NTSTATUS DispSetVisibility(const DXGKARG_SETVIDPNSOURCEVISIBILITY *A);
 UINT     DispGetTargetHz(VOID);
 UINT     DispGetSourceRefreshHz(UINT SrcId);
-NTSTATUS DispSetPowerState(ULONG Uid, DEVICE_POWER_STATE Ps);
+#ifdef ADRENO_TARGET_UKE
+/* Both endpoints use METHOD_BUFFERED. Each endpoint serializes requests. */
+typedef enum { A740_IOCTL_BACKLIGHT, A740_IOCTL_DP_AUX } A740_IOCTL_ENDPOINT;
+NTSTATUS A740BoundedIoctl(A740_IOCTL_ENDPOINT Endpoint, PCUNICODE_STRING DeviceName,
+                          ACCESS_MASK Access, ULONG Code, const VOID *Input, ULONG InputBytes,
+                          PVOID Output, ULONG OutputBytes, PULONG BytesReturned);
+#endif
+NTSTATUS DispSetPowerState(ULONG Uid, DEVICE_POWER_STATE Ps, POWER_ACTION Action);
 NTSTATUS DispCommitVidPn(PDXGKRNL_INTERFACE Dxgk, const DXGKARG_COMMITVIDPN *A);
+UINT     DispGetCurrentRefreshHz(VOID);
+D3DDDI_ROTATION DispGetCurrentRotation(VOID);
 NTSTATUS DispEnumCofuncModality(PDXGKRNL_INTERFACE Dxgk, const DXGKARG_ENUMVIDPNCOFUNCMODALITY *A);
 NTSTATUS DispRecommendFunctionalVidPn(PDXGKRNL_INTERFACE Dxgk, const DXGKARG_RECOMMENDFUNCTIONALVIDPN *A);
 NTSTATUS DispRecommendVidPnTopology(PDXGKRNL_INTERFACE Dxgk, const DXGKARG_RECOMMENDVIDPNTOPOLOGY *A);

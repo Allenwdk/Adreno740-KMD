@@ -383,6 +383,7 @@ static volatile LONG64          g_DpMpoCommittedPresentId = 0;
 static volatile LONG64          g_DpMpoLatchedPresentId = 0;
 static volatile LONG            g_DpMpoSeqGen = 0;
 static volatile LONG            g_DpMpoFlushPendingSeq = 0;
+static volatile LONG            g_DpMpoPendingTicks = 0;
 static volatile LONG            g_DpMpoFlushFrameCount = 0;
 static volatile LONG            g_DpMpoFlushNeedsHwCheck = 0;
 static A740_BO * volatile       g_DpActiveScanBo = NULL;  /* BO currently scanned out by DPU9 VIG2/VIG3 (DP) */
@@ -1698,21 +1699,20 @@ static VOID DispMpoRecordLayerCommit(ULONG LayerIdx, ULONGLONG PresentId,
     }
 }
 
-/* Publish fallback completion using existing scanout ownership. */
-static VOID DispMpoSyncTouchedLayers(VOID)
+static VOID DispMpoSyncTouchedLayers(BOOLEAN HwChanged, ULONG FrameBefore,
+                                     ULONG CtlFlushBefore, ULONG FlushMask, BOOLEAN HwCheck)
 {
-    if (InterlockedCompareExchange(&g_MpoActive, 0, 0) == 0 ||
-        InterlockedCompareExchange(&g_DirectFlipBusy, 1, 0) != 0) return;
+    if (InterlockedCompareExchange(&g_MpoActive, 0, 0) == 0) {
+        return;
+    }
     for (ULONG l = 0u; l < DPU9_MPO_MAX_PLANES; l++) {
-        if (!g_MpoLayers[l].Touched) continue;
-        A740_MPO_LAYER_LATCH *st = &g_MpoLayerLatch[l];
-        InterlockedExchange(&st->Active, 1);
-        InterlockedExchange64(&st->CommittedPresentId, (LONG64)g_MpoLayers[l].PresentId);
-        if (InterlockedCompareExchange(&st->FlushPendingSeq, 0, 0) == 0) {
-            InterlockedExchange64(&st->LatchedPresentId, (LONG64)g_MpoLayers[l].PresentId);
+        if (g_MpoLayers[l].Touched) {
+            A740_BO *bo = (g_MpoLayers[l].Enabled && g_MpoLayers[l].Alloc != NULL)
+                        ? g_MpoLayers[l].Alloc->Bo : NULL;
+            DispMpoRecordLayerCommit(l, g_MpoLayers[l].PresentId, bo, HwChanged,
+                                     FrameBefore, FrameBefore, CtlFlushBefore, FlushMask, HwCheck);
         }
     }
-    InterlockedExchange(&g_DirectFlipBusy, 0);
 }
 
 VOID DispLogMpoState(VOID)
@@ -3310,6 +3310,8 @@ VOID DispGetPostInfo(DXGK_DISPLAY_INFORMATION *Info)
     }
 }
 
+static BOOLEAN DispIsBoScanningWithFlipInFlight(const A740_BO *Bo, BOOLEAN AllowNoFlipSkip, BOOLEAN *OutHasPendingDiff, BOOLEAN *OutSkippedDeadlock);
+
 VOID DispAllocDestroyed(A740_ALLOCATION *Al)
 {
     BOOLEAN mpoHit = FALSE;
@@ -3340,7 +3342,7 @@ VOID DispAllocDestroyed(A740_ALLOCATION *Al)
     InterlockedIncrement(&g_MpoLayerSeq);
     InterlockedExchange(&g_MpoLastCommittedSeq, 0);
 
-    if (mpoHit || g_FlipAlloc == Al || DispIsBoScanningNow(Al->Bo)) {
+    if (mpoHit || g_FlipAlloc == Al || DispIsBoScanningWithFlipInFlight(Al->Bo, FALSE, NULL, NULL)) {
         DispRevertToSplashFb();
     }
     if (g_FlipAlloc == Al) g_FlipAlloc = NULL;
@@ -4643,7 +4645,7 @@ static BOOLEAN DispTryImmediateDirectFlip(A740_ALLOCATION *Al, PHYSICAL_ADDRESS 
             RtlZeroMemory(&g_ActiveMpoPlan, sizeof(g_ActiveMpoPlan));
         }
     }
-    if (addrChanged) DispTrackPanelFlipLocked(Al->Bo, frameBefore, ctlFlushBefore, mask);
+    if (addrChanged) DispTrackPanelFlipLocked(Al->Bo, frameBefore, ctlFlushBefore, g_ActiveFlushMask);
     g_DirectFlipCount++;
     flipNum = g_DirectFlipCount;
     g_LastDirectPa = basePa;
@@ -4728,7 +4730,7 @@ VOID DispScanoutWork(VOID)
             DispRecordCommittedFlip(addr, pendingId, FALSE, 0u, 0u, FALSE);
         }
         if (InterlockedCompareExchange(&g_MpoActive, 0, 0) != 0) {
-            DispMpoSyncTouchedLayers();
+            DispMpoSyncTouchedLayers(FALSE, 0u, 0u, 0u, FALSE);
         }
         KeReleaseMutex(&g_ScanLock, FALSE);
         return;
@@ -4786,7 +4788,7 @@ VOID DispScanoutWork(VOID)
                         /* Never flip an unrendered stale backbuffer (prevents frame rollback/twitch);
                          * keep current valid frame on panel while acknowledging DWM PresentId cleanly. */
                         DispRecordCommittedFlip(addr, pendingId, FALSE, 0u, 0u, FALSE);
-                        DispMpoSyncTouchedLayers();
+                        DispMpoSyncTouchedLayers(FALSE, 0u, 0u, 0u, FALSE);
                     }
                     KeReleaseMutex(&g_ScanLock, FALSE);
                     return;
@@ -4813,7 +4815,7 @@ VOID DispScanoutWork(VOID)
             if (isNativeSize &&
                 DispTryZeroCopyDirectScanout(al, srcPitch, srcW, srcH, &addrChanged, &frameBefore, &ctlFlushBefore)) {
                 DispRecordCommittedFlip(addr, pendingId, addrChanged, frameBefore, ctlFlushBefore, g_IntfTimingValid);
-                DispMpoSyncTouchedLayers();
+                DispMpoSyncTouchedLayers(addrChanged, frameBefore, ctlFlushBefore, g_ActiveFlushMask, g_IntfTimingValid);
                 g_ScanCount++;
                 g_ShadowDirty = TRUE;
                 KeReleaseMutex(&g_ScanLock, FALSE);
@@ -4923,12 +4925,8 @@ VOID DispScanoutWork(VOID)
                         ULONGLONG dpId = (ULONGLONG)InterlockedCompareExchange64(&g_DpMpoPendingPresentId, 0, 0);
                         if (!needFlip || DispDpFlipStaging(backIdx, dst1W, dpAddr, dpId)) {
                             if (!needFlip) {
-                                DispDpRecordCommittedFlip(dpAddr, dpId, FALSE, 0u, 0u, DispDpFlipMask(), TRUE);
+                                DispDpRecordCommittedFlip(dpAddr, dpId, FALSE, 0u, 0u, DispDpFlipMask(), TRUE, NULL, TRUE);
                             }
-                            LONG64 dpPend = InterlockedCompareExchange64(&g_DpMpoPendingPresentId, 0, 0);
-                            DispDpRecordCommittedFlip(g_DpFlipAddr, (ULONGLONG)dpPend, needFlip,
-                                                      dpFrameBefore, dpCtlFlushBefore, dpFlushMask,
-                                                      (g_MdpVa != NULL) ? TRUE : FALSE, NULL, TRUE);
                             g_DpScanCount++;
                             InterlockedExchange(&g_DpScanPending, 0);
                         } else {
@@ -4946,7 +4944,7 @@ VOID DispScanoutWork(VOID)
                             DispRevertToSplashFbEx(FALSE, al);
                         }
                         DispRecordCommittedFlip(addr, pendingId, needRevert, revertFrame, revertCtlFlush, g_IntfTimingValid);
-                        DispMpoSyncTouchedLayers();
+                        DispMpoSyncTouchedLayers(needRevert, revertFrame, revertCtlFlush, g_ActiveFlushMask, g_IntfTimingValid);
                         g_ScanCount++;
                         if (g_ScanCount <= 10u || (g_ScanCount % 120u) == 0u ||
                             InterlockedCompareExchange(&g_PostCommitDiag, 0, 0) > 0) {
@@ -4980,7 +4978,7 @@ VOID DispScanoutWork(VOID)
                             DispRevertToSplashFbEx(FALSE, al);
                         }
                         DispRecordCommittedFlip(addr, pendingId, needRevert, revertFrame, revertCtlFlush, g_IntfTimingValid);
-                        DispMpoSyncTouchedLayers();
+                        DispMpoSyncTouchedLayers(needRevert, revertFrame, revertCtlFlush, g_ActiveFlushMask, g_IntfTimingValid);
                         g_ScanCount++;
                         if (g_ScanCount <= 10u || (g_ScanCount % 120u) == 0u ||
                             InterlockedCompareExchange(&g_PostCommitDiag, 0, 0) > 0) {
@@ -5063,7 +5061,7 @@ VOID DispScanoutWork(VOID)
                             DispRevertToSplashFbEx(FALSE, al);
                         }
                         DispRecordCommittedFlip(addr, pendingId, needRevert, revertFrame, revertCtlFlush, g_IntfTimingValid);
-                        DispMpoSyncTouchedLayers();
+                        DispMpoSyncTouchedLayers(needRevert, revertFrame, revertCtlFlush, g_ActiveFlushMask, g_IntfTimingValid);
                         g_ScanCount++;
                         g_ScanWinCount++;
                         g_ScanRowsSum += dirtyRows;
@@ -5281,7 +5279,7 @@ static BOOLEAN DispDpFlipStaging(ULONG Slot, UINT Width, PHYSICAL_ADDRESS Addres
             g_DpCloneFlipFrame = MmioR32(g_MdpVa, DPU9_INTF0_OFFSET + DPU9_INTF_FRAME_COUNT);
             InterlockedExchange(&g_DpCloneFlipPending, 1);
             if (Address.QuadPart != 0 || PresentId != 0u) {
-                DispDpRecordCommittedFlip(Address, PresentId, TRUE, frame, flush, mask, TRUE);
+                DispDpRecordCommittedFlip(Address, PresentId, TRUE, frame, flush, mask, TRUE, NULL, TRUE);
             }
             g_DpCloneFrontIdx = Slot;
             g_DpLastDirectPa = pa;
@@ -6038,7 +6036,7 @@ static VOID DispDpScanoutWork(VOID)
                             }
                             g_DpCurUnpack = DPU9_UNPACK_BGRX;
                         }
-                        if (useDb && g_MdpVa != NULL && g_DispCcVa != NULL && IsG116GateOpenQuiet(g_DispCcVa)) {
+                        if (g_MdpVa != NULL && g_DispCcVa != NULL && IsG116GateOpenQuiet(g_DispCcVa)) {
                             g_DpCloneFlipFrame = frameBefore;
                             g_DpCloneFlipPending = TRUE;
                         }
@@ -9311,7 +9309,7 @@ static BOOLEAN DispCommitMpoSnapshotPassive(VOID)
     }
     if (inCnt == 0u) {
         DispRevertToSplashFb();
-        DispMpoSyncTouchedLayers();
+        DispMpoSyncTouchedLayers(FALSE, 0u, 0u, 0u, FALSE);
         InterlockedExchange(&g_MpoLastCommittedSeq, snapSeq);
         return TRUE;
     }

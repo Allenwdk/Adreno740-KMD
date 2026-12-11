@@ -4695,11 +4695,10 @@ static BOOLEAN HwIsFenceDone(ULONG Fence)
             done = ((LONG)(memptrs[MEMPTRS_RING(0u) + MEMPTRS_OFF_FENCE_BR] - Fence) >= 0);
         } else {
             /* Check exact owning ring only when tagged entry matches Fence (prevents 1024-wrap aliasing!) */
-            ULONG idx = Fence & A740_FENCE_RING_MASK;
-            ULONG tagFence = g_FenceRingTab[idx].Fence;
+            ULONGLONG tag = (ULONGLONG)InterlockedCompareExchange64(&g_FenceRingTab[Fence & A740_FENCE_RING_MASK], 0, 0);
+            ULONG r = A740FenceTaggedRing(tag, Fence, activeRings);
             DmbSy();
-            ULONG r = g_FenceRingTab[idx].Ring;
-            if (tagFence == Fence && r < activeRings) {
+            if (r != A740_NO_RING && r < activeRings) {
                 done = ((LONG)(memptrs[MEMPTRS_RING(r) + MEMPTRS_OFF_FENCE_BR] - Fence) >= 0);
             } else {
                 done = ((LONG)(HwCompletedFenceWithMemptrs(memptrs, activeRings) - Fence) >= 0);
@@ -4763,7 +4762,6 @@ VOID HwDpc(VOID)
         HwWakeFenceWaiters(FALSE);
         HwLeaveRuntime();
         HwAccountBusyCycles();
-        MsmShrinkerFenceProgress();
     }
 }
 
@@ -5006,65 +5004,67 @@ ULONG HwLastSubmittedFenceForPid(ULONG Pid)
     return fence;
 }
 
-static ULONG HwDebitBusySlot(A740_PID_BUSY *Slot, A740_BUSY_BUDGET *Budget, ULONG MaxUs)
-{
-    ULONG take = min((ULONG)Slot->PendingBusyUs, MaxUs);
-    if (take != 0u) {
-        Slot->PendingBusyUs -= (LONG)take;
-        ULONG index = Budget->Count++;
-        Budget->Debit[index].Pid = Slot->Pid;
-        Budget->Debit[index].Us = take;
-    }
-    return take;
-}
-
-ULONG HwTakePidBusyUs(ULONG Pid, BOOLEAN SweepOrphans, ULONG MaxUs, A740_BUSY_BUDGET *Budget)
+ULONG HwTakePidBusyUs(ULONG Pid, BOOLEAN SweepOrphans, ULONG MaxUs)
 {
     KIRQL irql;
-    LARGE_INTEGER freq, now = KeQueryPerformanceCounter(&freq);
-    Budget->Count = 0u;
-    if (!g_BusyAcctInit || Pid == 0u || MaxUs == 0u || freq.QuadPart <= 0) return 0u;
-
+    LARGE_INTEGER freq = { 0 }, now;
+    ULONG take = 0u;
+    if (!g_BusyAcctInit || !g_HwReady || MaxUs == 0u) return 0u;
+    now = KeQueryPerformanceCounter(&freq);
     KeAcquireSpinLock(&g_BusyAcctLock, &irql);
-    if (!HwAccountBusyCyclesLocked(now.QuadPart, freq.QuadPart)) {
-        KeReleaseSpinLock(&g_BusyAcctLock, irql);
-        return 0u;
+    (void)HwAccountBusyCyclesLocked(now.QuadPart, freq.QuadPart);
+    if (Pid != 0u) {
+        A740_PID_BUSY *s = HwFindOrAllocPidSlotLocked(Pid, now.QuadPart);
+        if (s != NULL) {
+            s->LastDrainQpc = now.QuadPart;
+            if (s->PendingBusyUs > 0) {
+                ULONG avail = (ULONG)s->PendingBusyUs;
+                take = (avail > MaxUs) ? MaxUs : avail;
+                s->PendingBusyUs -= (LONG)take;
+            }
+        }
     }
-    Budget->Epoch = g_AcctEpoch;
-    A740_PID_BUSY *slot = HwFindOrAllocPidSlotLocked(Pid, now.QuadPart);
-    slot->LastDrainQpc = now.QuadPart;
-    ULONG take = HwDebitBusySlot(slot, Budget, MaxUs);
-    LONGLONG orphanAge = freq.QuadPart * (SweepOrphans ? 100LL : 250LL) / 1000LL;
-    LONGLONG inactiveAge = freq.QuadPart * 800LL / 1000LL;
-
-    for (ULONG i = 0; i < A740_PID_BUSY_SLOTS && take < MaxUs; i++) {
-        A740_PID_BUSY *other = &g_PidBusy[i];
-        if (other->Pid != 0u && other != slot && other->PendingBusyUs > 0 &&
-            (other->LastDrainQpc == 0
-                ? now.QuadPart - other->FirstSubmitQpc >= orphanAge
-                : now.QuadPart - other->LastDrainQpc >= inactiveAge)) {
-            take += HwDebitBusySlot(other, Budget, MaxUs - take);
+    /* Sweep orphan busy cycles from non-D3D11 processes (native Vulkan / OpenGL / D3D12)
+     * that do not emit their own Node 0 telemetry pings so Task Manager's 3D graph still
+     * reflects full hardware GPU utilization. */
+    if (take < MaxUs && freq.QuadPart > 0) {
+        LONGLONG staleD3dTicks = (freq.QuadPart * 800LL) / 1000LL;
+        LONGLONG orphanAgeTicks = (Pid == 0u)
+            ? 0LL
+            : (SweepOrphans ? ((freq.QuadPart * 100LL) / 1000LL) : ((freq.QuadPart * 250LL) / 1000LL));
+        for (ULONG i = 0u; i < A740_PID_BUSY_SLOTS && take < MaxUs; i++) {
+            A740_PID_BUSY *o = &g_PidBusy[i];
+            if (o->Pid == 0u || o->Pid == Pid || o->PendingBusyUs <= 0) continue;
+            BOOLEAN isOrphan = FALSE;
+            if (Pid == 0u) {
+                isOrphan = TRUE;
+            } else if (o->LastDrainQpc == 0LL) {
+                isOrphan = (BOOLEAN)((now.QuadPart - o->FirstSubmitQpc) >= orphanAgeTicks);
+            } else if ((now.QuadPart - o->LastDrainQpc) >= staleD3dTicks) {
+                isOrphan = TRUE;
+            }
+            if (isOrphan) {
+                ULONG need = MaxUs - take;
+                ULONG avail = (ULONG)o->PendingBusyUs;
+                ULONG grab = (avail > need) ? need : avail;
+                o->PendingBusyUs -= (LONG)grab;
+                take += grab;
+            }
         }
     }
     KeReleaseSpinLock(&g_BusyAcctLock, irql);
     return take;
 }
 
-VOID HwRefundPidBusyUs(const A740_BUSY_BUDGET *Budget, ULONG UnspentUs)
+VOID HwRefundPidBusyUs(ULONG Pid, ULONG UnspentUs)
 {
     KIRQL irql;
-    LONGLONG now = KeQueryPerformanceCounter(NULL).QuadPart;
-    if (!UnspentUs) return;
+    LARGE_INTEGER now;
+    if (!g_BusyAcctInit || UnspentUs == 0u) return;
+    now = KeQueryPerformanceCounter(NULL);
     KeAcquireSpinLock(&g_BusyAcctLock, &irql);
-    if (g_AcctEpoch == Budget->Epoch && g_HwReady &&
-        g_HwEpoch == Budget->Epoch) {
-        /* Consume own work first; refund unused debits in reverse order. */
-        for (ULONG i = Budget->Count; i != 0u && UnspentUs != 0u; i--) {
-            ULONG refund = min(UnspentUs, Budget->Debit[i - 1u].Us);
-            HwAddPidBusyLocked(Budget->Debit[i - 1u].Pid, (LONG)refund, now);
-            UnspentUs -= refund;
-        }
-    }
+    ULONG targetPid = (Pid != 0u) ? Pid : g_AcctLastSubmitPid;
+    HwAddPidBusyLocked(targetPid, (LONG)UnspentUs, now.QuadPart);
     KeReleaseSpinLock(&g_BusyAcctLock, irql);
 }
 
@@ -6206,7 +6206,6 @@ static VOID HwDcvsThread(PVOID Ctx)
                 KeReleaseMutex(&g_HwLock, FALSE);
             }
         }
-        MsmShrinkerFenceProgress();
         LARGE_INTEGER delay;
         LONGLONG remaining = (LONGLONG)waitMs * 10000LL;
         if (waitMs == A740_DEVFREQ_POLL_MS) {
