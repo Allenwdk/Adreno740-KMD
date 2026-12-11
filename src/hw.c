@@ -4786,9 +4786,16 @@ static BOOLEAN HwReadCounter64(volatile UCHAR *Base, ULONG Low, PULONGLONG Value
 
 static BOOLEAN HwTryReadGpuBusyCycles(PULONGLONG Value)
 {
+    if (InterlockedCompareExchange(&g_CurrentFState, 0, 0) > 0) return FALSE;
     if (!HwEnterRuntime()) return FALSE;
-    volatile UCHAR *gmu = g_Gmu;
-    BOOLEAN valid = HwReadCounter64(gmu, (0x1F844u - 0x1A800u) * 4u, Value);
+    BOOLEAN valid = FALSE;
+    if (g_HwReady && HwAcquireMemRef()) {
+        volatile UCHAR *gmu = g_Gmu;
+        if (g_HwReady && gmu != NULL && InterlockedCompareExchange(&g_CurrentFState, 0, 0) == 0) {
+            valid = HwReadCounter64(gmu, (0x1F844u - 0x1A800u) * 4u, Value);
+        }
+        HwReleaseMemRef();
+    }
     HwLeaveRuntime();
     return valid;
 }
@@ -4796,19 +4803,7 @@ static BOOLEAN HwTryReadGpuBusyCycles(PULONGLONG Value)
 ULONGLONG HwReadGpuBusyCycles(VOID)
 {
     ULONGLONG cycles = 0ULL;
-    if (g_HwReady && HwAcquireMemRef()) {
-        volatile UCHAR *gmu = g_Gmu;
-        if (g_HwReady && gmu != NULL) {
-            ULONG hi0, lo, hi1;
-            do {
-                hi0 = GmuDwR32Base(gmu, 0x1F845u);
-                lo  = GmuDwR32Base(gmu, 0x1F844u);
-                hi1 = GmuDwR32Base(gmu, 0x1F845u);
-            } while (hi0 != hi1);
-            cycles = ((ULONGLONG)hi0 << 32) | lo;
-        }
-        HwReleaseMemRef();
-    }
+    (void)HwTryReadGpuBusyCycles(&cycles);
     return cycles;
 }
 
@@ -6300,6 +6295,7 @@ NTSTATUS HwSetPowerFState(UINT FState)
                 if (clamped == 2u) {
                     InterlockedIncrement(&g_SuspendCount);
                 }
+                InterlockedExchange(&g_CurrentFState, (LONG)clamped);
                 if (clamped == 0u) {
                     LONGLONG nowQpc = KeQueryPerformanceCounter(NULL).QuadPart;
                     InterlockedExchange(&g_GpuInactive, 0);
@@ -6307,7 +6303,6 @@ NTSTATUS HwSetPowerFState(UINT FState)
                     InterlockedExchange64(&g_LastSubmitQpc, nowQpc);
                     g_DcvsLastBusy = HwReadGpuBusyCycles();
                 }
-                InterlockedExchange(&g_CurrentFState, (LONG)clamped);
                 if (g_Sched.ifpc_transitions <= 16u || (g_Sched.ifpc_transitions % 64u) == 0u) {
                     LogPrint("hw: PoFx F%u -> GMU DCVS(gpu=%u bw=%u freq=%lluMHz ifpc=%u count=%u)\n",
                              clamped, gpuLvl, bwLvl, freqHz / 1000000ULL,

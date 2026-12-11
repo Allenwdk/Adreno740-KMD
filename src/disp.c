@@ -2396,8 +2396,13 @@ static VOID DispWaveDpc(PKDPC Dpc, PVOID Context, PVOID Arg1, PVOID Arg2)
         (void)g_DispDxgk.DxgkCbSynchronizeExecution(g_DispDxgk.DeviceHandle,
                                                   DispWaveNotifySync, NULL, 0, &notified);
     }
-    if (g_MpoScanReleaseEvtInit && InterlockedExchange(&g_MpoScanReleased, 0) != 0) {
+    if (g_MpoScanReleaseEvtInit &&
+        (InterlockedExchange(&g_MpoScanReleased, 0) != 0 ||
+         InterlockedCompareExchange(&g_MpoScanWaiters, 0, 0) > 0)) {
         KeSetEvent(&g_MpoScanReleaseEvt, IO_NO_INCREMENT, FALSE);
+    }
+    if (g_MpoFlushEvtInit && InterlockedCompareExchange(&g_MpoFlushPendingSeq, 0, 0) != 0) {
+        KeSetEvent(&g_MpoFlushEvt, IO_NO_INCREMENT, FALSE);
     }
 }
 
@@ -3071,6 +3076,13 @@ NTSTATUS DispStart(PDXGKRNL_INTERFACE Dxgk, BOOLEAN DpuLine)
         }
     }
 
+#ifdef ADRENO_TARGET_UKE
+    if (g_IntfTimingValid && g_IntfVtotal >= 4450u) {
+        g_HwPanelHz = 60u;
+    } else {
+        g_HwPanelHz = 120u;
+    }
+#else
     if (g_IntfTimingValid && g_IntfBootHtotal >= 600u && g_IntfBootHtotal <= 660u) {
         g_HwPanelHz = 144u;
     } else if (g_IntfTimingValid && g_IntfBootVtotal >= 4250u) {
@@ -3078,6 +3090,7 @@ NTSTATUS DispStart(PDXGKRNL_INTERFACE Dxgk, BOOLEAN DpuLine)
     } else {
         g_HwPanelHz = 120u;
     }
+#endif
     KeInitializeMutex(&g_MdssIovaLock, 0);
     g_MdssIovaLockInit = TRUE;
     RtlZeroMemory(g_MdssSlots, sizeof(g_MdssSlots));
@@ -6912,6 +6925,11 @@ static BOOLEAN DispHwSetRefreshHz(UINT Hz)
         ULONG vper = MmioR32(g_MdpVa, base + DPU_INTF_VSYNC_PERIOD_F0);
         if (htotal < 500u || htotal > 8000u) continue;
         ULONG curVtotal = vper / htotal;
+        if ((Hz == 120u && curVtotal >= 2200u && curVtotal <= 2420u) ||
+            (Hz == 60u && curVtotal >= 4450u && curVtotal <= 4780u)) {
+            g_IntfVtotal = curVtotal;
+            return TRUE;
+        }
         if ((curVtotal >= 2200u && curVtotal <= 2420u) || (curVtotal >= 4450u && curVtotal <= 4780u)) {
             MmioW32(g_MdpVa, base + DPU_INTF_VSYNC_PERIOD_F0, newVtotal * htotal);
             activeCnt++;
