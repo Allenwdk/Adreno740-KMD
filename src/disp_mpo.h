@@ -322,10 +322,17 @@ void a740_mpo_build_single_plane_plan(
     A740_MPO_FRAME_PLAN *out_plan
 );
 
+/* Return the exact DPU9 CTL_FLUSH bitmask that a740_mpo_commit_plan() will write
+ * when transitioning from *prev_plan to *plan (0 if no hardware registers change). */
+uint32_t a740_mpo_compute_write_flush_mask(
+    const A740_MPO_FRAME_PLAN *plan,
+    const A740_MPO_FRAME_PLAN *prev_plan
+);
+
 /*
  * Commit *plan to SM8550 DPU 9.0 hardware via *io.
  * Compares against *prev_plan (may be NULL or invalid on first commit) to select
- * either sub-microsecond address-only iFlip fast-path or full atomic stage commit.
+ * either per-pipe partial SSPP update/iFlip or full atomic LM+CTL stage commit.
  * If *out_res != NULL, records flush mask & path taken.
  */
 void a740_mpo_commit_plan(

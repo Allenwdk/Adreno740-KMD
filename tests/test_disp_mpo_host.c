@@ -441,6 +441,55 @@ static void test_uke_pipe_budget_and_iflip(void)
 }
 #endif
 
+/* ============================================================================
+ * 7. Per-Pipe Partial Geometry Update (moving/scrolling overlay never flushes LM/CTL/other layer)
+ * ========================================================================== */
+static void test_per_pipe_partial_geometry_update(void)
+{
+    MOCK_MDP mdp;
+    A740_MPO_HW_IO io = { &mdp, NULL, mock_wr32 };
+    A740_MPO_PLANE_IN planes[2];
+    A740_MPO_FRAME_PLAN plan1, plan2, plan3;
+    A740_MPO_COMMIT_RESULT res;
+    uint32_t v = 0U;
+
+    /* Layer 1 = Full-screen webpage (VIG0+VIG1); Layer 0 = Moving/scrolling 800x600 overlay (DMA0) */
+    planes[0] = make_rgb_plane(0U, A740_MPO_FMT_A8R8G8B8, 1U, 100, 100, 900, 700, 0x42000000U);
+    planes[1] = make_rgb_plane(1U, A740_MPO_FMT_X8R8G8B8, 0U,   0,   0, 3048, 2032, 0x44000000U);
+    CHECK(a740_mpo_plan_frame(planes, 2U, 3048U, 2032U, 1U, 0U, 0U, 1U, &plan1, NULL) == 1);
+    CHECK(plan1.stage_count == 2U && plan1.pipe_count == 3U);
+
+    memset(&mdp, 0, sizeof(mdp));
+    a740_mpo_commit_plan(&io, &plan1, NULL, 0U, (1U << 31), &res);
+    CHECK(res.full_reconfig == 1U);
+
+    /* Move Layer 0 (DMA0) by (+32, +48) while Layer 1 (VIG0+VIG1) is untouched */
+    planes[0].dst_l += 32; planes[0].dst_r += 32;
+    planes[0].dst_t += 48; planes[0].dst_b += 48;
+    CHECK(a740_mpo_plan_frame(planes, 2U, 3048U, 2032U, 1U, 0U, 0U, 1U, &plan2, NULL) == 1);
+
+    /* Predicted flush mask MUST be strictly DMA0 only (zero collision with VIG0|VIG1!) */
+    CHECK(a740_mpo_compute_write_flush_mask(&plan2, &plan1) == DPU9_MPO_FLUSH_DMA0);
+
+    memset(&mdp, 0, sizeof(mdp));
+    a740_mpo_commit_plan(&io, &plan2, &plan1, 0U, (1U << 31), &res);
+    CHECK(mdp.dp_pipe_touched == 0 && mdp.dma_vig_only_touched == 0);
+    CHECK(res.fast_iflip == 1U && res.full_reconfig == 0U);
+    CHECK(res.flush_written == DPU9_MPO_FLUSH_DMA0);
+    CHECK(res.layer_flushed_mask == (1U << 0));
+    CHECK(mock_find_last(&mdp, DPU9_MPO_SSPP_DMA0_OFF + DPU9_MPO_SSPP_OUT_XY, &v) &&
+          v == ((148U << 16) | 132U));
+    /* Layer 1's VIG0/VIG1 and LM/CTL must NOT have been touched */
+    CHECK(!mock_find_last(&mdp, DPU9_MPO_SSPP_VIG0_OFF + DPU9_MPO_SSPP_SRC0_ADDR, &v));
+    CHECK(!mock_find_last(&mdp, DPU9_MPO_LM0_OFF + DPU9_MPO_LM_OP_MODE, &v));
+
+    /* Now flip Layer 1 (VIG0+VIG1) in the same VBlank: flush mask MUST be VIG0|VIG1 (disjoint from DMA0!) */
+    planes[1].iova_base = 0x46000000U;
+    CHECK(a740_mpo_plan_frame(planes, 2U, 3048U, 2032U, 1U, 0U, 0U, 1U, &plan3, NULL) == 1);
+    CHECK(a740_mpo_compute_write_flush_mask(&plan3, &plan2) == (DPU9_MPO_FLUSH_VIG0 | DPU9_MPO_FLUSH_VIG1));
+    CHECK((a740_mpo_compute_write_flush_mask(&plan3, &plan2) & DPU9_MPO_FLUSH_DMA0) == 0U);
+}
+
 int main(void)
 {
     test_single_plane_fullscreen();
@@ -453,6 +502,7 @@ int main(void)
 #endif
     test_clipping_and_wide_cross_seam();
     test_safety_rejections();
+    test_per_pipe_partial_geometry_update();
 
     if (g_Fail == 0) {
         printf("ALL DPU MPO3 HOST TESTS PASSED!\n");

@@ -892,7 +892,7 @@ static void mpo_program_sspp_full(const A740_MPO_HW_IO *io, const A740_MPO_HW_PI
     }
 }
 
-static int mpo_plans_topology_equal(const A740_MPO_FRAME_PLAN *a, const A740_MPO_FRAME_PLAN *b)
+static int mpo_plans_mixer_routing_equal(const A740_MPO_FRAME_PLAN *a, const A740_MPO_FRAME_PLAN *b)
 {
     if (!a || !b || !a->valid || !b->valid) {
         return 0;
@@ -916,19 +916,57 @@ static int mpo_plans_topology_equal(const A740_MPO_FRAME_PLAN *a, const A740_MPO
         const A740_MPO_HW_PIPE *pa = &a->pipes[p];
         const A740_MPO_HW_PIPE *pb = &b->pipes[p];
         if (pa->pipe_id != pb->pipe_id || pa->stage_idx != pb->stage_idx ||
-            pa->is_yuv != pb->is_yuv || pa->alpha_en != pb->alpha_en ||
-            pa->scaler_en != pb->scaler_en || pa->csc_mode != pb->csc_mode ||
-            pa->src_x != pb->src_x || pa->src_y != pb->src_y ||
-            pa->src_w != pb->src_w || pa->src_h != pb->src_h ||
-            pa->out_x != pb->out_x || pa->out_y != pb->out_y ||
-            pa->out_w != pb->out_w || pa->out_h != pb->out_h ||
-            pa->src_format != pb->src_format || pa->src_unpack != pb->src_unpack ||
-            pa->qseed_op_mode != pb->qseed_op_mode ||
-            pa->phase_step_yh != pb->phase_step_yh || pa->phase_step_yv != pb->phase_step_yv) {
+            pa->layer_index != pb->layer_index) {
             return 0;
         }
     }
     return 1;
+}
+
+static int mpo_pipe_geometry_equal(const A740_MPO_HW_PIPE *pa, const A740_MPO_HW_PIPE *pb)
+{
+    return (pa->is_yuv == pb->is_yuv && pa->alpha_en == pb->alpha_en &&
+            pa->scaler_en == pb->scaler_en && pa->csc_mode == pb->csc_mode &&
+            pa->src_x == pb->src_x && pa->src_y == pb->src_y &&
+            pa->src_w == pb->src_w && pa->src_h == pb->src_h &&
+            pa->out_x == pb->out_x && pa->out_y == pb->out_y &&
+            pa->out_w == pb->out_w && pa->out_h == pb->out_h &&
+            pa->src_format == pb->src_format && pa->src_unpack == pb->src_unpack &&
+            pa->qseed_op_mode == pb->qseed_op_mode &&
+            pa->phase_step_yh == pb->phase_step_yh && pa->phase_step_yv == pb->phase_step_yv) ? 1 : 0;
+}
+
+static int mpo_pipe_addr_equal(const A740_MPO_HW_PIPE *pa, const A740_MPO_HW_PIPE *pb)
+{
+    return (pa->src0_addr == pb->src0_addr &&
+            pa->src1_addr == pb->src1_addr &&
+            pa->ystride0  == pb->ystride0) ? 1 : 0;
+}
+
+uint32_t a740_mpo_compute_write_flush_mask(
+    const A740_MPO_FRAME_PLAN *plan,
+    const A740_MPO_FRAME_PLAN *prev_plan
+)
+{
+    if (!plan || !plan->valid) {
+        return 0U;
+    }
+    if (mpo_plans_mixer_routing_equal(plan, prev_plan)) {
+        uint32_t fm = 0U;
+        for (uint32_t p = 0U; p < plan->pipe_count; p++) {
+            const A740_MPO_HW_PIPE *np = &plan->pipes[p];
+            const A740_MPO_HW_PIPE *op = &prev_plan->pipes[p];
+            if (!mpo_pipe_geometry_equal(np, op) || !mpo_pipe_addr_equal(np, op)) {
+                fm |= np->flush_bit;
+            }
+        }
+        return fm;
+    }
+    {
+        uint32_t prev_flush = (prev_plan && prev_plan->valid) ? prev_plan->sspp_flush_mask : 0U;
+        return plan->sspp_flush_mask | prev_flush |
+               DPU9_MPO_FLUSH_LM0 | DPU9_MPO_FLUSH_LM1 | DPU9_MPO_FLUSH_CTL;
+    }
 }
 
 void a740_mpo_commit_plan(
@@ -948,16 +986,21 @@ void a740_mpo_commit_plan(
         return;
     }
 
-    /* Fast-Path Independent Flip (iFlip): identical topology/rects/formats/blend,
-     * only buffer address or pitch changed on 1+ pipes -> update ONLY those SSPPs! */
-    if (mpo_plans_topology_equal(plan, prev_plan)) {
+    /* Per-Pipe Partial Update / Independent Flip (iFlip):
+     * When LM0/LM1 blend stages and CTL0 pipe routing are unchanged, EVERY per-plane
+     * rect/position/format/scaler/address register lives strictly inside that pipe's SSPP!
+     * Updating and flushing ONLY the changed SSPP(s) avoids touching untouched layers'
+     * CTL_FLUSH bits (preventing 2-plane scroll/drag VBlank ping-pong collisions). */
+    if (mpo_plans_mixer_routing_equal(plan, prev_plan)) {
         uint32_t flush_mask = 0U;
         for (uint32_t p = 0U; p < plan->pipe_count; p++) {
             const A740_MPO_HW_PIPE *np = &plan->pipes[p];
             const A740_MPO_HW_PIPE *op = &prev_plan->pipes[p];
-            if (np->src0_addr != op->src0_addr ||
-                np->src1_addr != op->src1_addr ||
-                np->ystride0  != op->ystride0) {
+            if (!mpo_pipe_geometry_equal(np, op)) {
+                mpo_program_sspp_full(io, np);
+                flush_mask |= np->flush_bit;
+                res.layer_flushed_mask |= (1U << np->layer_index);
+            } else if (!mpo_pipe_addr_equal(np, op)) {
                 mpo_wr32(io, np->sspp_off + DPU9_MPO_SSPP_SRC0_ADDR, np->src0_addr);
                 if (np->is_yuv) {
                     mpo_wr32(io, np->sspp_off + DPU9_MPO_SSPP_SRC1_ADDR, np->src1_addr);
