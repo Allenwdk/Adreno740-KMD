@@ -450,6 +450,8 @@ struct _A740_AS {
 };
 
 /* Unified 16-bit SMMU CB0 ASID allocator: prefers 16..255 (primary pool) and overflows into 256..1279 */
+C_ASSERT(A740_ASID_PREEMPT_TEST > A740_ASID_GMU_CB2 &&
+         A740_ASID_PREEMPT_TEST < A740_ASID_MIN);
 #define A740_EXT_ASID_BASE  256u
 #define A740_EXT_ASID_WORDS 16u /* 1024 extended 16-bit ASIDs (256..1279) */
 static A740_ASID_POOL g_HwAsidPool;
@@ -2981,8 +2983,10 @@ zap_done:
         r2va[r2Wptr++] = 0u; r2va[r2Wptr++] = 0u; r2va[r2Wptr++] = 1u; r2va[r2Wptr++] = 0u;
 
         A740_CP_SMMU_INFO *sinfo2 = (A740_CP_SMMU_INFO *)((PUCHAR)g_PreemptSmmuVa + 2u * PAGE_SIZE);
-        ULONGLONG testAsid17Ttbr0 = g_DefaultAs->L1Pa | (17ULL << 48);
-        sinfo2->ttbr0 = testAsid17Ttbr0;
+        /* Process address spaces survive S4 and recovery. Never tag the
+         * default root with an ASID that a retained process can own. */
+        const ULONGLONG testTtbr0 = g_DefaultAs->L1Pa | ((ULONGLONG)A740_ASID_PREEMPT_TEST << 48);
+        sinfo2->ttbr0 = testTtbr0;
         sinfo2->context_idr = 0u;
         g_PreemptRecVa[2]->rptr = 0u;
         g_PreemptRecVa[2]->wptr = r2Wptr;
@@ -3026,8 +3030,7 @@ zap_done:
         g_MemptrsVa[MEMPTRS_RING(2u) + MEMPTRS_OFF_RPTR] = r2Wptr;
         g_PreemptRecVa[2]->rptr = r2Wptr;
         g_PreemptRecVa[2]->wptr = r2Wptr;
-        USHORT preemptTestHwAsid = (USHORT)((((ULONGLONG)R32(g_Smmu, CB0_OFF + 0x24u) << 32) |
-                                             R32(g_Smmu, CB0_OFF + 0x20u)) >> 48);
+        const ULONGLONG testReadback = R64(g_Smmu, CB0_OFF + 0x020u);
         sinfo2->ttbr0 = initDefTtbr0;
         DsbSy();
 
@@ -3197,9 +3200,17 @@ zap_done:
         g_MemptrsVa[MEMPTRS_RING(0u) + MEMPTRS_OFF_RPTR] = r0Wptr;
         g_PreemptRecVa[0]->rptr = r0Wptr;
         g_PreemptRecVa[0]->wptr = r0Wptr;
+        const ULONGLONG restored = R64(g_Smmu, CB0_OFF + 0x020u);
+        if (testReadback != testTtbr0 || restored != initDefTtbr0 ||
+            !Cb0TlbInvalidateAsid(A740_ASID_PREEMPT_TEST)) {
+            LogPrint("hw: preemption TTBR0 verification failed (test=%u restore=%u)\n",
+                     testReadback == testTtbr0 ? 1u : 0u, restored == initDefTtbr0 ? 1u : 0u);
+            g_PreemptSelfTestFailed = TRUE;
+            return FALSE;
+        }
         LogPrint("hw: 4-ring HW preemption SELF-TEST PASSED (0->2->1+IB1->2->0 in %uus, cntl=0x%x, int0=0x%x, r0=%u r1=%u r2=%u smmuSwAsid=%u)\n",
                  waitUs, KgslR32(REG_A7XX_CP_CONTEXT_SWITCH_CNTL), KgslR32(0x0201u),
-                 r0Wptr, r1Wptr, r2Wptr, (ULONG)preemptTestHwAsid);
+                 r0Wptr, r1Wptr, r2Wptr, (ULONG)(testReadback >> 48));
         baseFence = 4u;
     } else {
         /* Single-ring mode: disable ringbuffer protected mode ONCE at boot (mainline a7xx_preempt_start
