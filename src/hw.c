@@ -687,7 +687,7 @@ typedef struct {
     HANDLE Handle;
 } A732_PAS_LOCK;
 
-static BOOLEAN A732EnterPas(A732_PAS_LOCK *lock)
+static BOOLEAN A732EnterPas(A732_PAS_LOCK *lock, ULONG function)
 {
     UNICODE_STRING path;
     LARGE_INTEGER limit;
@@ -696,14 +696,15 @@ static BOOLEAN A732EnterPas(A732_PAS_LOCK *lock)
     lock->Ready = IoCreateSynchronizationEvent(&path, &lock->Handle);
     if (!lock->Ready) return FALSE;
     limit.QuadPart = -2000LL * 10000LL;
-    ULONGLONG begin = KeQueryInterruptTime();
+    ULONGLONG counter;
+    ULONGLONG begin = KeQueryInterruptTimePrecise(&counter);
     NTSTATUS status = KeWaitForSingleObject(lock->Ready, Executive, KernelMode, FALSE, &limit);
     if (status != STATUS_SUCCESS) {
         ZwClose(lock->Handle);
         LogPrint("hw: ZAP PAS wait failed 0x%08x\n", status);
         return FALSE;
     }
-    LogPrint("hw: ZAP PAS acquired in %llu us\n", (KeQueryInterruptTime() - begin) / 10u);
+    LogPrint("hw: SCM %x acquired in %llu us\n", function, (KeQueryInterruptTimePrecise(&counter) - begin) / 10u);
     return TRUE;
 }
 
@@ -738,6 +739,7 @@ static BOOLEAN ScmCall64(ULONGLONG fid, ULONGLONG arginfo,
 #ifdef ADRENO_TARGET_UKE
         if (A740PasWakeAck(regs, wakeAcks)) {
             ++wakeAcks;
+            LogPrint("hw: SCM %llx WAITQ_WAKE acknowledged\n", fid);
             fid = regs[0];
             arginfo = regs[1];
             a0 = regs[2];
@@ -2175,9 +2177,12 @@ static BOOLEAN BootPowerAndGmuLocked(PUCHAR fwBuf)
         LogPrint("hw: GPU_INIT_REGS (0x42002801) explicitly skipped by service configuration\n");
     } else {
         ULONGLONG r0 = ~0ULL, r1 = 0ULL;
+        A732_PAS_LOCK gpuInit;
+        if (!A732EnterPas(&gpuInit, A740_SCM_GPU_INIT_REGS_FID)) return FALSE;
         BOOLEAN completed = ScmCall64(A740_SCM_GPU_INIT_REGS_FID, 1ULL,
                                       UKE_QCOM_SCM_GPU_ALWAYS_EN_REQ | UKE_QCOM_SCM_GPU_BCL_EN_REQ,
                                       0ULL, 0ULL, 0ULL, &r0, &r1);
+        A732LeavePas(&gpuInit);
         LogPrint("hw: QCOM_SCM_SVC_GPU_INIT_REGS(3) r0=%llx r1=%llx\n", r0, r1);
         if (!completed || r0 != 0ULL) return FALSE;
     }
@@ -2764,8 +2769,15 @@ static BOOLEAN ProgramA740AndStartCpLocked(PUCHAR fwBuf)
 #endif
     {
         ULONGLONG r0 = ~0ULL, r1 = 0ULL;
+#ifdef ADRENO_TARGET_UKE
+        A732_PAS_LOCK aperture;
+        if (!A732EnterPas(&aperture, A740_SCM_CP_APERTURE_FID)) return FALSE;
+#endif
         BOOLEAN completed = ScmCall64(A740_SCM_CP_APERTURE_FID, 4ULL, 0xFFFF0000ULL, 0xFFFFFFFFULL,
                                       0xFFFFFFFFULL, 0xFFFFFFFFULL, &r0, &r1);
+#ifdef ADRENO_TARGET_UKE
+        A732LeavePas(&aperture);
+#endif
         A740_SCM_APERTURE_RESULT result = A740ScmApertureResult(completed, r0, r1);
         LogPrint("hw: CP_SMMU_APERTURE(CB0) r0=%llx r1=%llx\n", r0, r1);
         if (result == A740_SCM_APERTURE_FAILED) return FALSE;
@@ -2827,7 +2839,7 @@ static BOOLEAN ProgramA740AndStartCpLocked(PUCHAR fwBuf)
         ULONGLONG r0 = ~0ULL, r1 = 0;
 #ifdef ADRENO_TARGET_UKE
         A732_PAS_LOCK pas;
-        if (!A732EnterPas(&pas)) {
+        if (!A732EnterPas(&pas, 0x42000201u)) {
             MmFreeContiguousMemorySpecifyCache(metaVa, metaPages * PAGE_SIZE, MmNonCached);
             return FALSE;
         }
@@ -3412,7 +3424,7 @@ static VOID HwStopLockedEx(BOOLEAN PreserveUserAs)
         ULONGLONG r0 = ~0ULL, r1 = 0;
 #ifdef ADRENO_TARGET_UKE
         A732_PAS_LOCK pas;
-        if (A732EnterPas(&pas)) {
+        if (A732EnterPas(&pas, 0x42000206u)) {
 #endif
             completed = ScmCall64(0x42000206ULL, 1ULL, 13ULL, 0ULL, 0ULL, 0ULL, &r0, &r1);
 #ifdef ADRENO_TARGET_UKE
