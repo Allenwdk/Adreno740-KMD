@@ -15,8 +15,6 @@ typedef struct _NOTIFY_CTX {
     BOOLEAN         IsPreempt;
 } NOTIFY_CTX;
 
-static A740_ADAPTER *g_Adapter = NULL;
-
 #define GART_PAGES ((ULONG)(A740_APERTURE_SIZE / PAGE_SIZE))
 static PPFN_NUMBER g_Gart = NULL;
 static KMUTEX g_GartLock;
@@ -154,13 +152,32 @@ static VOID TgSetRegValue(HANDLE hKey, const WCHAR *Name, ULONG Type, const VOID
     (void)ZwSetValueKey(hKey, &uName, 0, Type, (PVOID)Data, DataSize);
 }
 
+static VOID TgEnsureOpenGlDriver(HANDLE hKey, const WCHAR *Name, const WCHAR *Default, ULONG Bytes)
+{
+    ULONG buf[128], len;
+    UNICODE_STRING value;
+    RtlInitUnicodeString(&value, Name);
+    NTSTATUS st = ZwQueryValueKey(hKey, &value, KeyValuePartialInformation, buf, sizeof(buf), &len);
+    if (NT_SUCCESS(st)) {
+        const KEY_VALUE_PARTIAL_INFORMATION *kv = (const KEY_VALUE_PARTIAL_INFORMATION *)buf;
+        if ((kv->Type == REG_MULTI_SZ || kv->Type == REG_SZ || kv->Type == REG_EXPAND_SZ) &&
+            TgWideContainsAsciiI((const WCHAR *)kv->Data, kv->DataLength / sizeof(WCHAR), "adreno740_ogl")) {
+            return;
+        }
+    } else if (st != STATUS_OBJECT_NAME_NOT_FOUND) {
+        /* Leave unreadable or oversized selections intact. */
+        return;
+    }
+    TgSetRegValue(hKey, Name, REG_MULTI_SZ, Default, Bytes);
+}
+
 /* Self-healing migration for in-place upgrades from legacy d3d10umd -> Pure-DXVK adreno740_d3d11umd.dll:
  * runs inside DxgkDdiAddDevice BEFORE dxgkrnl / dwm.exe queries UserModeDriverName, so the login screen
  * binds adreno740_d3d11umd.dll immediately on first boot even before pnputil finishes re-binding the INF. */
 static VOID TgMigrateLegacyUmdRegistry(PDEVICE_OBJECT Pdo)
 {
     HANDLE hKey = NULL;
-    UCHAR qBuf[512];
+    ULONG qBuf[128];
     ULONG retLen = 0u;
     UNICODE_STRING valName;
     BOOLEAN needMigrate = FALSE;
@@ -203,8 +220,8 @@ static VOID TgMigrateLegacyUmdRegistry(PDEVICE_OBJECT Pdo)
         TgSetRegValue(hKey, L"UserModeDriverNameWow",      REG_MULTI_SZ, kUmdWow,  sizeof(kUmdWow));
         TgSetRegValue(hKey, L"UserModeDriverNameD3D12",    REG_SZ,       kD12,     sizeof(kD12));
         TgSetRegValue(hKey, L"UserModeDriverNameD3D12Wow", REG_SZ,       kD12Wow,  sizeof(kD12Wow));
-        TgSetRegValue(hKey, L"OpenGLDriverName",           REG_MULTI_SZ, kOgl,     sizeof(kOgl));
-        TgSetRegValue(hKey, L"OpenGLDriverNameWoW",        REG_MULTI_SZ, kOglWow,  sizeof(kOglWow));
+        TgEnsureOpenGlDriver(hKey, L"OpenGLDriverName",    kOgl,    sizeof(kOgl));
+        TgEnsureOpenGlDriver(hKey, L"OpenGLDriverNameWoW", kOglWow, sizeof(kOglWow));
         (void)ZwFlushKey(hKey);
         LogPrint("AddDevice: migrated legacy d3d10umd registry -> adreno740_d3d11umd.dll (Pure-DXVK v2.13)\n");
         LogFlush();
@@ -222,7 +239,6 @@ static NTSTATUS TgAddDevice(const PDEVICE_OBJECT Pdo, PVOID *Ctx)
     }
     a->Pdo = Pdo;
     *Ctx = a;
-    g_Adapter = a;
     LogPrint("AddDevice pdo=%p\n", Pdo);
     TgMigrateLegacyUmdRegistry(Pdo);
     return STATUS_SUCCESS;
@@ -298,7 +314,6 @@ static NTSTATUS TgRemoveDevice(const PVOID Ctx)
     if (Ctx != NULL) {
         ExFreePoolWithTag(Ctx, A740_POOL_TAG);
     }
-    g_Adapter = NULL;
     return STATUS_SUCCESS;
 }
 
