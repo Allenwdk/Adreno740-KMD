@@ -233,7 +233,7 @@ static LONG g_KeepaliveRef;
 static BOOLEAN g_Cb0Active = FALSE;
 static BOOLEAN g_Cb2Active = FALSE;
 static BOOLEAN g_OobHeld = FALSE;
-static BOOLEAN g_ZapLoaded = FALSE;
+static A740_ZAP_STATE g_ZapState = A740_ZAP_OFF;
 static BOOLEAN g_CpHalted = FALSE;
 static BOOLEAN g_Cb0SafeFree = TRUE;
 static BOOLEAN g_SplitPagetables = TRUE;
@@ -679,6 +679,41 @@ VOID HwSetSmcSkip(ULONG Fid1, ULONG Fid2)
 }
 #endif
 
+/* WPSS and ZAP use the same PAS backend on SM7675. The event is
+ * auto-reset and lives only while a loader holds or waits for a handle. */
+#ifdef ADRENO_TARGET_UKE
+typedef struct {
+    PKEVENT Ready;
+    HANDLE Handle;
+} A732_PAS_LOCK;
+
+static BOOLEAN A732EnterPas(A732_PAS_LOCK *lock)
+{
+    UNICODE_STRING path;
+    LARGE_INTEGER limit;
+    RtlInitUnicodeString(&path, L"\\KernelObjects\\UkePasImage");
+    if (KeGetCurrentIrql() != PASSIVE_LEVEL) return FALSE;
+    lock->Ready = IoCreateSynchronizationEvent(&path, &lock->Handle);
+    if (!lock->Ready) return FALSE;
+    limit.QuadPart = -2000LL * 10000LL;
+    ULONGLONG begin = KeQueryInterruptTime();
+    NTSTATUS status = KeWaitForSingleObject(lock->Ready, Executive, KernelMode, FALSE, &limit);
+    if (status != STATUS_SUCCESS) {
+        ZwClose(lock->Handle);
+        LogPrint("hw: ZAP PAS wait failed 0x%08x\n", status);
+        return FALSE;
+    }
+    LogPrint("hw: ZAP PAS acquired in %llu us\n", (KeQueryInterruptTime() - begin) / 10u);
+    return TRUE;
+}
+
+static VOID A732LeavePas(A732_PAS_LOCK *lock)
+{
+    KeSetEvent(lock->Ready, IO_NO_INCREMENT, FALSE);
+    ZwClose(lock->Handle);
+}
+#endif
+
 /* SCM call with EBUSY/interrupted retry */
 static BOOLEAN ScmCall64(ULONGLONG fid, ULONGLONG arginfo,
                          ULONGLONG a0, ULONGLONG a1, ULONGLONG a2, ULONGLONG a3,
@@ -686,15 +721,30 @@ static BOOLEAN ScmCall64(ULONGLONG fid, ULONGLONG arginfo,
 {
     ULONGLONG regs[8];
     ULONG busy = 0;
+#ifdef ADRENO_TARGET_UKE
+    ULONG wakeAcks = 0;
+#endif
 
     regs[0] = fid; regs[1] = arginfo; regs[2] = a0; regs[3] = a1;
     regs[4] = a2;  regs[5] = a3;      regs[6] = 0;  regs[7] = 0;
     for (ULONG tries = 0; tries < 10000u; tries++) {
         A740SmcCall(regs);
         if (regs[0] == 1ULL) {
-            regs[0] = 1ULL;
+            /* Resume this invocation with the returned x6 session cookie. */
+            regs[1] = arginfo; regs[2] = a0; regs[3] = a1;
+            regs[4] = a2; regs[5] = a3; regs[7] = 0;
             continue;
         }
+#ifdef ADRENO_TARGET_UKE
+        if (A740PasWakeAck(regs, wakeAcks)) {
+            ++wakeAcks;
+            fid = regs[0];
+            arginfo = regs[1];
+            a0 = regs[2];
+            a1 = a2 = a3 = 0;
+            continue;
+        }
+#endif
         if (regs[0] == (ULONGLONG)(LONGLONG)-12 && busy < 20u) {
             busy++;
             SleepMs(30u);
@@ -702,12 +752,21 @@ static BOOLEAN ScmCall64(ULONGLONG fid, ULONGLONG arginfo,
             regs[4] = a2;  regs[5] = a3;      regs[6] = 0;  regs[7] = 0;
             continue;
         }
+#ifdef ADRENO_TARGET_UKE
+        if (wakeAcks && (LONGLONG)regs[0] == -12) {
+            /* ACK never completed. The secure transaction is still pending. */
+            LogPrint("hw: WAITQ_ACK busy limit reached\n");
+            if (r0Out) *r0Out = regs[0];
+            if (r1Out) *r1Out = regs[1];
+            return FALSE;
+        }
+#endif
         if (r0Out) *r0Out = regs[0];
         if (r1Out) *r1Out = regs[1];
         return TRUE;
     }
     if (r0Out) *r0Out = regs[0];
-    if (r1Out) *r1Out = 0;
+    if (r1Out) *r1Out = regs[1];
     return FALSE;
 }
 
@@ -2757,6 +2816,7 @@ static BOOLEAN ProgramA740AndStartCpLocked(PUCHAR fwBuf)
         ULONG ehSz = Le32(fwBuf + phoff + 16u), hSz = Le32(fwBuf + phoff + hashIdx * 32u + 16u);
         ULONG hOff = Le32(fwBuf + phoff + hashIdx * 32u + 4u);
         ULONG metaPages = (ehSz + hSz + 0xFFFu) >> 12;
+        if (g_ZapState != A740_ZAP_OFF) return FALSE;
         ULONGLONG metaPa = 0;
         PUCHAR metaVa = (PUCHAR)AllocContig36(metaPages * PAGE_SIZE, &metaPa);
         if (metaVa == NULL) return FALSE;
@@ -2765,18 +2825,25 @@ static BOOLEAN ProgramA740AndStartCpLocked(PUCHAR fwBuf)
         DmbSy();
 
         ULONGLONG r0 = ~0ULL, r1 = 0;
-        (void)ScmCall64(0x42000201ULL, 2ULL | (2ULL << 6), 13ULL, metaPa, 0ULL, 0ULL, &r0, &r1);
+#ifdef ADRENO_TARGET_UKE
+        A732_PAS_LOCK pas;
+        if (!A732EnterPas(&pas)) {
+            MmFreeContiguousMemorySpecifyCache(metaVa, metaPages * PAGE_SIZE, MmNonCached);
+            return FALSE;
+        }
+#endif
+        BOOLEAN completed = ScmCall64(0x42000201ULL, 2ULL | (2ULL << 6), 13ULL, metaPa, 0ULL, 0ULL, &r0, &r1);
         LogPrint("hw: PAS_INIT_IMAGE(13) r0=%llx r1=%llx\n", r0, r1);
-        if (r0 == 0 && r1 == 0 && reloc) {
-            (void)ScmCall64(0x42000202ULL, 3ULL, 13ULL, PA_ZAP_REGION, zhi - zlo, 0ULL, &r0, &r1);
+        if (completed && r0 == 0 && r1 == 0 && reloc) {
+            completed = ScmCall64(0x42000202ULL, 3ULL, 13ULL, PA_ZAP_REGION, zhi - zlo, 0ULL, &r0, &r1);
             LogPrint("hw: PAS_MEM_SETUP(13) r0=%llx r1=%llx\n", r0, r1);
         }
-        if (r0 == 0 && r1 == 0) {
+        if (completed && r0 == 0 && r1 == 0) {
             volatile UCHAR * zreg = MapIo(PA_ZAP_REGION, SZ_ZAP_REGION);
             ULONGLONG zbase = reloc ? zlo : PA_ZAP_REGION;
             if (zreg == NULL) {
-                MmFreeContiguousMemorySpecifyCache(metaVa, metaPages * PAGE_SIZE, MmNonCached);
-                return FALSE;
+                r0 = ~0ULL;
+                goto zap_done;
             }
             for (ULONG i = 0; i < phnum; i++) {
                 ULONG pt = Le32(fwBuf + phoff + i * 32u + 0u), fl = Le32(fwBuf + phoff + i * 32u + 24u);
@@ -2789,12 +2856,23 @@ static BOOLEAN ProgramA740AndStartCpLocked(PUCHAR fwBuf)
             }
             DmbSy();
             MmUnmapIoSpace((PVOID)zreg, SZ_ZAP_REGION); /* MUST unmap BEFORE PAS_AUTH_RESET! */
-            (void)ScmCall64(0x42000205ULL, 1ULL, 13ULL, 0ULL, 0ULL, 0ULL, &r0, &r1);
+            completed = ScmCall64(0x42000205ULL, 1ULL, 13ULL, 0ULL, 0ULL, 0ULL, &r0, &r1);
             LogPrint("hw: PAS_AUTH_RESET(13) r0=%llx r1=%llx\n", r0, r1);
         }
+zap_done:
+#ifdef ADRENO_TARGET_UKE
+        A732LeavePas(&pas);
+        if (!completed || A740PasPending(r0)) {
+            /* Never hand pages assigned to a pending secure call back to
+             * Windows. Quarantine this one allocation until a cold boot. */
+            g_ZapState = A740_ZAP_PENDING;
+            LogPrint("hw: PAS outstanding, quarantined ZAP metadata\n");
+            return FALSE;
+        }
+#endif
         MmFreeContiguousMemorySpecifyCache(metaVa, metaPages * PAGE_SIZE, MmNonCached);
-        if (r0 != 0 || r1 != 0) return FALSE;
-        g_ZapLoaded = TRUE;
+        if (!completed || r0 != 0 || r1 != 0) return FALSE;
+        g_ZapState = A740_ZAP_RUNNING;
     }
 
     r0va[17] = Pm4Type7(0x66u, 1u); r0va[18] = 0u;
@@ -3329,11 +3407,21 @@ static VOID HwStopLockedEx(BOOLEAN PreserveUserAs)
     }
     safeFreeCb0 = DisableCb0Locked();
 
-    if (g_ZapLoaded) {
+    if (g_ZapState == A740_ZAP_RUNNING) {
+        BOOLEAN completed = FALSE;
         ULONGLONG r0 = ~0ULL, r1 = 0;
-        (void)ScmCall64(0x42000206ULL, 1ULL, 13ULL, 0ULL, 0ULL, 0ULL, &r0, &r1);
+#ifdef ADRENO_TARGET_UKE
+        A732_PAS_LOCK pas;
+        if (A732EnterPas(&pas)) {
+#endif
+            completed = ScmCall64(0x42000206ULL, 1ULL, 13ULL, 0ULL, 0ULL, 0ULL, &r0, &r1);
+#ifdef ADRENO_TARGET_UKE
+            A732LeavePas(&pas);
+            if (!completed || A740PasPending(r0)) g_ZapState = A740_ZAP_PENDING;
+        }
+#endif
         LogPrint("hw: PAS_SHUTDOWN(13) r0=%llx r1=%llx\n", r0, r1);
-        g_ZapLoaded = FALSE;
+        if (completed && r0 == 0 && r1 == 0) g_ZapState = A740_ZAP_OFF;
     }
 
     if (g_Gmu != NULL) {
@@ -3942,7 +4030,7 @@ VOID HwInit(VOID)
     g_HwReady = FALSE; g_HwWedged = FALSE; g_FaultCount = 0;
     g_SuspendCount = 0;
     RtlZeroMemory(&g_LastFaultInfo, sizeof(g_LastFaultInfo));
-    g_Cb0Active = FALSE; g_Cb2Active = FALSE; g_OobHeld = FALSE; g_ZapLoaded = FALSE;
+    g_Cb0Active = FALSE; g_Cb2Active = FALSE; g_OobHeld = FALSE;
     g_CpHalted = FALSE; g_Cb0SafeFree = TRUE;
     g_SplitPagetables = TRUE; g_KernVaBase = A740_TTBR1_BASE;
     g_ActiveTtbr0Pa = 0ULL; g_ActiveAsid = 0u;
