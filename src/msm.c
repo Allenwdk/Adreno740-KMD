@@ -13,6 +13,8 @@
 #define MAP_HASH_MASK      (MAP_HASH_BUCKETS - 1u)
 #define SUBMIT_STACK_CMDS  16u
 #define SUBMIT_STACK_BOS   24u
+#define SUBMIT_SLAB_BYTES  (12u * 1024u) /* 256 BOs plus up to 90 commands */
+#define SUBMIT_SLAB_SLOTS  2u
 
 typedef struct _A740_SYNC_PT {
     ULONGLONG Point;
@@ -52,6 +54,10 @@ typedef struct _A740_SUBMITQUEUE {
 
 static KMUTEX           g_BoLock;
 static KMUTEX           g_CrossRingSubmitLock;
+static KSPIN_LOCK       g_SubmitSlabLock;
+static UCHAR           *g_SubmitSlabs[SUBMIT_SLAB_SLOTS];
+static ULONG            g_SubmitSlabCount;
+static BOOLEAN          g_SubmitSlabsStopped;
 static KMUTEX           g_SyncLock;
 static KEVENT           g_SyncEvent;
 static A740_SYNCOBJ    *g_SyncObjs = NULL;
@@ -213,6 +219,7 @@ VOID MsmInit(VOID)
 {
     KeInitializeMutex(&g_BoLock, 0);
     KeInitializeMutex(&g_CrossRingSubmitLock, 0);
+    KeInitializeSpinLock(&g_SubmitSlabLock);
     KeInitializeMutex(&g_SyncLock, 0);
     KeInitializeEvent(&g_SyncEvent, NotificationEvent, FALSE);
     g_SyncObjs = (A740_SYNCOBJ *)ExAllocatePool2(POOL_FLAG_NON_PAGED,
@@ -1356,7 +1363,7 @@ static VOID MsmLogBoSummaryLocked(PCSTR Tag)
         if (b->Madv == MSM_MADV_DONTNEED) dnKb += kb;
         else willKb += kb;
         if (hasMaps) mappedKb += kb;
-        if (b->Refs > 1u) multiRefKb += kb;
+        if (b->Refs > 1) multiRefKb += kb;
         if (b->Size >= (16ULL * 1024ULL * 1024ULL)) {
             big16Cnt++;
             big16Kb += kb;
@@ -2475,6 +2482,107 @@ static NTSTATUS SyncobjHandleIoctl(ULONG Nr, PVOID Data, PVOID Owner)
     }
 }
 
+/* Only idle slabs belong to the cache. Allocate, clear and free outside the lock. */
+static UCHAR *SubmitSlabAcquire(SIZE_T Bytes, BOOLEAN *Cacheable)
+{
+    UCHAR *slab = NULL;
+    KIRQL irql;
+    *Cacheable = FALSE;
+    if (Bytes <= SUBMIT_SLAB_BYTES) {
+        KeAcquireSpinLock(&g_SubmitSlabLock, &irql);
+        if (g_SubmitSlabCount != 0u) {
+            slab = g_SubmitSlabs[--g_SubmitSlabCount];
+            g_SubmitSlabs[g_SubmitSlabCount] = NULL;
+        }
+        KeReleaseSpinLock(&g_SubmitSlabLock, irql);
+        if (slab != NULL) {
+            RtlZeroMemory(slab, Bytes);
+        } else {
+            slab = (UCHAR *)ExAllocatePool2(POOL_FLAG_NON_PAGED, SUBMIT_SLAB_BYTES, A740_POOL_TAG);
+        }
+        if (slab != NULL) {
+            *Cacheable = TRUE;
+            return slab;
+        }
+    }
+    return (UCHAR *)ExAllocatePool2(POOL_FLAG_NON_PAGED, Bytes, A740_POOL_TAG);
+}
+
+static VOID SubmitSlabRelease(UCHAR *Slab, BOOLEAN Cacheable)
+{
+    if (Cacheable) {
+        KIRQL irql;
+        KeAcquireSpinLock(&g_SubmitSlabLock, &irql);
+        if (!g_SubmitSlabsStopped && g_SubmitSlabCount < SUBMIT_SLAB_SLOTS) {
+            g_SubmitSlabs[g_SubmitSlabCount++] = Slab;
+            Slab = NULL;
+        }
+        KeReleaseSpinLock(&g_SubmitSlabLock, irql);
+    }
+    if (Slab != NULL) {
+        ExFreePoolWithTag(Slab, A740_POOL_TAG);
+    }
+}
+
+typedef struct _SUBMIT_DEPS {
+    ULONG Wait[A740_NR_RINGS];
+    ULONG Checked[A740_NR_RINGS];
+    BOOLEAN Shared;
+    BOOLEAN Pending;
+} SUBMIT_DEPS;
+
+static VOID SubmitCheckFence(SUBMIT_DEPS *Deps, ULONG Ring, ULONG Fence)
+{
+    if (Fence == 0u || Fence == Deps->Checked[Ring] || Fence == Deps->Wait[Ring]) {
+        return;
+    }
+    Deps->Checked[Ring] = Fence;
+    if (!HwIsFenceDonePublic(Fence)) {
+        Deps->Pending = TRUE;
+        if (Deps->Wait[Ring] == 0u || (LONG)(Fence - Deps->Wait[Ring]) > 0) {
+            Deps->Wait[Ring] = Fence;
+        }
+    }
+}
+
+/* One uninterrupted g_BoLock pass, after any lazy VMA mapping dropped the lock.
+ * Rebuild all observations on every retry, including previously idle peers. */
+static VOID SubmitCollectDepsLocked(SUBMIT_DEPS *Deps, A740_BO **Bos, ULONG Count,
+                                    A740_AS *SubmitAs, ULONG TargetRing)
+{
+    A740_AS *seen[8];
+    ULONG seenCount = 0u;
+    RtlZeroMemory(Deps, sizeof(*Deps));
+    for (ULONG i = 0u; i < Count; i++) {
+        A740_BO *bo = Bos[i];
+        if (bo->LastRing < A740_NR_RINGS && bo->LastRing != TargetRing) {
+            SubmitCheckFence(Deps, bo->LastRing, bo->LastFence);
+        }
+    }
+    Deps->Shared = Deps->Pending;
+    /* SET_IOVA and external swapchain BOs may be absent from the submit array. */
+    if (SubmitAs == NULL) return;
+    for (PLIST_ENTRY se = g_SharedBos.Flink; se != &g_SharedBos; se = se->Flink) {
+        A740_BO *bo = CONTAINING_RECORD(se, A740_BO, SharedLink);
+        if (BoFindVmaLocked(bo, SubmitAs) == NULL) continue;
+        Deps->Shared = TRUE;
+        for (PLIST_ENTRY ve = bo->Vmas.Flink; ve != &bo->Vmas; ve = ve->Flink) {
+            A740_AS *peer = CONTAINING_RECORD(ve, A740_BO_VMA, Link)->As;
+            ULONG j = 0u;
+            if (peer == NULL || peer == SubmitAs) continue;
+            while (j < seenCount && seen[j] != peer) j++;
+            if (j < seenCount) continue;
+            /* Overflow costs another check, never a skipped dependency. */
+            if (seenCount < RTL_NUMBER_OF(seen)) seen[seenCount++] = peer;
+            for (ULONG r = 0u; r < A740_NR_RINGS; r++) {
+                if (r != TargetRing) {
+                    SubmitCheckFence(Deps, r, HwAsLastRingFence(peer, r));
+                }
+            }
+        }
+    }
+}
+
 /* Fine-grained lock Submit(): copies user arrays outside g_BoLock, pins BO refs & resolves
  * per-process TTBR0 VMAs under g_BoLock, RELEASES g_BoLock BEFORE HwSubmitPrioEx()! */
 static NTSTATUS Submit(struct drm_msm_gem_submit *A, PVOID Owner)
@@ -2484,6 +2592,7 @@ static NTSTATUS Submit(struct drm_msm_gem_submit *A, PVOID Owner)
     struct drm_msm_gem_submit_syncobj inSyncs[64];
     struct drm_msm_gem_submit_syncobj outSyncs[64];
     UCHAR *submitSlab = NULL;
+    BOOLEAN cacheableSlab = FALSE;
     ULONGLONG ibStack[SUBMIT_STACK_CMDS];
     ULONG dwStack[SUBMIT_STACK_CMDS];
     BOOLEAN ibCtxRestoreStack[SUBMIT_STACK_CMDS];
@@ -2625,7 +2734,7 @@ static NTSTATUS Submit(struct drm_msm_gem_submit *A, PVOID Owner)
             st = STATUS_INVALID_PARAMETER;
             goto out;
         }
-        submitSlab = (UCHAR *)ExAllocatePool2(POOL_FLAG_NON_PAGED, totalSlab, A740_POOL_TAG);
+        submitSlab = SubmitSlabAcquire(totalSlab, &cacheableSlab);
         if (submitSlab == NULL) {
             st = STATUS_NO_MEMORY;
             goto out;
@@ -2654,8 +2763,7 @@ static NTSTATUS Submit(struct drm_msm_gem_submit *A, PVOID Owner)
 
     /* Phase 1 (under g_BoLock): validate handles, pin temporary BO refs, resolve per-AS VMAs */
     ULONG targetRing = 2u;
-    ULONG crossRingWaitFences[A740_NR_RINGS] = { 0 };
-    BOOLEAN hasSharedPeer = FALSE;
+    SUBMIT_DEPS deps;
     KeWaitForSingleObject(&g_BoLock, Executive, KernelMode, FALSE, NULL);
     if (snapshot.queueid >= 1u && snapshot.queueid <= A740_MAX_SUBMITQUEUES &&
         g_SubmitQueues[snapshot.queueid].Active) {
@@ -2681,49 +2789,14 @@ static NTSTATUS Submit(struct drm_msm_gem_submit *A, PVOID Owner)
         bo->Refs++;
         bo->SubmitPins++;
         pinnedBos[pinnedCount++] = bo;
-        if (bo->LastFence != 0u && bo->LastRing < A740_NR_RINGS &&
-            bo->LastRing != targetRing &&
-            !HwIsFenceDonePublic(bo->LastFence)) {
-            hasSharedPeer = TRUE;
-            if (crossRingWaitFences[bo->LastRing] == 0u ||
-                (LONG)(bo->LastFence - crossRingWaitFences[bo->LastRing]) > 0) {
-                crossRingWaitFences[bo->LastRing] = bo->LastFence;
-            }
-        }
         st = BoEnsureVmaLocked(bo, submitAs, &boIovas[i]);
         if (!NT_SUCCESS(st)) {
             break;
         }
         BoTrackAsid(bo, HwAsId(submitAs));
     }
-    /* Cross-ASID shared-BO dependency sync (covers Turnip SET_IOVA / external swapchain BOs
-     * shared between client Ring 2 and DWM Ring 0 that are not passed in snapshot.bos[]). */
-    if (NT_SUCCESS(st) && submitAs != NULL) {
-        for (PLIST_ENTRY se = g_SharedBos.Flink; se != &g_SharedBos; se = se->Flink) {
-            A740_BO *sbo = CONTAINING_RECORD(se, A740_BO, SharedLink);
-            if (BoFindVmaLocked(sbo, submitAs) == NULL) {
-                continue;
-            }
-            hasSharedPeer = TRUE;
-            for (PLIST_ENTRY ve = sbo->Vmas.Flink; ve != &sbo->Vmas; ve = ve->Flink) {
-                A740_BO_VMA *v = CONTAINING_RECORD(ve, A740_BO_VMA, Link);
-                if (v->As == NULL || v->As == submitAs) {
-                    continue;
-                }
-                for (ULONG r = 0u; r < A740_NR_RINGS; r++) {
-                    if (r == targetRing) continue;
-                    ULONG rf = HwAsLastRingFence(v->As, r);
-                    if (rf != 0u && !HwIsFenceDonePublic(rf)) {
-                        if (crossRingWaitFences[r] == 0u ||
-                            (LONG)(rf - crossRingWaitFences[r]) > 0) {
-                            crossRingWaitFences[r] = rf;
-                        }
-                    }
-                }
-            }
-        }
-    }
     if (NT_SUCCESS(st)) {
+        SubmitCollectDepsLocked(&deps, pinnedBos, pinnedCount, submitAs, targetRing);
         for (i = 0; i < snapshot.nr_cmds; i++) {
             if (cmds[i].submit_idx >= snapshot.nr_bos) {
                 st = STATUS_INVALID_PARAMETER;
@@ -2791,74 +2864,29 @@ static NTSTATUS Submit(struct drm_msm_gem_submit *A, PVOID Owner)
         g_LastSubmitOwner = NULL;
     }
 
-    /* Phase 1.5 (OUTSIDE g_BoLock & g_HwLock): mainline Linux drm_sched cross-ring BO dependency sync.
-     * Wait on any shared BO's in-flight fence from another hardware ring BEFORE submitting to
-     * targetRing, and serialize [peer-idle check -> HwSubmitPrioEx] under g_CrossRingSubmitLock
-     * for shared-BO participants so DWM Ring 0 and client Ring 2 can NEVER race past Phase 1
-     * simultaneously and preempt each other mid-frame (eliminates Phase 1 -> HwSubmitPrioEx TOCTOU). */
-    for (ULONG r = 0u; r < A740_NR_RINGS; r++) {
-        if (crossRingWaitFences[r] != 0u) {
-            static LONG s_XringSyncLogs = 0;
-            if (InterlockedIncrement(&s_XringSyncLogs) <= 12) {
-                LogPrint("msm: cross-ring sync targetRing=%u asid=%u waiting ring=%u fence=%u\n",
-                         targetRing, (ULONG)HwAsId(submitAs), r, crossRingWaitFences[r]);
+    /* Sleep outside both locks. Serialize the final idle check through ring submission. */
+    if (deps.Shared) {
+        for (ULONG attempt = 0u; ; attempt++) {
+            for (ULONG r = 0u; r < A740_NR_RINGS; r++) {
+                if (deps.Wait[r] != 0u &&
+                    !HwWaitFenceEx(deps.Wait[r], A740_CROSS_RING_SYNC_TIMEOUT_MS, FALSE)) {
+                    st = (HwWedged() || !HwReady()) ? STATUS_DEVICE_HARDWARE_ERROR : STATUS_IO_TIMEOUT;
+                    goto unpin;
+                }
             }
-            (void)HwWaitFenceEx(crossRingWaitFences[r], A740_CROSS_RING_SYNC_TIMEOUT_MS, FALSE);
-        }
-    }
-
-    if (hasSharedPeer && submitAs != NULL) {
-        for (ULONG attempt = 0u; attempt < 8u; attempt++) {
-            ULONG retryFences[A740_NR_RINGS] = { 0 };
-            BOOLEAN needWait = FALSE;
             KeWaitForSingleObject(&g_CrossRingSubmitLock, Executive, KernelMode, FALSE, NULL);
             KeWaitForSingleObject(&g_BoLock, Executive, KernelMode, FALSE, NULL);
-            for (i = 0; i < pinnedCount; i++) {
-                A740_BO *bo = pinnedBos[i];
-                if (bo->LastFence != 0u && bo->LastRing < A740_NR_RINGS &&
-                    bo->LastRing != targetRing &&
-                    !HwIsFenceDonePublic(bo->LastFence)) {
-                    needWait = TRUE;
-                    if (retryFences[bo->LastRing] == 0u ||
-                        (LONG)(bo->LastFence - retryFences[bo->LastRing]) > 0) {
-                        retryFences[bo->LastRing] = bo->LastFence;
-                    }
-                }
-            }
-            for (PLIST_ENTRY se = g_SharedBos.Flink; se != &g_SharedBos; se = se->Flink) {
-                A740_BO *sbo = CONTAINING_RECORD(se, A740_BO, SharedLink);
-                if (BoFindVmaLocked(sbo, submitAs) == NULL) {
-                    continue;
-                }
-                for (PLIST_ENTRY ve = sbo->Vmas.Flink; ve != &sbo->Vmas; ve = ve->Flink) {
-                    A740_BO_VMA *v = CONTAINING_RECORD(ve, A740_BO_VMA, Link);
-                    if (v->As == NULL || v->As == submitAs) {
-                        continue;
-                    }
-                    for (ULONG r = 0u; r < A740_NR_RINGS; r++) {
-                        if (r == targetRing) continue;
-                        ULONG rf = HwAsLastRingFence(v->As, r);
-                        if (rf != 0u && !HwIsFenceDonePublic(rf)) {
-                            needWait = TRUE;
-                            if (retryFences[r] == 0u || (LONG)(rf - retryFences[r]) > 0) {
-                                retryFences[r] = rf;
-                            }
-                        }
-                    }
-                }
-            }
+            SubmitCollectDepsLocked(&deps, pinnedBos, pinnedCount, submitAs, targetRing);
             KeReleaseMutex(&g_BoLock, FALSE);
-            if (!needWait || attempt == 7u) {
+            if (!deps.Pending) {
                 st = HwSubmitPrioEx(submitPrio, submitAs, ib, dw, ibCtxRestore, n_ib, &fence);
                 KeReleaseMutex(&g_CrossRingSubmitLock, FALSE);
                 break;
             }
-            /* Release g_CrossRingSubmitLock BEFORE sleeping on peer GPU fence (zero deadlock risk). */
             KeReleaseMutex(&g_CrossRingSubmitLock, FALSE);
-            for (ULONG r = 0u; r < A740_NR_RINGS; r++) {
-                if (retryFences[r] != 0u) {
-                    (void)HwWaitFenceEx(retryFences[r], A740_CROSS_RING_SYNC_TIMEOUT_MS, FALSE);
-                }
+            if (attempt == 7u) {
+                st = (HwWedged() || !HwReady()) ? STATUS_DEVICE_HARDWARE_ERROR : STATUS_DEVICE_BUSY;
+                goto unpin;
             }
         }
     } else {
@@ -2959,7 +2987,7 @@ unpin:
 
 out:
     if (submitSlab != NULL) {
-        ExFreePoolWithTag(submitSlab, A740_POOL_TAG);
+        SubmitSlabRelease(submitSlab, cacheableSlab);
     }
     if (!NT_SUCCESS(st)) {
         LogPrint("msm: GEM_SUBMIT failed %08x (cmds %u)\n", st, snapshot.nr_cmds);
@@ -3522,7 +3550,7 @@ NTSTATUS MsmEscape(struct topazgpu_escape *E, PVOID Owner)
         sq->id = slot;
         if (g_SubmitQueues[slot].Prio != 2u) {
             static ULONG s_PrioSqLogs = 0;
-            if (InterlockedIncrement((volatile LONG *)&s_PrioSqLogs) <= 12u) {
+            if ((ULONG)InterlockedIncrement((volatile LONG *)&s_PrioSqLogs) <= 12u) {
                 LogPrint("msm: SUBMITQUEUE_NEW id=%u prio=%u (req=%u)\n",
                          slot, g_SubmitQueues[slot].Prio, sq->prio);
             }
@@ -3699,6 +3727,10 @@ NTSTATUS MsmEscape(struct topazgpu_escape *E, PVOID Owner)
 
 VOID MsmEnsureStarted(VOID)
 {
+    KIRQL irql;
+    KeAcquireSpinLock(&g_SubmitSlabLock, &irql);
+    g_SubmitSlabsStopped = FALSE;
+    KeReleaseSpinLock(&g_SubmitSlabLock, irql);
     if (g_SyncObjs == NULL) {
         KeWaitForSingleObject(&g_SyncLock, Executive, KernelMode, FALSE, NULL);
         if (g_SyncObjs == NULL) {
@@ -3827,6 +3859,20 @@ static VOID MsmDmaBufCleanup(VOID)
 VOID MsmCleanup(VOID)
 {
     PLIST_ENTRY e, next;
+    UCHAR *slabs[SUBMIT_SLAB_SLOTS];
+    KIRQL slabIrql;
+
+    KeAcquireSpinLock(&g_SubmitSlabLock, &slabIrql);
+    g_SubmitSlabsStopped = TRUE;
+    RtlCopyMemory(slabs, g_SubmitSlabs, sizeof(slabs));
+    RtlZeroMemory(g_SubmitSlabs, sizeof(g_SubmitSlabs));
+    g_SubmitSlabCount = 0u;
+    KeReleaseSpinLock(&g_SubmitSlabLock, slabIrql);
+    for (ULONG i = 0u; i < SUBMIT_SLAB_SLOTS; i++) {
+        if (slabs[i] != NULL) {
+            ExFreePoolWithTag(slabs[i], A740_POOL_TAG);
+        }
+    }
 
     if (InterlockedExchange(&g_DwmComposeReady, 0) != 0) {
         KIRQL irql;

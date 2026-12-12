@@ -4718,31 +4718,6 @@ static BOOLEAN HwKeepaliveVote(BOOLEAN On)
     return FALSE;
 }
 
-/* Mainline Linux fenced_write() (a6xx_gpu.c:59-98): retries KGSL write when GMU IFPC
- * AHB fence reports WRITEDROPPED (mask BIT(0)) so CP_RB_WPTR is never silently dropped. */
-static BOOLEAN HwFencedWrite(ULONG RegDw, ULONG Val, ULONG Mask)
-{
-    KgslW32(RegDw, Val);
-    DmbSy();
-    if (g_Gmu == NULL) {
-        return TRUE;
-    }
-    for (ULONG attempt = 0; attempt < 2u; attempt++) {
-        for (ULONG i = 0; i < 100u; i++) {
-            ULONG st = GmuDwR32(0x23B13u);
-            if ((st & Mask) == 0u) {
-                return TRUE;
-            }
-            StallUs(10u);
-            KgslW32(RegDw, Val);
-            DmbSy();
-        }
-    }
-    LogPrint("hw: fenced_write(0x%x=0x%x) AHB fence timeout status=0x%x ctrl=0x%x\n",
-             RegDw, Val, GmuDwR32(0x23B13u), GmuDwR32(0x23B10u));
-    return FALSE;
-}
-
 BOOLEAN HwRecover(VOID)
 {
     BOOLEAN ok;

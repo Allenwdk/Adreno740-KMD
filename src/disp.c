@@ -140,10 +140,8 @@ static ULONG                    g_OrigLeftUnpack = DPU_SSPP_UNPACK_BGRA;
 static ULONG                    g_OrigRightUnpack = DPU_SSPP_UNPACK_BGRA;
 static ULONG                    g_CurLeftUnpack = DPU_SSPP_UNPACK_BGRA;
 static ULONG                    g_CurRightUnpack = DPU_SSPP_UNPACK_BGRA;
-static BOOLEAN                  g_OrigUnpackValid = FALSE;
 static ULONG                    g_OrigLm0Op = 0u;
 static ULONG                    g_OrigLm1Op = (1u << 31);
-static BOOLEAN                  g_OrigLmValid = FALSE;
 static ULONG                    g_ActiveCtlOff = DPU_CTL0_OFFSET;
 static ULONG                    g_ActiveFlushMask = DPU_FLUSH_DUAL_VIG;
 static BOOLEAN                  g_RightUsesSrcXy = FALSE;
@@ -244,7 +242,6 @@ static VOID DispDpFreeStaging(VOID);
 static BOOLEAN DispDpPipelineEnable(const A740_DP_TIMING *Timing);
 static VOID DispDpMakeMdpIo(A740_DP_HW_IO *io);
 static volatile LONG            g_MpoPlaneCount = 0;
-static volatile ULONGLONG       g_MpoPresentIds[4] = { 0, 0, 0, 0 };
 static volatile ULONG           g_MpoLayerIds[4] = { 0, 1, 2, 3 };
 static volatile LONG64          g_MpoPendingPresentId = 0;
 static volatile LONG64          g_MpoCommittedPresentId = 0;
@@ -1176,10 +1173,38 @@ static BOOLEAN DispHwSetDbv(USHORT Dbv)
         }
         MmUnmapIoSpace((PVOID)gcc, 0x60000u);
     }
+    /* Publish in hardware write order. A partial dual-chip write is unknown. */
+    InterlockedExchange(&g_AppliedDbv, ok ? (LONG)level : -1);
     KeReleaseMutex(&g_BacklightLock, FALSE);
     LogPrint("disp: sheng KTZ8866 backlight level=%u blEn=0x%02x ok=%u stA=0x%x stB=0x%x\n",
              level, (ULONG)blEn, ok ? 1u : 0u, stChip[0], stChip[1]);
     return ok;
+}
+
+static VOID DispApplyDbv(USHORT Dbv)
+{
+    if (KeGetCurrentIrql() == PASSIVE_LEVEL && DispHwSetDbv(Dbv)) {
+        return;
+    }
+    /* Defer elevated-IRQL writes or give a failed synchronous write one retry. */
+    if (g_BrightThread != NULL) {
+        KeSetEvent(&g_BrightKick, IO_NO_INCREMENT, FALSE);
+    }
+}
+
+static VOID DispRestoreDbv(BOOLEAN WasBlank)
+{
+    /* Blanking temporarily sets the target to zero. Keep an explicit zero on
+     * an already active panel, even when its applied level is unknown. */
+    if (!WasBlank && InterlockedCompareExchange(&g_TargetDbv, 0, 0) == 0) {
+        return;
+    }
+    LONG pct = InterlockedCompareExchange(&g_BrightnessPct, 0, 0);
+    if (pct < 0) pct = 0;
+    if (pct > 100) pct = 100;
+    USHORT dbv = g_PctToDbv[pct];
+    InterlockedExchange(&g_TargetDbv, (LONG)dbv);
+    DispApplyDbv(dbv);
 }
 
 static BOOLEAN ShengI2cReadReg(volatile UCHAR *Se, UCHAR Addr, UCHAR Reg, UCHAR *OutVal)
@@ -1321,9 +1346,7 @@ static VOID DispBrightThread(PVOID Ctx)
             if (!g_DispStarted || target < 0 || target == applied) {
                 break;
             }
-            if (DispHwSetDbv((USHORT)target)) {
-                InterlockedExchange(&g_AppliedDbv, target);
-            } else {
+            if (!DispHwSetDbv((USHORT)target)) {
                 break;
             }
         }
@@ -2205,7 +2228,6 @@ NTSTATUS DispStart(PDXGKRNL_INTERFACE Dxgk)
         g_DirectFlipCount = 0;
         g_LastDirectPa = 0;
         g_ZeroCopyHwVerified = FALSE;
-        g_OrigUnpackValid = FALSE;
         /* Auto-discover exact active DPU 9.0 SSPP pipes & CTL_n carrying ABL splash FB
          * (mainline dpu_9_0_sm8550.h, dpu_hw_ctl.c CTL_FETCH_PIPE_ACTIVE=0x0FC,
          * dpu_hw_sspp.c SRC_SIZE=0x00, SRC_XY=0x08, SRC0_ADDR=0x14, MULTIRECT=0x170) */
@@ -2261,10 +2283,8 @@ NTSTATUS DispStart(PDXGKRNL_INTERFACE Dxgk)
                 g_OrigRightUnpack = MmioR32(g_MdpVa, rightOff + DPU_SSPP_SRC_UNPACK_PATTERN);
                 g_CurLeftUnpack = g_OrigLeftUnpack;
                 g_CurRightUnpack = g_OrigRightUnpack;
-                g_OrigUnpackValid = TRUE;
                 g_OrigLm0Op = MmioR32(g_MdpVa, DPU9_MPO_LM0_OFF + DPU9_MPO_LM_OP_MODE);
                 g_OrigLm1Op = MmioR32(g_MdpVa, DPU9_MPO_LM1_OFF + DPU9_MPO_LM_OP_MODE);
-                g_OrigLmValid = TRUE;
                 g_ActiveCtlOff = ctlOff;
                 g_ActiveFlushMask = flushMask;
                 g_RightUsesSrcXy = rightUsesSrcXy;
@@ -5453,9 +5473,8 @@ NTSTATUS DispSetPowerState(ULONG Uid, DEVICE_POWER_STATE Ps)
             InterlockedExchange(&g_DisplayBlank, 1);
             InterlockedExchange(&g_FreezeInFb, 0);
             InterlockedExchange(&g_TargetDbv, 0);
+            DispApplyDbv(0u);
             if (KeGetCurrentIrql() == PASSIVE_LEVEL) {
-                (VOID)DispHwSetDbv(0u);
-                InterlockedExchange(&g_AppliedDbv, 0);
                 if (g_ScanLockInit && g_FbVa != NULL && g_FbBytes > 0u) {
                     KeWaitForSingleObject(&g_ScanLock, Executive, KernelMode, FALSE, NULL);
                     DispRevertToSplashFb();
@@ -5463,8 +5482,6 @@ NTSTATUS DispSetPowerState(ULONG Uid, DEVICE_POWER_STATE Ps)
                     g_ShadowDirty = TRUE;
                     KeReleaseMutex(&g_ScanLock, FALSE);
                 }
-            } else if (g_BrightThread != NULL) {
-                KeSetEvent(&g_BrightKick, IO_NO_INCREMENT, FALSE);
             }
             if (Uid == DISPLAY_ADAPTER_HW_ID) {
                 if (KeGetCurrentIrql() == PASSIVE_LEVEL && g_ScanLockInit &&
@@ -5479,22 +5496,16 @@ NTSTATUS DispSetPowerState(ULONG Uid, DEVICE_POWER_STATE Ps)
                  * In "Second screen only", Target 0 enters D3 while Target 1 needs live VSync + F0. */
                 DispEnterLowPower();
             }
-        } else {
-            LONG pct = InterlockedCompareExchange(&g_BrightnessPct, 0, 0);
-            if (pct < 0) pct = 0;
-            if (pct > 100) pct = 100;
-            USHORT dbv = g_PctToDbv[pct];
+        } else if (InterlockedCompareExchange(&g_Tgt0SrcId, 0, 0) < 0 &&
+                   InterlockedCompareExchange(&g_Tgt1SrcId, 0, 0) >= 0) {
+            /* Adapter D0 can resume DP while the internal panel is still absent. */
             DispExitLowPower();
-            InterlockedExchange(&g_DisplayBlank, 0);
-            InterlockedExchange(&g_TargetDbv, (LONG)dbv);
+        } else {
+            DispExitLowPower();
+            LONG wasBlank = InterlockedExchange(&g_DisplayBlank, 0);
             g_ShadowDirty = TRUE;
             DispKickScanout();
-            if (KeGetCurrentIrql() == PASSIVE_LEVEL) {
-                (VOID)DispHwSetDbv(dbv);
-                InterlockedExchange(&g_AppliedDbv, (LONG)dbv);
-            } else if (g_BrightThread != NULL) {
-                KeSetEvent(&g_BrightKick, IO_NO_INCREMENT, FALSE);
-            }
+            DispRestoreDbv((BOOLEAN)(wasBlank != 0));
         }
     } else if (Uid == 1u) {
         if (Ps != PowerDeviceD0) {
@@ -5619,24 +5630,14 @@ NTSTATUS DispSetVisibility(const DXGKARG_SETVIDPNSOURCEVISIBILITY *A)
             g_ShadowDirty = TRUE;
         } else {
             DispExitLowPower();
-            InterlockedExchange(&g_DisplayBlank, 0);
+            LONG wasBlank = InterlockedExchange(&g_DisplayBlank, 0);
             g_ShadowDirty = TRUE;
             if (InterlockedCompareExchange(&g_FreezeInFb, 0, 0) == 0) {
                 DispKickScanout();
             }
-            if (InterlockedCompareExchange(&g_AppliedDbv, 0, 0) == 0 &&
+            if (InterlockedCompareExchange(&g_AppliedDbv, 0, 0) <= 0 &&
                 InterlockedCompareExchange(&g_Tgt0SrcId, 0, 0) >= 0) {
-                LONG pct = InterlockedCompareExchange(&g_BrightnessPct, 0, 0);
-                if (pct < 0) pct = 0;
-                if (pct > 100) pct = 100;
-                USHORT dbv = g_PctToDbv[pct];
-                InterlockedExchange(&g_TargetDbv, (LONG)dbv);
-                if (KeGetCurrentIrql() == PASSIVE_LEVEL) {
-                    (VOID)DispHwSetDbv(dbv);
-                    InterlockedExchange(&g_AppliedDbv, (LONG)dbv);
-                } else if (g_BrightThread != NULL) {
-                    KeSetEvent(&g_BrightKick, IO_NO_INCREMENT, FALSE);
-                }
+                DispRestoreDbv((BOOLEAN)(wasBlank != 0));
             }
             /* Re-publish panelOn=1 so NovatekTouch leaves Suppressed mode after transient vis=0->CommitVidPn->vis=1 switches. */
             DispPublishPanelState(FALSE);
@@ -6312,14 +6313,10 @@ NTSTATUS DispCommitVidPn(PDXGKRNL_INTERFACE Dxgk, const DXGKARG_COMMITVIDPN *A)
                     g_ShadowDirty = TRUE;
                     KeReleaseMutex(&g_ScanLock, FALSE);
                 }
-                if (DispHwSetDbv(0u)) {
-                    InterlockedExchange(&g_AppliedDbv, 0);
-                }
-                LogPrint("disp: CommitVidPn Target 0 OFF (hasTgt0=%u pwrOff=%u) -> FB blanked & backlight=0\n",
+                LogPrint("disp: CommitVidPn Target 0 OFF (hasTgt0=%u pwrOff=%u) -> FB blanked & target=0\n",
                          hasTgt0 ? 1u : 0u, A->Flags.PathPoweredOff);
-            } else if (g_BrightThread != NULL) {
-                KeSetEvent(&g_BrightKick, IO_NO_INCREMENT, FALSE);
             }
+            DispApplyDbv(0u);
         }
         /* Second-screen-only active-stylus guard: NT36532E in-cell TDDI disables active-pen LHB
          * uplink scanning in 144 Hz timing (B2=00, B3=00). While the internal backlight is off,
@@ -6335,22 +6332,12 @@ NTSTATUS DispCommitVidPn(PDXGKRNL_INTERFACE Dxgk, const DXGKARG_COMMITVIDPN *A)
             }
         }
     } else {
-        InterlockedExchange(&g_DisplayBlank, 0);
-        if (prevTgt0Src < 0 || InterlockedCompareExchange(&g_AppliedDbv, 0, 0) == 0) {
-            LONG pct = InterlockedCompareExchange(&g_BrightnessPct, 0, 0);
-            if (pct < 0) pct = 0;
-            if (pct > 100) pct = 100;
-            USHORT dbv = g_PctToDbv[pct];
-            InterlockedExchange(&g_TargetDbv, (LONG)dbv);
+        LONG wasBlank = InterlockedExchange(&g_DisplayBlank, 0);
+        LONG appliedDbv = InterlockedCompareExchange(&g_AppliedDbv, 0, 0);
+        /* Restart resets appliedDbv to -1 even if target 0 kept its source. */
+        if (prevTgt0Src < 0 || appliedDbv <= 0) {
             g_ShadowDirty = TRUE;
-            if (KeGetCurrentIrql() == PASSIVE_LEVEL) {
-                if (DispHwSetDbv(dbv)) {
-                    InterlockedExchange(&g_AppliedDbv, (LONG)dbv);
-                }
-                LogPrint("disp: CommitVidPn Target 0 ON -> restored backlight pct=%ld dbv=0x%03x\n", pct, dbv);
-            } else if (g_BrightThread != NULL) {
-                KeSetEvent(&g_BrightKick, IO_NO_INCREMENT, FALSE);
-            }
+            DispRestoreDbv((BOOLEAN)(wasBlank != 0 || prevTgt0Src < 0));
             DispKickScanout();
         }
     }
@@ -7466,8 +7453,8 @@ static NTSTATUS DispSetBrightness(PVOID Context, UCHAR Brightness)
     InterlockedExchange(&g_TargetDbv, (LONG)dbv);
     if (g_BrightThread != NULL) {
         KeSetEvent(&g_BrightKick, IO_NO_INCREMENT, FALSE);
-    } else if (DispHwSetDbv(dbv)) {
-        InterlockedExchange(&g_AppliedDbv, (LONG)dbv);
+    } else {
+        DispApplyDbv(dbv);
     }
     return STATUS_SUCCESS;
 }
