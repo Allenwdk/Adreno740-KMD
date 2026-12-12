@@ -7,28 +7,29 @@ static void test_dpu_latch_confirmation(void) {
     const uint32_t mask = 0x3u; /* VIG0 + VIG1 */
 
     /* Early software VSync before real VBlank: CTL_FLUSH still armed AND frame counter unchanged -> NOT latched */
-    assert(a740_dpu_is_flip_latched(mask, mask, 100u, 100u, 1) == 0);
+    assert(a740_dpu_is_flip_latched(mask, mask, 100u, 100u) == 0);
 
     /* Real VBlank occurred: CTL_FLUSH self-cleared by hardware -> LATCHED */
-    assert(a740_dpu_is_flip_latched(0u, mask, 100u, 100u, 1) == 1);
+    assert(a740_dpu_is_flip_latched(0u, mask, 100u, 100u) == 1);
 
     /* Unrelated plane bits still set in CTL_FLUSH, our layer bits cleared -> LATCHED */
-    assert(a740_dpu_is_flip_latched(0x1800u, mask, 101u, 100u, 1) == 1);
+    assert(a740_dpu_is_flip_latched(0x1800u, mask, 101u, 100u) == 1);
 
     /* SM8550 DPU9 PROG_FETCH deadline miss: INTF_1 frame counter incremented (100->101)
      * BUT our CTL_FLUSH bits (0x3) are STILL armed -> hardware is STILL scanning the old
      * front buffer for frame 101 -> MUST return 0 (NOT latched!) */
-    assert(a740_dpu_is_flip_latched(mask, mask, 101u, 100u, 1) == 0);
-    assert(a740_dpu_is_flip_latched(mask, mask, 101u, 100u, 2) == 0);
-    assert(a740_dpu_is_flip_latched(mask, mask, 101u, 100u, 3) == 0);
+    for (uint32_t frame = 101u; frame <= 103u; ++frame) {
+        assert(a740_dpu_is_flip_latched(mask, mask, frame, 100u) == 0);
+    }
 
     /* Without flush mask (active_flush_mask == 0), fall back to frame counter (including wraparound) */
-    assert(a740_dpu_is_flip_latched(0u, 0u, 100u, 100u, 1) == 0);
-    assert(a740_dpu_is_flip_latched(0u, 0u, 101u, 100u, 1) == 1);
-    assert(a740_dpu_is_flip_latched(0u, 0u, 0u, 0xFFFFFFFFu, 1) == 1);
+    assert(a740_dpu_is_flip_latched(0u, 0u, 100u, 100u) == 0);
+    assert(a740_dpu_is_flip_latched(0u, 0u, 101u, 100u) == 1);
+    assert(a740_dpu_is_flip_latched(0u, 0u, 0u, 0xFFFFFFFFu) == 1);
 
-    /* Safety timeout after 4 VSync ticks (~33ms at 120Hz, e.g. blanked display) -> LATCHED */
-    assert(a740_dpu_is_flip_latched(mask, mask, 100u, 100u, 4) == 1);
+    /* A powered-down display can return invalid register values. */
+    assert(!a740_dpu_is_flip_latched(UINT32_MAX, 0u, 101u, 100u));
+    assert(!a740_dpu_is_flip_latched(0u, mask, UINT32_MAX, 100u));
 
     printf("[PASS] test_dpu_latch_confirmation\n");
 }
@@ -69,7 +70,6 @@ typedef struct {
     int64_t  latched_id;
     int32_t  seq_gen;
     int32_t  flush_pending_seq;
-    int32_t  pending_ticks;
     uint32_t flush_frame_cnt;
     int      hw_check;
 } SimMpoState;
@@ -81,7 +81,6 @@ static void sim_commit(SimMpoState *s, int64_t id, uint32_t frame_cnt, int hw_ch
         if (seq == 0) seq = ++s->seq_gen;
         s->flush_frame_cnt = frame_cnt;
         s->hw_check = 1;
-        s->pending_ticks = 0;
         s->flush_pending_seq = seq;
     } else if (s->flush_pending_seq == 0) {
         s->latched_id = id;
@@ -91,14 +90,12 @@ static void sim_commit(SimMpoState *s, int64_t id, uint32_t frame_cnt, int hw_ch
 static int64_t sim_vsync(SimMpoState *s, uint32_t ctl_flush, uint32_t mask, uint32_t cur_frame) {
     int32_t seq = s->flush_pending_seq;
     if (seq != 0) {
-        int32_t ticks = ++s->pending_ticks;
         int latched = s->hw_check
-            ? a740_dpu_is_flip_latched(ctl_flush, mask, cur_frame, s->flush_frame_cnt, ticks)
+            ? a740_dpu_is_flip_latched(ctl_flush, mask, cur_frame, s->flush_frame_cnt)
             : 1;
         if (latched && s->flush_pending_seq == seq) {
             s->latched_id = s->committed_id;
             s->flush_pending_seq = 0;
-            s->pending_ticks = 0;
         }
     }
     return s->latched_id;
@@ -126,6 +123,12 @@ static void test_three_stage_flip_protocol(void) {
     sim_commit(&s, 2, 13u, 1);
     /* Early VSync before frame 14 -> MUST still report 1 so DWM doesn't overwrite frame 1! */
     assert(sim_vsync(&s, mask, mask, 13u) == 1);
+    /* During blanking, even four software ticks cannot retire a pending
+     * frame. Resume must wait for the matching hardware flush. */
+    for (unsigned tick = 0; tick < 4; ++tick) {
+        assert(sim_vsync(&s, mask, mask, 13u) == 1);
+        assert(s.flush_pending_seq != 0);
+    }
     /* Frame 14 VBlank -> now safely reports 2! */
     assert(sim_vsync(&s, 0u, mask, 14u) == 2);
 
