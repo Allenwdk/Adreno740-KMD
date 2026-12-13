@@ -71,73 +71,23 @@ static VOID LogWriteFileBytes(const UCHAR *Buf, ULONG Len)
     }
 }
 
-static KSTART_ROUTINE LogWriterThread;
-static VOID LogWriterThread(PVOID Ctx)
+static BOOLEAN LogIsAutoChkComplete(VOID)
 {
-    PUCHAR chunk;
-    PVOID waits[2];
-    LARGE_INTEGER timeout;
-    LARGE_INTEGER lastFlush, freq;
-    BOOLEAN dirty = FALSE;
+    UNICODE_STRING name;
+    OBJECT_ATTRIBUTES oa;
+    HANDLE hEvt = NULL;
 
-    UNREFERENCED_PARAMETER(Ctx);
-    chunk = (PUCHAR)ExAllocatePool2(POOL_FLAG_NON_PAGED, A740_LOG_CHUNK_BYTES, A740_POOL_TAG);
-    if (chunk == NULL) {
-        PsTerminateSystemThread(STATUS_NO_MEMORY);
-        return;
+    /* services.exe creates SC_AutoStartComplete only after smss.exe finishes
+     * BootExecute (autochk.exe). Checking for this event guarantees Adreno740.sys
+     * holds zero open handles on C: while autochk locks the volume to clear any
+     * NTFS dirty bit, while succeeding immediately on post-boot driver reloads. */
+    RtlInitUnicodeString(&name, L"\\BaseNamedObjects\\SC_AutoStartComplete");
+    InitializeObjectAttributes(&oa, &name, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, NULL, NULL);
+    if (NT_SUCCESS(ZwOpenEvent(&hEvt, SYNCHRONIZE, &oa))) {
+        ZwClose(hEvt);
+        return TRUE;
     }
-
-    waits[0] = &g_LogStopEvent;
-    waits[1] = &g_LogWakeEvent;
-    freq.QuadPart = 0;
-    lastFlush = KeQueryPerformanceCounter(&freq);
-
-    for (;;) {
-        ULONG got;
-        while ((got = LogRingDrainChunk(chunk, A740_LOG_CHUNK_BYTES)) > 0u) {
-            LogWriteFileBytes(chunk, got);
-            dirty = TRUE;
-        }
-
-        BOOLEAN explicitFlush = (InterlockedExchange(&g_LogFlushRequested, 0) != 0);
-        LARGE_INTEGER now = KeQueryPerformanceCounter(NULL);
-        BOOLEAN periodicFlush = (dirty && freq.QuadPart > 0 &&
-                                 (now.QuadPart - lastFlush.QuadPart) >= freq.QuadPart * 2LL);
-        if (g_File != NULL && (explicitFlush || periodicFlush)) {
-            IO_STATUS_BLOCK iosb;
-            (void)ZwFlushBuffersFile(g_File, &iosb);
-            lastFlush = now;
-            dirty = FALSE;
-        }
-        if (explicitFlush) {
-            KeSetEvent(&g_LogFlushEvent, 0, FALSE);
-        }
-
-        if (KeReadStateEvent(&g_LogStopEvent) != 0) {
-            break;
-        }
-
-        /* True 0 Hz idle wait when no buffered log writes need periodic flush */
-        timeout.QuadPart = -20000000LL; /* 2000 ms flush deadline only while dirty */
-        (void)KeWaitForMultipleObjects(2u, waits, WaitAny, Executive, KernelMode, FALSE,
-                                       dirty ? &timeout : NULL, NULL);
-    }
-
-    /* Final drain on driver unload */
-    for (;;) {
-        ULONG got = LogRingDrainChunk(chunk, A740_LOG_CHUNK_BYTES);
-        if (got == 0u) {
-            break;
-        }
-        LogWriteFileBytes(chunk, got);
-        dirty = TRUE;
-    }
-    if (g_File != NULL && dirty) {
-        IO_STATUS_BLOCK iosb;
-        (void)ZwFlushBuffersFile(g_File, &iosb);
-    }
-    ExFreePoolWithTag(chunk, A740_POOL_TAG);
-    PsTerminateSystemThread(STATUS_SUCCESS);
+    return FALSE;
 }
 
 static VOID LogRotatePrevious(VOID)
@@ -173,24 +123,15 @@ static VOID LogRotatePrevious(VOID)
     ZwClose(hOld);
 }
 
-VOID LogOpen(VOID)
+static BOOLEAN LogOpenFileDeferred(VOID)
 {
     UNICODE_STRING name;
     OBJECT_ATTRIBUTES oa;
     IO_STATUS_BLOCK iosb;
-    HANDLE th = NULL;
 
-    KeInitializeSpinLock(&g_RingLock);
-    KeInitializeEvent(&g_LogWakeEvent, SynchronizationEvent, FALSE);
-    KeInitializeEvent(&g_LogFlushEvent, SynchronizationEvent, FALSE);
-    KeInitializeEvent(&g_LogStopEvent, NotificationEvent, FALSE);
-    g_LogBytes = 0;
-    g_RingHead = 0;
-    g_RingTail = 0;
-    g_LogDropped = 0;
-    g_LogFlushRequested = 0;
-
-    g_RingBuf = (PUCHAR)ExAllocatePool2(POOL_FLAG_NON_PAGED, A740_LOG_RING_BYTES, A740_POOL_TAG);
+    if (g_File != NULL) {
+        return TRUE;
+    }
     LogRotatePrevious();
     RtlInitUnicodeString(&name, L"\\??\\C:\\Users\\Public\\adreno740.log");
     InitializeObjectAttributes(&oa, &name, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, NULL, NULL);
@@ -205,10 +146,135 @@ VOID LogOpen(VOID)
                                  FILE_SYNCHRONOUS_IO_NONALERT | FILE_NON_DIRECTORY_FILE | FILE_WRITE_THROUGH,
                                  NULL, 0))) {
         g_File = NULL;
+        return FALSE;
+    }
+    return TRUE;
+}
+
+static KSTART_ROUTINE LogWriterThread;
+static VOID LogWriterThread(PVOID Ctx)
+{
+    PUCHAR chunk;
+    PVOID waits[2];
+    LARGE_INTEGER timeout;
+    LARGE_INTEGER startTime, lastFlush, lastOpenAttempt, freq;
+    BOOLEAN dirty = FALSE;
+    ULONG openAttempts = 0;
+
+    UNREFERENCED_PARAMETER(Ctx);
+    chunk = (PUCHAR)ExAllocatePool2(POOL_FLAG_NON_PAGED, A740_LOG_CHUNK_BYTES, A740_POOL_TAG);
+    if (chunk == NULL) {
+        PsTerminateSystemThread(STATUS_NO_MEMORY);
+        return;
     }
 
+    waits[0] = &g_LogStopEvent;
+    waits[1] = &g_LogWakeEvent;
+    freq.QuadPart = 0;
+    startTime = KeQueryPerformanceCounter(&freq);
+    lastFlush = startTime;
+    lastOpenAttempt.QuadPart = 0;
+
+    for (;;) {
+        LARGE_INTEGER now = KeQueryPerformanceCounter(NULL);
+        BOOLEAN explicitFlush;
+
+        if (g_File == NULL && openAttempts < 10u) {
+            BOOLEAN bootReady = LogIsAutoChkComplete();
+            BOOLEAN failsafe = (freq.QuadPart > 0 &&
+                                (now.QuadPart - startTime.QuadPart) >= freq.QuadPart * 180LL);
+            BOOLEAN retryDue = (openAttempts == 0u) ||
+                               (freq.QuadPart > 0 &&
+                                (now.QuadPart - lastOpenAttempt.QuadPart) >= freq.QuadPart * 2LL);
+            if ((bootReady || failsafe) && retryDue) {
+                lastOpenAttempt = now;
+                openAttempts++;
+                if (LogOpenFileDeferred()) {
+                    lastFlush = now;
+                }
+            }
+        }
+
+        if (g_File != NULL) {
+            ULONG got;
+            while ((got = LogRingDrainChunk(chunk, A740_LOG_CHUNK_BYTES)) > 0u) {
+                LogWriteFileBytes(chunk, got);
+                dirty = TRUE;
+            }
+        }
+
+        explicitFlush = (InterlockedExchange(&g_LogFlushRequested, 0) != 0);
+        if (g_File != NULL) {
+            BOOLEAN periodicFlush = (dirty && freq.QuadPart > 0 &&
+                                     (now.QuadPart - lastFlush.QuadPart) >= freq.QuadPart * 2LL);
+            if (explicitFlush || periodicFlush) {
+                IO_STATUS_BLOCK iosb;
+                (void)ZwFlushBuffersFile(g_File, &iosb);
+                lastFlush = now;
+                dirty = FALSE;
+            }
+        }
+        if (explicitFlush) {
+            KeSetEvent(&g_LogFlushEvent, 0, FALSE);
+        }
+
+        if (KeReadStateEvent(&g_LogStopEvent) != 0) {
+            break;
+        }
+
+        if (g_File == NULL && openAttempts < 10u) {
+            /* Poll lightly while waiting for smss/autochk to finish and services.exe
+             * to create SC_AutoStartComplete, keeping early logs buffered in g_RingBuf. */
+            timeout.QuadPart = -2500000LL; /* 250 ms */
+            (void)KeWaitForSingleObject(&g_LogStopEvent, Executive, KernelMode, FALSE, &timeout);
+        } else {
+            /* True 0 Hz idle wait when no buffered log writes need periodic flush */
+            timeout.QuadPart = -20000000LL; /* 2000 ms flush deadline only while dirty */
+            (void)KeWaitForMultipleObjects(2u, waits, WaitAny, Executive, KernelMode, FALSE,
+                                           dirty ? &timeout : NULL, NULL);
+        }
+    }
+
+    /* Final drain on driver unload (only if the file was already opened; never touch C:
+     * if unloading during early boot before autochk completed). */
+    if (g_File != NULL) {
+        for (;;) {
+            ULONG got = LogRingDrainChunk(chunk, A740_LOG_CHUNK_BYTES);
+            if (got == 0u) {
+                break;
+            }
+            LogWriteFileBytes(chunk, got);
+            dirty = TRUE;
+        }
+        if (dirty) {
+            IO_STATUS_BLOCK iosb;
+            (void)ZwFlushBuffersFile(g_File, &iosb);
+        }
+    }
+    ExFreePoolWithTag(chunk, A740_POOL_TAG);
+    PsTerminateSystemThread(STATUS_SUCCESS);
+}
+
+VOID LogOpen(VOID)
+{
+    HANDLE th = NULL;
+
+    KeInitializeSpinLock(&g_RingLock);
+    KeInitializeEvent(&g_LogWakeEvent, SynchronizationEvent, FALSE);
+    KeInitializeEvent(&g_LogFlushEvent, SynchronizationEvent, FALSE);
+    KeInitializeEvent(&g_LogStopEvent, NotificationEvent, FALSE);
+    g_File = NULL;
+    g_LogBytes = 0;
+    g_RingHead = 0;
+    g_RingTail = 0;
+    g_LogDropped = 0;
+    g_LogFlushRequested = 0;
+
+    /* Allocate the 256 KiB ring buffer now, but defer opening C:\Users\Public\adreno740.log
+     * to LogWriterThread after autochk.exe completes so we never block FSCTL_LOCK_VOLUME. */
+    g_RingBuf = (PUCHAR)ExAllocatePool2(POOL_FLAG_NON_PAGED, A740_LOG_RING_BYTES, A740_POOL_TAG);
     g_LogInit = TRUE;
-    if (g_RingBuf != NULL && g_File != NULL) {
+    if (g_RingBuf != NULL) {
         if (NT_SUCCESS(PsCreateSystemThread(&th, THREAD_ALL_ACCESS, NULL, NULL, NULL, LogWriterThread, NULL))) {
             (void)ObReferenceObjectByHandle(th, THREAD_ALL_ACCESS, *PsThreadType, KernelMode, (PVOID *)&g_LogThread, NULL);
             ZwClose(th);

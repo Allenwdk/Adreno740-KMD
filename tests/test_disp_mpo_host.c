@@ -12,6 +12,7 @@
 #include <string.h>
 
 #include "../src/disp_mpo.h"
+#include "../src/disp_rotate.h"
 
 static int g_Fail = 0;
 
@@ -441,8 +442,69 @@ static void test_per_pipe_partial_geometry_update(void)
     CHECK((a740_mpo_compute_write_flush_mask(&plan3, &plan2) & DPU9_MPO_FLUSH_DMA0) == 0U);
 }
 
+static void test_scaled_desktop(void)
+{
+    A740_MPO_FRAME_PLAN plan;
+    MOCK_MDP mdp = {0};
+    A740_MPO_HW_IO io = { &mdp, mock_rd32, mock_wr32 };
+    for (uint32_t rot = 1; rot <= 4; ++rot) {
+        A740_MPO_PLANE_IN p = make_rgb_plane(0, A740_MPO_FMT_X8R8G8B8, 0,
+                                              0, 0, 1920, 1080, 0x40000000);
+        /* WDDM uses a pre-rotated primary. Verify the same mapping as the
+         * raw portrait/landscape cursor test, including nonzero clip origins. */
+        int swap = a740_rot_is_portrait(rot);
+        A740_VIEWPORT v = a740_viewport(swap ? 1080 : 1920, swap ? 1920 : 1080, 3048, 2032, rot);
+        A740_MPO_PLANE_IN independent = p;
+        independent.dst_r = 3048;
+        independent.dst_b = 2032;
+        a740_mpo_fit_primary(&independent, 3048, 2032);
+        CHECK(independent.dst_l == 0 && independent.dst_t == 158 &&
+              independent.dst_r == 3048 && independent.dst_b == 1872);
+        CHECK(a740_mpo_plan_frame(&independent, 1, 3048, 2032, 1, 0, 0, 1, &plan, NULL));
+        CHECK(plan.pipes[0].out_y == 158 && plan.pipes[1].out_h == 1714);
+        A740_MPO_PLANE_IN clip = p;
+        clip.has_clip_rect = 1;
+        clip.clip_l = 480; clip.clip_t = 540; clip.clip_r = 1920; clip.clip_b = 1080;
+        CHECK(a740_mpo_map_to_panel(&clip, 1920, 1080, 3048, 2032));
+        CHECK(clip.clip_l == 762 && clip.clip_t == 1015 && clip.clip_b == 1872);
+        CHECK(a740_mpo_map_to_panel(&p, 1920, 1080, 3048, 2032));
+        CHECK(a740_mpo_plan_frame(&p, 1, 3048, 2032, 1, 0, 0, 1, &plan, NULL));
+        CHECK(plan.pipe_count == 2 && (plan.ctl_layer[0] & DPU9_MPO_CTL_BORDER_OUT));
+        memset(&mdp, 0, sizeof(mdp));
+        a740_mpo_commit_plan(&io, &plan, NULL, 0, 1u << 31, NULL);
+        for (uint32_t j = 0; j < 2; ++j) {
+            A740_MPO_HW_PIPE *pipe = &plan.pipes[j];
+            uint32_t lm = j ? DPU9_MPO_LM1_OFF : DPU9_MPO_LM0_OFF;
+            uint32_t val;
+            CHECK(pipe->src_x == j * 960 && pipe->src_w == 960 && pipe->src_h == 1080);
+            CHECK(pipe->out_x == j * 1524 && pipe->out_y == v.y);
+            CHECK(pipe->out_w * 2 == v.w && pipe->out_h == v.h);
+            CHECK(pipe->phase_step_yh == (960ULL << 21) / 1524);
+            CHECK(pipe->phase_step_yv == (1080ULL << 21) / 1714);
+            CHECK(mock_find_last(&mdp, lm + DPU9_MPO_LM_BORDER_COLOR_0, &val) && !val);
+            CHECK(mock_find_last(&mdp, lm + DPU9_MPO_LM_BORDER_COLOR_1, &val) && !val);
+            CHECK(mock_rd32(&mdp, pipe->sspp_off + DPU9_MPO_SSPP_OUT_XY) == ((158u << 16) | (j * 1524)));
+            CHECK(mock_rd32(&mdp, pipe->sspp_off + DPU9_MPO_VIG_QSEED_BASE +
+                            DPU9_MPO_QSEED_DST_SIZE) == ((1714u << 16) | 1524));
+        }
+    }
+    const int modes[][2] = {{3048, 2032}, {2560, 1706}, {1920, 1280}};
+    for (unsigned i = 0; i < 3; ++i) {
+        A740_MPO_PLANE_IN full = make_rgb_plane(0, A740_MPO_FMT_X8R8G8B8, 0,
+                                                 0, 0, modes[i][0], modes[i][1], 0x40000000);
+        CHECK(a740_mpo_map_to_panel(&full, full.surf_w, full.surf_h, 3048, 2032));
+        CHECK(a740_mpo_plan_frame(&full, 1, 3048, 2032, 1, 0, 0, 1, &plan, NULL));
+        CHECK(plan.pipes[0].out_y == 0 && plan.pipes[0].out_h == 2032);
+        CHECK(plan.pipes[1].out_x == 1524 && plan.pipes[1].out_w == 1524);
+    }
+    A740_MPO_PLANE_IN p = make_rgb_plane(0, A740_MPO_FMT_X8R8G8B8, 0, 0, 0, 1919, 1080, 0x40000000);
+    p.dst_r = 3048;
+    CHECK(!a740_mpo_plan_frame(&p, 1, 3048, 2032, 1, 0, 0, 1, &plan, NULL));
+}
+
 int main(void)
 {
+    test_scaled_desktop();
     test_single_plane_fullscreen();
     test_two_plane_alpha_and_iflip();
     test_four_planes_all_pairs();

@@ -10,6 +10,46 @@
 
 #include <stdint.h>
 
+/* Actual DMA ownership is independent of WDDM PresentId acknowledgements.
+ * Zero denotes the fixed splash/staging buffer. Never promote on a synthetic
+ * VSync timeout, only on observation of the corresponding cleared flush. */
+typedef struct {
+    uint64_t active, pending, superseded;
+    uint32_t mask;
+} A740_SCAN_SLOT;
+
+static inline void a740_scan_latch(A740_SCAN_SLOT *s, uint32_t flush)
+{
+    if (s->mask && !(flush & s->mask)) {
+        s->active = s->pending;
+        s->pending = s->superseded = 0;
+        s->mask = 0;
+    }
+}
+
+static inline void a740_scan_arm(A740_SCAN_SLOT *s, uint64_t id,
+                                 uint32_t before, uint32_t written)
+{
+    a740_scan_latch(s, before);
+    if (written) {
+        /* The previous flush can latch between the read and the new
+         * register write. Keep its BO until the replacement latches.
+         * Multiple ambiguous overwrites require a conservative snapshot. */
+        if (s->mask && s->pending && s->pending != id && s->pending != s->active) {
+            if (!s->superseded) s->superseded = s->pending;
+            else if (s->superseded != s->pending) s->superseded = ~(uint64_t)0;
+        }
+        s->pending = id;
+        s->mask |= written;
+    }
+}
+
+static inline int a740_scan_owns(const A740_SCAN_SLOT *s, uint64_t id)
+{
+    return id && (s->active == id || s->pending == id ||
+                  s->superseded == id || s->superseded == ~(uint64_t)0);
+}
+
 /*
  * Determine whether a DPU9 flip programmed via DPU_CTL_FLUSH has been latched
  * by hardware onto the active panel scanout (so the previous front buffer is

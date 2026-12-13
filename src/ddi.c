@@ -1419,19 +1419,20 @@ static NTSTATUS APIENTRY TgPresent(const HANDLE hContext, DXGKARG_PRESENT *A)
          * mid-frame before the client finishes drawing (e.g. missing top/bottom UI bars).
          * Wait on the source BO's in-flight producer GPU fence before releasing the buffer
          * to dxgkrnl/DWM; never block DWM's own direct Flip path. */
-        if (A->Flags.RedirectedFlip && src != NULL && src->hDeviceSpecificAllocation != NULL &&
-            KeGetCurrentIrql() == PASSIVE_LEVEL) {
+        if (A->Flags.RedirectedFlip && src != NULL && src->hDeviceSpecificAllocation != NULL) {
             A740_ALLOCATION *srcAl = (A740_ALLOCATION *)src->hDeviceSpecificAllocation;
             if (srcAl->Bo != NULL) {
-                ULONG waitFence = MsmBoMaxInFlightFence(srcAl->Bo);
+                ULONG waitFence = KeGetCurrentIrql() == PASSIVE_LEVEL ? MsmPresentFence(srcAl) : 0u;
                 if (waitFence != 0u && !HwIsFenceDonePublic(waitFence)) {
                     static ULONG s_RedirWaitLogs = 0u;
-                    (void)HwWaitFenceEx(waitFence, 100u, FALSE);
+                    if (!HwWaitFenceEx(waitFence, 100u, FALSE))
+                        return HwWedged() ? STATUS_DEVICE_HARDWARE_ERROR : STATUS_IO_TIMEOUT;
                     if (++s_RedirWaitLogs <= 8u) {
                         LogPrint("ddi: RedirectedFlip synced producer fence=%u bo=%u (%ux%u)\n",
                                  waitFence, srcAl->Bo->Handle, srcAl->Desc.width, srcAl->Desc.height);
                     }
                 }
+                MsmMarkRedirected(srcAl->Bo);
             }
         }
         return STATUS_SUCCESS;
@@ -1481,7 +1482,7 @@ static NTSTATUS APIENTRY TgPresent(const HANDLE hContext, DXGKARG_PRESENT *A)
          * GPU frame never blocks EngThread (DWM Node 0 / Paging Node 1 / 3D-VA Node 2). */
         if (c->Op == A740_CMD_BLT && c->Src->Bo != NULL &&
             KeGetCurrentIrql() == PASSIVE_LEVEL) {
-            ULONG waitFence = MsmBoMaxInFlightFence(c->Src->Bo);
+            ULONG waitFence = MsmPresentFence(c->Src);
             if (waitFence != 0u && !HwIsFenceDonePublic(waitFence)) {
                 (void)HwWaitFenceEx(waitFence, 250u, FALSE);
             }
@@ -2498,7 +2499,7 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
     NTSTATUS st;
 
     LogOpen();
-    LogPrint("==== Adreno 740 WDDM 2.7 KMD v2.13.4-v278 (Syncobj FIFO Fence + Contiguous Timeline + Mainline a7xx_submit) ====\n");
+    LogPrint("==== Adreno 740 WDDM 2.7 KMD v2.18.11.0 ====\n");
     LogFlush();
     MsmInit();
 

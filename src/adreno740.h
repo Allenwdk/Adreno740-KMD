@@ -116,13 +116,18 @@ typedef struct _A740_BO {
     BOOLEAN    Contiguous;
     BOOLEAN    ScatteredWc; /* Scattered 4KB MmWriteCombined pages (zero <4GB contig pressure!) */
     BOOLEAN    IsCompositorBo; /* Allocated by DWM / critical compositor process */
-    ULONG      PresentedDwmSubmitSeq; /* g_DwmSubmitSeq when client rotated this swapchain BO out */
+    ULONGLONG  ScanId; /* unique across GEM handle and pool address reuse */
+    ULONG      ConsumerFence;
+    volatile LONG PresentedDwmSubmitSeq;
+    volatile LONG DisplaySeen; /* Only objects dispatched to a target need a display snapshot. */
+    volatile LONG LastWriteFence;
+    volatile LONG UntrackedAccess;
     ULONG      MdssIova;    /* Cached 32-bit MDSS SMMU Stage-1 IOVA (0x40000000..0x7FFFFFFF), 0 if unmapped */
     USHORT     OwnerAsid;
     volatile LONG ActiveAsids[A740_BO_MAX_ACTIVE_ASIDS]; /* Lock-free per-device ASIDs (incl. VM_BIND / SET_IOVA) for DIRQL fence sync */
     ULONG      LastFence;
     ULONG      LastRing;   /* Ring (0..3) that stamped LastFence, or 0xFFFFFFFFu if none */
-    ULONG      SubmitPins; /* Count of in-flight Submit() calls between Phase 1 and Phase 3 */
+    volatile ULONG SubmitPins; /* Count of in-flight Submit() calls between Phase 1 and Phase 3 */
     LIST_ENTRY Maps;
     LIST_ENTRY Vmas;
     LIST_ENTRY Owners;     /* Per-BO BO_OWN list (O(1) GEM_CLOSE / GEM_OPEN ownership checks) */
@@ -254,13 +259,14 @@ ULONGLONG HwTimestamp(VOID);
 ULONG     HwCompletedFence(VOID);
 BOOLEAN   HwIsFenceDonePublic(ULONG Fence);
 ULONG     HwLastSubmittedFence(VOID);
+ULONG     HwQueueTag(ULONG Prio);
 ULONG     HwRingLastSubmittedFence(ULONG Ring);
 BOOLEAN   HwWaitFenceEx(ULONG Fence, ULONG TimeoutMs, BOOLEAN WedgeOnTimeout);
 BOOLEAN   HwWaitFence(ULONG Fence, ULONG TimeoutMs);
 NTSTATUS  HwSubmit(const ULONGLONG *IbIova, const ULONG *IbDwords, ULONG Count, PULONG Fence);
 NTSTATUS  HwSubmitPrio(ULONG Prio, const ULONGLONG *IbIova, const ULONG *IbDwords, ULONG Count, PULONG Fence);
 NTSTATUS  HwSubmitPrioEx(ULONG Prio, A740_AS *As, const ULONGLONG *IbIova, const ULONG *IbDwords,
-                         const BOOLEAN *IbIsCtxRestore, ULONG Count, PULONG Fence);
+                         const BOOLEAN *IbIsCtxRestore, ULONG Count, PULONG Fence, ULONG QueueTag);
 VOID      HwTriggerPreempt(ULONG TargetRing);
 NTSTATUS  HwSetPowerFState(UINT FState);
 UINT      HwCurrentFState(VOID);
@@ -341,8 +347,8 @@ VOID     MsmRemapAllBos(VOID);
 A740_BO *MsmBoAcquire(ULONG Name);
 VOID     MsmBoRelease(A740_BO *Bo);
 PVOID    MsmBoMapKernelVa(A740_BO *Bo);
-ULONG    MsmBoMaxInFlightFence(A740_BO *Bo);
-ULONG    MsmBoLastFenceFast(A740_BO *Bo);
+ULONG    MsmPresentFence(A740_ALLOCATION *Al);
+VOID     MsmMarkRedirected(A740_BO *Bo);
 SIZE_T   MsmShrinkPurge(SIZE_T TargetBytes);
 VOID     MsmNotifyShrinkWake(VOID);
 BOOLEAN  DispIsLowPower(VOID);
@@ -371,6 +377,7 @@ NTSTATUS DispStart(PDXGKRNL_INTERFACE Dxgk);
 VOID     DispStop(VOID);
 VOID     DispGetPostInfo(DXGK_DISPLAY_INFORMATION *Info);
 VOID     DispAllocDestroyed(A740_ALLOCATION *Al);
+BOOLEAN  DispScanoutBusy(const A740_BO *Bo);
 VOID     DispWaitBoNotScanning(A740_BO *Bo, ULONG TimeoutMs, BOOLEAN AllowNoFlipSkip);
 BOOLEAN  DispIsOwnerAsidScanning(USHORT OwnerAsid);
 VOID     DispScanoutLock(VOID);

@@ -166,6 +166,7 @@ static BOOLEAN g_ZapLoaded = FALSE;
 static BOOLEAN g_CpHalted = FALSE;
 static BOOLEAN g_Cb0SafeFree = TRUE;
 static BOOLEAN g_SplitPagetables = TRUE;
+static volatile LONG g_QueueGeneration;
 static ULONG g_ActiveRings = 1u; /* 4 when split TTBR1 + preempt records active, else 1 */
 static BOOLEAN g_PreemptSelfTestFailed = FALSE;
 static ULONGLONG g_KernVaBase = A740_TTBR1_BASE;
@@ -183,11 +184,9 @@ static ULONG g_RingCtxSeqno[A740_NR_RINGS];
 static ULONG g_RingLastPreemptGen[A740_NR_RINGS];
 #define A740_FENCE_RING_SLOTS 4096u
 #define A740_FENCE_RING_MASK  (A740_FENCE_RING_SLOTS - 1u)
-typedef struct _A740_FENCE_RING_ENTRY {
-    volatile ULONG Fence;
-    volatile UCHAR Ring;
-} A740_FENCE_RING_ENTRY;
-static A740_FENCE_RING_ENTRY g_FenceRingTab[A740_FENCE_RING_SLOTS]; /* Tagged global fence -> ring index (0..3) */
+/* Publish the tag and ring atomically. A concurrent slot reuse must
+ * never pair an old fence with a new ring's completion counter. */
+static LONG64 g_FenceRingTab[A740_FENCE_RING_SLOTS];
 static volatile ULONG g_CurRing = 0u;
 static volatile ULONG g_NextRing = 0u;
 static volatile ULONG g_CurRingEntryRptr = 0u;
@@ -2084,6 +2083,7 @@ static BOOLEAN ProgramA740AndStartCpLocked(PUCHAR fwBuf)
         g_MemptrsVa[MEMPTRS_RING(r) + MEMPTRS_OFF_TTBR0_LO + 1u] = (ULONG)(initDefTtbr0 >> 32);
         g_MemptrsVa[MEMPTRS_RING(r) + MEMPTRS_OFF_TTBR0_LO + 2u] = 0u;
     }
+    InterlockedIncrement(&g_QueueGeneration);
     RtlZeroMemory(g_FenceRingTab, sizeof(g_FenceRingTab));
     g_CurRing = 0u;
     g_NextRing = 0u;
@@ -4060,11 +4060,11 @@ static BOOLEAN HwIsFenceDone(ULONG Fence)
         if (activeRings <= 1u) {
             done = ((LONG)(memptrs[MEMPTRS_RING(0u) + MEMPTRS_OFF_FENCE_BR] - Fence) >= 0);
         } else {
-            /* Check exact owning ring only when tagged entry matches Fence (prevents 1024-wrap aliasing!) */
+            /* Fall back to the global completion floor on table wrap. */
             ULONG idx = Fence & A740_FENCE_RING_MASK;
-            ULONG tagFence = g_FenceRingTab[idx].Fence;
-            DmbSy();
-            ULONG r = g_FenceRingTab[idx].Ring;
+            ULONGLONG slot = (ULONGLONG)InterlockedCompareExchange64(&g_FenceRingTab[idx], 0, 0);
+            ULONG tagFence = (ULONG)(slot >> 32);
+            ULONG r = (ULONG)slot;
             if (tagFence == Fence && r < activeRings) {
                 done = ((LONG)(memptrs[MEMPTRS_RING(r) + MEMPTRS_OFF_FENCE_BR] - Fence) >= 0);
             } else {
@@ -4786,6 +4786,15 @@ ULONG HwCompletedFence(VOID)
 ULONG HwLastSubmittedFence(VOID)
 {
     return (ULONG)InterlockedCompareExchange(&g_LastSubmittedFence, 0, 0);
+}
+
+/* Low two bits identify the physical FIFO, even with preemption disabled.
+ * A ring reset invalidates outstanding FIFO ordering proofs. */
+ULONG HwQueueTag(ULONG Prio)
+{
+    ULONG gen = (ULONG)InterlockedCompareExchange(&g_QueueGeneration, 0, 0);
+    ULONG ring = g_ActiveRings > 1u ? A740SchedClampPrio(Prio) : 0u;
+    return (gen << 2) | ring;
 }
 
 ULONG HwRingLastSubmittedFence(ULONG Ring)
@@ -5618,7 +5627,7 @@ VOID HwTriggerPreempt(ULONG TargetRing)
 }
 
 NTSTATUS HwSubmitPrioEx(ULONG Prio, A740_AS *As, const ULONGLONG *IbIova, const ULONG *IbDwords,
-                        const BOOLEAN *IbIsCtxRestore, ULONG Count, PULONG Fence)
+                        const BOOLEAN *IbIsCtxRestore, ULONG Count, PULONG Fence, ULONG QueueTag)
 {
     ULONG ring = (g_ActiveRings > 1u) ? A740SchedClampPrio(Prio) : 0u;
     uint32_t smmuPkt[A740_SMMU_SWITCH_MAX_DWORDS];
@@ -5645,7 +5654,7 @@ NTSTATUS HwSubmitPrioEx(ULONG Prio, A740_AS *As, const ULONGLONG *IbIova, const 
     HwDcvsOnSubmitFast();
 
     KeWaitForSingleObject(&g_HwLock, Executive, KernelMode, FALSE, NULL);
-    if (!g_HwReady || g_HwWedged) {
+    if (!g_HwReady || g_HwWedged || (QueueTag && QueueTag != HwQueueTag(Prio))) {
         KeReleaseMutex(&g_HwLock, FALSE);
         return STATUS_DEVICE_HARDWARE_ERROR;
     }
@@ -5741,9 +5750,8 @@ NTSTATUS HwSubmitPrioEx(ULONG Prio, A740_AS *As, const ULONGLONG *IbIova, const 
     if (g_NextFence == 0) g_NextFence = 1;
     /* Publish tagged fence->ring mapping BEFORE stamping targetAs->LastSubmitFence so any
      * concurrent HwIsFenceDone() waiter resolves the exact ring without wrap aliasing. */
-    g_FenceRingTab[seq & A740_FENCE_RING_MASK].Ring = (UCHAR)ring;
-    DmbSy();
-    g_FenceRingTab[seq & A740_FENCE_RING_MASK].Fence = seq;
+    InterlockedExchange64(&g_FenceRingTab[seq & A740_FENCE_RING_MASK],
+                          (LONG64)(((ULONGLONG)seq << 32) | ring));
     if (targetAs != NULL) {
         targetAs->LastRingFence[ring] = seq;
         targetAs->LastSubmitFence = seq;
@@ -5909,12 +5917,12 @@ NTSTATUS HwSubmitPrioEx(ULONG Prio, A740_AS *As, const ULONGLONG *IbIova, const 
 
 NTSTATUS HwSubmitPrio(ULONG Prio, const ULONGLONG *IbIova, const ULONG *IbDwords, ULONG Count, PULONG Fence)
 {
-    return HwSubmitPrioEx(Prio, g_DefaultAs, IbIova, IbDwords, NULL, Count, Fence);
+    return HwSubmitPrioEx(Prio, g_DefaultAs, IbIova, IbDwords, NULL, Count, Fence, 0u);
 }
 
 NTSTATUS HwSubmit(const ULONGLONG *IbIova, const ULONG *IbDwords, ULONG Count, PULONG Fence)
 {
-    return HwSubmitPrioEx(2u, g_DefaultAs, IbIova, IbDwords, NULL, Count, Fence);
+    return HwSubmitPrioEx(2u, g_DefaultAs, IbIova, IbDwords, NULL, Count, Fence, 0u);
 }
 
 /* Fine-grained per-AS VA & SMMU page-table operations (take ONLY As->Lock, never g_HwLock!) */

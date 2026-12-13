@@ -4,6 +4,7 @@
 #include "adreno740.h"
 #include "adreno740_dmabuf.h"
 #include "msm_validate.h"
+#include "msm_present.h"
 
 #define MSM_VERSION_MINOR  12
 #define BO_MAX             65536u
@@ -16,15 +17,11 @@
 #define SUBMIT_SLAB_BYTES  (12u * 1024u) /* 256 BOs plus up to 90 commands */
 #define SUBMIT_SLAB_SLOTS  2u
 
-typedef struct _A740_SYNC_PT {
-    ULONGLONG Point;
-    ULONG     Fence; /* 0 = CPU-signaled immediately, >0 = GPU hardware fence */
-} A740_SYNC_PT;
-
 typedef struct _A740_SYNCOBJ {
     BOOLEAN      Active;
     PVOID        Owner;
     BOOLEAN      BinarySignaled;
+    ULONG        BinaryQueueTag;
     ULONG        BinaryFence;      /* 0 = none/CPU-signaled, >0 = GPU hardware fence */
     ULONGLONG    TimelineSignaled; /* Highest CPU-signaled or retired timeline point */
     ULONGLONG    TimelineSubmitted;/* Highest submitted timeline point */
@@ -69,6 +66,7 @@ static LIST_ENTRY       g_MapHash[MAP_HASH_BUCKETS];
 static A740_BO         *g_BoTable[BO_MAX];
 static A740_SUBMITQUEUE g_SubmitQueues[A740_MAX_SUBMITQUEUES + 1u];
 static ULONG            g_NextHandle = 1;
+static ULONGLONG        g_NextScanId; /* protected by g_BoLock */
 static ULONG            g_BoCount = 0;
 static ULONGLONG        g_BoBytes = 0;
 static ULONGLONG        g_BoPendingBytes = 0;
@@ -88,6 +86,7 @@ static volatile LONG    g_DwmComposeReady = 0;
 static volatile LONG    g_DwmSubmitSeq = 1;
 static volatile LONG    g_DwmLastFlipSubmitSeq = 1;
 static volatile LONG    g_DwmLastRing0Fence = 0;
+static volatile LONG64  g_DwmFlipSnapshot; /* high: submit sequence, low: fence at flip */
 static volatile LONGLONG g_DwmLastSubmitQpc = 0;
 static volatile LONGLONG g_DwmLastFlipQpc = 0;
 
@@ -117,6 +116,8 @@ VOID MsmNotifyCompositorFlip(VOID)
         return;
     }
     LONG subSeq = InterlockedCompareExchange(&g_DwmSubmitSeq, 0, 0);
+    ULONG fence = (ULONG)InterlockedCompareExchange(&g_DwmLastRing0Fence, 0, 0);
+    InterlockedExchange64(&g_DwmFlipSnapshot, (LONG64)(((ULONGLONG)(ULONG)subSeq << 32) | fence));
     InterlockedExchange(&g_DwmLastFlipSubmitSeq, subSeq);
     LARGE_INTEGER now = KeQueryPerformanceCounter(NULL);
     InterlockedExchange64(&g_DwmLastFlipQpc, now.QuadPart);
@@ -250,6 +251,7 @@ VOID MsmInit(VOID)
     InterlockedExchange(&g_DwmSubmitSeq, 1);
     InterlockedExchange(&g_DwmLastFlipSubmitSeq, 1);
     InterlockedExchange(&g_DwmLastRing0Fence, 0);
+    InterlockedExchange64(&g_DwmFlipSnapshot, 0);
     InterlockedExchange64(&g_DwmLastSubmitQpc, 0);
     InterlockedExchange64(&g_DwmLastFlipQpc, 0);
     InterlockedExchange(&g_DwmComposeReady, 1);
@@ -1654,6 +1656,7 @@ static NTSTATUS GemNew(struct drm_msm_gem_new *A, PVOID Owner)
         return STATUS_NO_MEMORY;
     }
     g_NextHandle = (h + 1 < BO_MAX) ? (h + 1) : 1;
+    bo->ScanId = ++g_NextScanId;
     g_BoTable[h] = bo;
     InsertTailList(&g_Bos, &bo->Link);
     g_BoCount++;
@@ -1724,6 +1727,7 @@ static NTSTATUS GemInfo(struct drm_msm_gem_info *A, PVOID Owner)
                     bo->Iova = 0ULL;
                     bo->PrimaryAs = NULL;
                 }
+                InterlockedExchange(&bo->LastWriteFence, 0);
                 bo->Softpinned = FALSE;
                 bo->Refs++;
                 KeReleaseMutex(&g_BoLock, FALSE);
@@ -1769,6 +1773,8 @@ static NTSTATUS GemInfo(struct drm_msm_gem_info *A, PVOID Owner)
                 break;
             }
         }
+        /* A remapped IOVA needs fresh explicit write evidence. */
+        if (v) InterlockedExchange(&bo->LastWriteFence, 0);
         BOOLEAN hadOld = (v != NULL);
         ULONGLONG old = hadOld ? v->Iova : 0ULL;
         SIZE_T sz = bo->Size;
@@ -2163,7 +2169,7 @@ static BOOLEAN SyncobjCheckPointLocked(A740_SYNCOBJ *S, ULONGLONG Point, ULONG F
     return FALSE;
 }
 
-static VOID SyncobjSignalPointLocked(A740_SYNCOBJ *S, ULONGLONG Point, ULONG Fence)
+static VOID SyncobjSignalPointLocked(A740_SYNCOBJ *S, ULONGLONG Point, ULONG Fence, ULONG QueueTag)
 {
     if (Point == 0ULL) {
         if (Fence == 0u || HwIsFenceDonePublic(Fence)) {
@@ -2171,6 +2177,7 @@ static VOID SyncobjSignalPointLocked(A740_SYNCOBJ *S, ULONGLONG Point, ULONG Fen
             S->BinarySignaled = TRUE;
         } else {
             S->BinaryFence = Fence;
+            S->BinaryQueueTag = QueueTag;
             S->BinarySignaled = FALSE;
         }
     } else {
@@ -2191,6 +2198,7 @@ static VOID SyncobjSignalPointLocked(A740_SYNCOBJ *S, ULONGLONG Point, ULONG Fen
             if (S->PtCount < SYNCOBJ_MAX_PTS) {
                 S->Pts[S->PtCount].Point = Point;
                 S->Pts[S->PtCount].Fence = storeFence;
+                S->Pts[S->PtCount].QueueTag = QueueTag;
                 S->PtCount++;
             } else {
                 /* Keep highest active fence in slot 0 so no in-flight GPU fence is ever dropped */
@@ -2202,6 +2210,7 @@ static VOID SyncobjSignalPointLocked(A740_SYNCOBJ *S, ULONGLONG Point, ULONG Fen
                     S->Pts[0].Point = Point;
                 }
                 S->Pts[0].Fence = keepF;
+                S->Pts[0].QueueTag = 0u; /* merged payload */
             }
         }
     }
@@ -2222,7 +2231,9 @@ static ULONG SyncobjTimeoutMs(__s64 AbsTimeoutNsec)
 }
 
 static NTSTATUS SyncobjWaitArray(const __u32 *Handles, const __u64 *Points, ULONG Count,
-                                 __s64 AbsTimeoutNsec, ULONG Flags, __u32 *OutFirst)
+                                 __s64 AbsTimeoutNsec, ULONG Flags, __u32 *OutFirst,
+                                 const struct drm_msm_gem_submit_syncobj *Inputs,
+                                 PVOID Owner, ULONG QueueTag)
 {
     if (g_SyncObjs == NULL) return STATUS_NO_MEMORY;
     if (Count == 0u) return STATUS_SUCCESS;
@@ -2235,6 +2246,9 @@ static NTSTATUS SyncobjWaitArray(const __u32 *Handles, const __u64 *Points, ULON
     ULONGLONG limitTicks = (freq.QuadPart > 0) ? ((ULONGLONG)maxMs * (ULONGLONG)freq.QuadPart) / 1000ULL : 0ULL;
 
     for (;;) {
+        if (Inputs && (HwWedged() || !HwReady())) return STATUS_DEVICE_HARDWARE_ERROR;
+        BOOLEAN fifo = (BOOLEAN)(Inputs && QueueTag && waitAll);
+        ULONG submitted = fifo ? HwRingLastSubmittedFence(QueueTag & 3u) : 0;
         ULONG readyCount = 0u;
         ULONG waitFence = 0u;
         BOOLEAN missingSubmit = FALSE;
@@ -2257,17 +2271,32 @@ static NTSTATUS SyncobjWaitArray(const __u32 *Handles, const __u64 *Points, ULON
             if (SyncobjCheckPointLocked(&g_SyncObjs[h], pt, Flags, &f)) {
                 readyCount++;
                 if (!hasFirst) { firstSig = i; hasFirst = TRUE; }
-            } else if (f != 0u) {
-                if (waitFence == 0u) waitFence = f;
             } else {
-                missingSubmit = TRUE;
+                A740_SYNCOBJ *obj = &g_SyncObjs[h];
+                if (!f) missingSubmit = TRUE;
+                else if (!waitFence) waitFence = f;
+                if (fifo && !MsmSubmitInputOrdered(&Inputs[i], Owner && obj->Owner == Owner,
+                        f, obj->BinaryQueueTag, obj->Pts, obj->PtCount, QueueTag, submitted)) {
+                    fifo = FALSE;
+                }
             }
         }
-        if ((waitAll && readyCount == Count) || (!waitAll && readyCount > 0u)) {
+        if (fifo || (waitAll && readyCount == Count) || (!waitAll && readyCount > 0u)) {
+            /* Consume binary payloads atomically with the all-input decision. */
+            if (Inputs) {
+                for (ULONG i = 0; i < Count; ++i) {
+                    if (!Inputs[i].point && (Inputs[i].flags & MSM_SUBMIT_SYNCOBJ_RESET)) {
+                        A740_SYNCOBJ *obj = &g_SyncObjs[Handles[i]];
+                        obj->BinarySignaled = FALSE;
+                        obj->BinaryFence = obj->BinaryQueueTag = 0u;
+                    }
+                }
+            }
             KeReleaseMutex(&g_SyncLock, FALSE);
             if (OutFirst) *OutFirst = firstSig;
             return STATUS_SUCCESS;
         }
+        QueueTag = 0u; /* Unresolved or mixed dependencies take the full CPU wait. */
         if (missingSubmit && !waitForSub && waitFence == 0u) {
             KeReleaseMutex(&g_SyncLock, FALSE);
             return STATUS_INVALID_PARAMETER;
@@ -2354,7 +2383,7 @@ static NTSTATUS SyncobjHandleIoctl(ULONG Nr, PVOID Data, PVOID Owner)
                 g_SyncObjs[h].TimelineSubmitted = 0ULL;
                 g_SyncObjs[h].PtCount = 0u;
             } else {
-                SyncobjSignalPointLocked(&g_SyncObjs[h], 0ULL, 0u);
+                SyncobjSignalPointLocked(&g_SyncObjs[h], 0ULL, 0u, 0u);
             }
         }
         if (Nr == TOPAZGPU_NR_SYNCOBJ_SIGNAL) KeSetEvent(&g_SyncEvent, IO_NO_INCREMENT, FALSE);
@@ -2382,7 +2411,7 @@ static NTSTATUS SyncobjHandleIoctl(ULONG Nr, PVOID Data, PVOID Owner)
                 KeReleaseMutex(&g_SyncLock, FALSE);
                 return STATUS_INVALID_HANDLE;
             }
-            SyncobjSignalPointLocked(&g_SyncObjs[h], points[i], 0u);
+            SyncobjSignalPointLocked(&g_SyncObjs[h], points[i], 0u, 0u);
         }
         KeSetEvent(&g_SyncEvent, IO_NO_INCREMENT, FALSE);
         KeReleaseMutex(&g_SyncLock, FALSE);
@@ -2439,7 +2468,7 @@ static NTSTATUS SyncobjHandleIoctl(ULONG Nr, PVOID Data, PVOID Owner)
         ULONG f = 0u;
         BOOLEAN sig = SyncobjCheckPointLocked(src, srcPt, 0u, &f);
         if (sig || f != 0u) {
-            SyncobjSignalPointLocked(dst, a->dst_point, sig ? 0u : f);
+            SyncobjSignalPointLocked(dst, a->dst_point, sig ? 0u : f, 0u);
         } else if (a->dst_point == 0ULL) {
             dst->BinarySignaled = FALSE;
             dst->BinaryFence = 0u;
@@ -2459,7 +2488,7 @@ static NTSTATUS SyncobjHandleIoctl(ULONG Nr, PVOID Data, PVOID Owner)
         } __except (EXCEPTION_EXECUTE_HANDLER) {
             return STATUS_ACCESS_VIOLATION;
         }
-        return SyncobjWaitArray(handles, NULL, a->count_handles, a->timeout_nsec, a->flags, &a->first_signaled);
+        return SyncobjWaitArray(handles, NULL, a->count_handles, a->timeout_nsec, a->flags, &a->first_signaled, NULL, NULL, 0u);
     }
     case TOPAZGPU_NR_SYNCOBJ_TIMELINE_WAIT: {
         struct drm_syncobj_timeline_wait *a = (struct drm_syncobj_timeline_wait *)Data;
@@ -2475,7 +2504,7 @@ static NTSTATUS SyncobjHandleIoctl(ULONG Nr, PVOID Data, PVOID Owner)
         } __except (EXCEPTION_EXECUTE_HANDLER) {
             return STATUS_ACCESS_VIOLATION;
         }
-        return SyncobjWaitArray(handles, points, a->count_handles, a->timeout_nsec, a->flags, &a->first_signaled);
+        return SyncobjWaitArray(handles, points, a->count_handles, a->timeout_nsec, a->flags, &a->first_signaled, NULL, NULL, 0u);
     }
     default:
         return STATUS_NOT_SUPPORTED;
@@ -2583,6 +2612,21 @@ static VOID SubmitCollectDepsLocked(SUBMIT_DEPS *Deps, A740_BO **Bos, ULONG Coun
     }
 }
 
+static NTSTATUS SubmitWaitInputs(const struct drm_msm_gem_submit_syncobj *Inputs,
+                                 ULONG Count, PVOID Owner, ULONG QueueTag)
+{
+    __u32 handles[64];
+    __u64 points[64];
+    for (ULONG i = 0; i < Count; ++i) {
+        handles[i] = Inputs[i].handle;
+        points[i] = Inputs[i].point;
+    }
+    NTSTATUS st = SyncobjWaitArray(handles, points, Count, 0x7FFFFFFFFFFFFFF0LL,
+        DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL | DRM_SYNCOBJ_WAIT_FLAGS_WAIT_FOR_SUBMIT,
+        NULL, Inputs, Owner, QueueTag);
+    return st == STATUS_TIMEOUT ? STATUS_IO_TIMEOUT : st;
+}
+
 /* Fine-grained lock Submit(): copies user arrays outside g_BoLock, pins BO refs & resolves
  * per-process TTBR0 VMAs under g_BoLock, RELEASES g_BoLock BEFORE HwSubmitPrioEx()! */
 static NTSTATUS Submit(struct drm_msm_gem_submit *A, PVOID Owner)
@@ -2650,31 +2694,20 @@ static NTSTATUS Submit(struct drm_msm_gem_submit *A, PVOID Owner)
         }
     }
 
-    /* Wait for all IN syncobjs before submitting to hardware ring; apply MSM_SUBMIT_SYNCOBJ_RESET */
-    if (snapshot.nr_in_syncobjs > 0u && g_SyncObjs != NULL) {
-        __u32 hIn[64];
-        __u64 pIn[64];
-        for (i = 0u; i < snapshot.nr_in_syncobjs; i++) {
-            hIn[i] = inSyncs[i].handle;
-            pIn[i] = inSyncs[i].point;
-        }
-        st = SyncobjWaitArray(hIn, pIn, snapshot.nr_in_syncobjs, 0x7FFFFFFFFFFFFFF0LL,
-                              DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL | DRM_SYNCOBJ_WAIT_FLAGS_WAIT_FOR_SUBMIT, NULL);
-        if (st != STATUS_SUCCESS) {
-            LogPrint("msm: GEM_SUBMIT in_syncobj wait failed %08x (n=%u)\n", st, snapshot.nr_in_syncobjs);
-            return (st == STATUS_TIMEOUT) ? STATUS_IO_TIMEOUT : st;
-        }
-        KeWaitForSingleObject(&g_SyncLock, Executive, KernelMode, FALSE, NULL);
-        for (i = 0u; i < snapshot.nr_in_syncobjs; i++) {
-            if ((inSyncs[i].flags & MSM_SUBMIT_SYNCOBJ_RESET) != 0u && inSyncs[i].point == 0ULL) {
-                ULONG h = inSyncs[i].handle;
-                if (h > 0u && h < SYNCOBJ_MAX && g_SyncObjs[h].Active) {
-                    g_SyncObjs[h].BinarySignaled = FALSE;
-                    g_SyncObjs[h].BinaryFence = 0u;
-                }
-            }
-        }
-        KeReleaseMutex(&g_SyncLock, FALSE);
+    KeWaitForSingleObject(&g_BoLock, Executive, KernelMode, FALSE, NULL);
+    if (snapshot.queueid >= 1u && snapshot.queueid <= A740_MAX_SUBMITQUEUES &&
+        g_SubmitQueues[snapshot.queueid].Active) {
+        submitPrio = g_SubmitQueues[snapshot.queueid].Prio;
+    } else if (dev != NULL && dev->Process != NULL && (dev->Process->Flags & 0x1u) != 0u) {
+        submitPrio = 0u; /* Compositor / system high-priority ring 0 */
+    }
+    KeReleaseMutex(&g_BoLock, FALSE);
+    ULONG queueTag = HwQueueTag(submitPrio);
+    ULONG targetRing = queueTag & 3u;
+
+    if (!snapshot.nr_cmds && snapshot.nr_in_syncobjs) {
+        st = SubmitWaitInputs(inSyncs, snapshot.nr_in_syncobjs, Owner, 0u);
+        if (st != STATUS_SUCCESS) return st;
     }
 
     /* Syncobj-only submit (nr_cmds == 0, e.g. Vulkan empty vkQueueSubmit / DXVK Present timeline signal):
@@ -2702,7 +2735,7 @@ static NTSTATUS Submit(struct drm_msm_gem_submit *A, PVOID Owner)
             for (i = 0u; i < snapshot.nr_out_syncobjs; i++) {
                 ULONG h = outSyncs[i].handle;
                 if (h > 0u && h < SYNCOBJ_MAX && g_SyncObjs[h].Active) {
-                    SyncobjSignalPointLocked(&g_SyncObjs[h], outSyncs[i].point, qFence);
+                    SyncobjSignalPointLocked(&g_SyncObjs[h], outSyncs[i].point, qFence, 0u);
                 }
             }
             KeSetEvent(&g_SyncEvent, IO_NO_INCREMENT, FALSE);
@@ -2759,19 +2792,21 @@ static NTSTATUS Submit(struct drm_msm_gem_submit *A, PVOID Owner)
         goto out;
     }
 
+    if (snapshot.nr_in_syncobjs) {
+        /* IB_TARGET-only submissions inherit a fence without queuing work.
+         * They cannot order input payloads by executing on this FIFO. */
+        BOOLEAN queuesWork = FALSE;
+        for (i = 0; i < snapshot.nr_cmds; ++i) {
+            if (cmds[i].type == MSM_SUBMIT_CMD_BUF) queuesWork = TRUE;
+        }
+        st = SubmitWaitInputs(inSyncs, snapshot.nr_in_syncobjs, Owner, queuesWork ? queueTag : 0u);
+        if (st != STATUS_SUCCESS) goto out;
+    }
     HwAsAddRef(submitAs);
 
     /* Phase 1 (under g_BoLock): validate handles, pin temporary BO refs, resolve per-AS VMAs */
-    ULONG targetRing = 2u;
     SUBMIT_DEPS deps;
     KeWaitForSingleObject(&g_BoLock, Executive, KernelMode, FALSE, NULL);
-    if (snapshot.queueid >= 1u && snapshot.queueid <= A740_MAX_SUBMITQUEUES &&
-        g_SubmitQueues[snapshot.queueid].Active) {
-        submitPrio = g_SubmitQueues[snapshot.queueid].Prio;
-    } else if (dev != NULL && dev->Process != NULL && (dev->Process->Flags & 0x1u) != 0u) {
-        submitPrio = 0u; /* Compositor / system high-priority ring 0 */
-    }
-    targetRing = A740SchedClampPrio(submitPrio);
     for (i = 0; i < snapshot.nr_bos; i++) {
         if (MsmValidateSubmitBo(&bos[i]) != 0) {
             st = STATUS_INVALID_PARAMETER;
@@ -2857,10 +2892,12 @@ static NTSTATUS Submit(struct drm_msm_gem_submit *A, PVOID Owner)
         if (snapshot.queueid >= 1u && snapshot.queueid <= A740_MAX_SUBMITQUEUES) {
             InterlockedIncrement((volatile LONG *)&g_SubmitQueues[snapshot.queueid].Faults);
         }
-        if (!HwRecover()) {
+        if (snapshot.nr_in_syncobjs || !HwRecover()) {
             st = STATUS_DEVICE_HARDWARE_ERROR;
             goto unpin;
         }
+        queueTag = HwQueueTag(submitPrio);
+        targetRing = queueTag & 3u;
         g_LastSubmitOwner = NULL;
     }
 
@@ -2879,7 +2916,7 @@ static NTSTATUS Submit(struct drm_msm_gem_submit *A, PVOID Owner)
             SubmitCollectDepsLocked(&deps, pinnedBos, pinnedCount, submitAs, targetRing);
             KeReleaseMutex(&g_BoLock, FALSE);
             if (!deps.Pending) {
-                st = HwSubmitPrioEx(submitPrio, submitAs, ib, dw, ibCtxRestore, n_ib, &fence);
+                st = HwSubmitPrioEx(submitPrio, submitAs, ib, dw, ibCtxRestore, n_ib, &fence, queueTag);
                 KeReleaseMutex(&g_CrossRingSubmitLock, FALSE);
                 break;
             }
@@ -2890,7 +2927,7 @@ static NTSTATUS Submit(struct drm_msm_gem_submit *A, PVOID Owner)
             }
         }
     } else {
-        st = HwSubmitPrioEx(submitPrio, submitAs, ib, dw, ibCtxRestore, n_ib, &fence);
+        st = HwSubmitPrioEx(submitPrio, submitAs, ib, dw, ibCtxRestore, n_ib, &fence, queueTag);
     }
 
     if (snapshot.nr_in_syncobjs > 0u || snapshot.nr_out_syncobjs > 0u ||
@@ -2913,16 +2950,17 @@ static NTSTATUS Submit(struct drm_msm_gem_submit *A, PVOID Owner)
      * g_BoLock acquisition BEFORE signaling out_syncobjs (cuts per-submit g_BoLock roundtrips
      * from 3 -> 2 while deferring any Refs==1->0 BoFreeLocked() until after out_syncobjs). */
     if (st == STATUS_SUCCESS && n_ib > 0) {
-        if (targetRing == 0u && OwnerIsCritical(Owner)) {
-            LONG subSeq = InterlockedIncrement(&g_DwmSubmitSeq);
-            if (subSeq == 0) {
-                InterlockedIncrement(&g_DwmSubmitSeq);
-            }
-            InterlockedExchange(&g_DwmLastRing0Fence, (LONG)fence);
-            InterlockedExchange64(&g_DwmLastSubmitQpc, KeQueryPerformanceCounter(NULL).QuadPart);
-        }
+        BOOLEAN compositor = (BOOLEAN)(targetRing == 0u && OwnerIsCritical(Owner));
         ULONG deferredCount = 0u;
         KeWaitForSingleObject(&g_BoLock, Executive, KernelMode, FALSE, NULL);
+        /* Hardware submission and BO stamping use different locks. A delayed
+         * submitter must not roll the published compositor fence backwards. */
+        ULONG prevDwm = (ULONG)g_DwmLastRing0Fence;
+        if (compositor && (!prevDwm || (LONG)(fence - prevDwm) > 0)) {
+            InterlockedExchange(&g_DwmLastRing0Fence, (LONG)fence);
+            if (!InterlockedIncrement(&g_DwmSubmitSeq)) InterlockedIncrement(&g_DwmSubmitSeq);
+            InterlockedExchange64(&g_DwmLastSubmitQpc, KeQueryPerformanceCounter(NULL).QuadPart);
+        }
         g_LastSubmitOwner = Owner;
         if (dev != NULL) {
             dev->CtxRestoreDone = TRUE;
@@ -2939,6 +2977,16 @@ static NTSTATUS Submit(struct drm_msm_gem_submit *A, PVOID Owner)
             if (bo->LastFence == 0u || (LONG)(fence - bo->LastFence) > 0) {
                 bo->LastFence = fence;
                 bo->LastRing = targetRing;
+            }
+            /* A read by DWM is a consumer, not a newer producer. Pins cover
+             * the interval from validation until both stamps are published. */
+            if (compositor && (!bo->ConsumerFence || (LONG)(fence - bo->ConsumerFence) > 0)) {
+                bo->ConsumerFence = fence;
+                InterlockedExchange(&bo->PresentedDwmSubmitSeq, 0);
+            }
+            ULONG write = (ULONG)bo->LastWriteFence;
+            if ((bos[i].flags & MSM_SUBMIT_BO_WRITE) && (!write || (LONG)(fence - write) > 0)) {
+                InterlockedExchange(&bo->LastWriteFence, (LONG)fence);
             }
             if (bo->SubmitPins > 0u) {
                 bo->SubmitPins--;
@@ -2962,7 +3010,8 @@ signal_out:
         for (i = 0u; i < snapshot.nr_out_syncobjs; i++) {
             ULONG h = outSyncs[i].handle;
             if (h > 0u && h < SYNCOBJ_MAX && g_SyncObjs[h].Active) {
-                SyncobjSignalPointLocked(&g_SyncObjs[h], outSyncs[i].point, fence);
+                ULONG tag = (n_ib && Owner && g_SyncObjs[h].Owner == Owner) ? queueTag : 0u;
+                SyncobjSignalPointLocked(&g_SyncObjs[h], outSyncs[i].point, fence, tag);
             }
         }
         KeSetEvent(&g_SyncEvent, IO_NO_INCREMENT, FALSE);
@@ -3066,7 +3115,7 @@ static NTSTATUS VmBind(struct drm_msm_vm_bind *A, PVOID Owner)
             pIn[i] = inSyncs[i].point;
         }
         st = SyncobjWaitArray(hIn, pIn, snapshot.nr_in_syncobjs, 0x7FFFFFFFFFFFFFF0LL,
-                              DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL | DRM_SYNCOBJ_WAIT_FLAGS_WAIT_FOR_SUBMIT, NULL);
+                              DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL | DRM_SYNCOBJ_WAIT_FLAGS_WAIT_FOR_SUBMIT, NULL, NULL, NULL, 0u);
         if (st != STATUS_SUCCESS) {
             if (ops != NULL) ExFreePoolWithTag(ops, A740_POOL_TAG);
             return (st == STATUS_TIMEOUT) ? STATUS_IO_TIMEOUT : st;
@@ -3156,6 +3205,8 @@ static NTSTATUS VmBind(struct drm_msm_vm_bind *A, PVOID Owner)
             st = HwAsMapMdlSubrangeNoFlush(targetAs, op->iova, mdl, (SIZE_T)op->obj_offset,
                                            (SIZE_T)op->range, ro, coherent, &needTlbFlush);
             if (NT_SUCCESS(st)) {
+                /* VM_BIND aliases can be written without a submit BO entry. */
+                if (!ro) InterlockedExchange(&bo->UntrackedAccess, 1);
                 BoTrackAsid(bo, HwAsId(targetAs));
             }
             KeWaitForSingleObject(&g_BoLock, Executive, KernelMode, FALSE, NULL);
@@ -3207,7 +3258,7 @@ static NTSTATUS VmBind(struct drm_msm_vm_bind *A, PVOID Owner)
         for (i = 0u; i < snapshot.nr_out_syncobjs; i++) {
             ULONG h = outSyncs[i].handle;
             if (h > 0u && h < SYNCOBJ_MAX && g_SyncObjs[h].Active) {
-                SyncobjSignalPointLocked(&g_SyncObjs[h], outSyncs[i].point, 0u);
+                SyncobjSignalPointLocked(&g_SyncObjs[h], outSyncs[i].point, 0u, 0u);
             }
         }
         KeSetEvent(&g_SyncEvent, IO_NO_INCREMENT, FALSE);
@@ -3295,6 +3346,87 @@ static int NtStatusToErrno(NTSTATUS St)
     }
 }
 
+/* Redirected flips may be sampled through a GPU VA absent from bos[].
+ * Arm a per-image fallback only for this handoff. An explicit compositor
+ * reference replaces it with the actual consumer fence. */
+VOID MsmMarkRedirected(A740_BO *Bo)
+{
+    InterlockedExchange(&Bo->PresentedDwmSubmitSeq, InterlockedCompareExchange(&g_DwmSubmitSeq, 0, 0));
+}
+
+static BOOLEAN MsmConsumerBusyLocked(A740_BO *Bo)
+{
+    if (Bo->SubmitPins) return TRUE;
+    LONG baseline = InterlockedCompareExchange(&Bo->PresentedDwmSubmitSeq, 0, 0);
+    if (baseline) {
+        ULONGLONG flip = (ULONGLONG)InterlockedCompareExchange64(&g_DwmFlipSnapshot, 0, 0);
+        if (!MsmConsumerReleased((ULONG)baseline, flip)) return TRUE;
+        /* Snapshot once. Subsequent unrelated compositor work cannot
+         * extend this image's wait. */
+        if (InterlockedCompareExchange(&Bo->PresentedDwmSubmitSeq, 0, baseline) != baseline)
+            return TRUE;
+        Bo->ConsumerFence = (ULONG)flip;
+    }
+    return Bo->ConsumerFence && !HwIsFenceDonePublic(Bo->ConsumerFence);
+}
+
+static __u64 MsmInterruptTime(VOID)
+{
+    ULONGLONG qpc;
+    return KeQueryInterruptTimePrecise(&qpc);
+}
+
+typedef struct {
+    KEVENT Wake;
+    PEX_TIMER Timer;
+} MSM_SCANOUT_TIMER;
+
+static EXT_CALLBACK MsmScanoutWake;
+static VOID MsmScanoutWake(PEX_TIMER Timer, PVOID Context)
+{
+    UNREFERENCED_PARAMETER(Timer);
+    KeSetEvent((PKEVENT)Context, IO_NO_INCREMENT, FALSE);
+}
+
+static VOID MsmDelayScanout(void *Context, __u64 Slice)
+{
+    MSM_SCANOUT_TIMER *wait = (MSM_SCANOUT_TIMER *)Context;
+    LARGE_INTEGER due;
+    due.QuadPart = -(LONGLONG)Slice;
+    /* Lazy, private to this wait. Neither polls nor already retired BOs
+     * allocate a timer. Avoid coarse 15.6 ms ticks on the blocking path. */
+    if (!wait->Timer) {
+        KeInitializeEvent(&wait->Wake, SynchronizationEvent, FALSE);
+        wait->Timer = ExAllocateTimer(MsmScanoutWake, &wait->Wake, EX_TIMER_HIGH_RESOLUTION);
+    }
+    if (wait->Timer) {
+        (void)ExSetTimer(wait->Timer, due.QuadPart, 0, NULL);
+        (void)KeWaitForSingleObject(&wait->Wake, Executive, KernelMode, FALSE, NULL);
+    } else {
+        KeDelayExecutionThread(KernelMode, FALSE, &due);
+    }
+}
+
+static __u32 MsmSampleScanout(__u32 Handle, __u64 *Id)
+{
+    LARGE_INTEGER zero = {0};
+    BOOLEAN valid = Handle && Handle < BO_MAX;
+    BOOLEAN busy = TRUE;
+    /* Both mutex probes use zero timeout. Do not invoke HwStart, wait on
+     * a fence, or drop a potentially final BO reference in a poll. */
+    if (valid && KeWaitForSingleObject(&g_BoLock, Executive, KernelMode, FALSE, &zero) == STATUS_SUCCESS) {
+        A740_BO *bo = BoGet(Handle);
+        valid = bo && bo->Refs > 0 && bo->Mdl && bo->Madv != __MSM_MADV_PURGED &&
+                (!*Id || *Id == bo->ScanId);
+        if (valid) {
+            *Id = bo->ScanId;
+            busy = DispScanoutBusy(bo) || MsmConsumerBusyLocked(bo);
+        }
+        KeReleaseMutex(&g_BoLock, FALSE);
+    }
+    return MsmScanoutResult(HwWedged() || !HwReady(), valid, busy);
+}
+
 NTSTATUS MsmEscape(struct topazgpu_escape *E, PVOID Owner)
 {
     NTSTATUS st = STATUS_SUCCESS;
@@ -3311,6 +3443,17 @@ NTSTATUS MsmEscape(struct topazgpu_escape *E, PVOID Owner)
         return STATUS_SUCCESS;
     }
     d = E->data;
+    /* HwStart can block or recover a wedge, neither is valid for V2. */
+    if (E->nr == TOPAZGPU_NR_WAIT_SCANOUT_IDLE_V2) {
+        struct topazgpu_wait_scanout_idle_v2 *w = (struct topazgpu_wait_scanout_idle_v2 *)d;
+        E->ret = MsmValidateScanoutV2(w);
+        if (!E->ret) {
+            MSM_SCANOUT_TIMER wait = {0};
+            MsmWaitScanoutV2(w, MsmInterruptTime, MsmSampleScanout, MsmDelayScanout, &wait);
+            if (wait.Timer) (void)ExDeleteTimer(wait.Timer, TRUE, TRUE, NULL);
+        }
+        return STATUS_SUCCESS;
+    }
     if (!HwStart()) {
         E->ret = -19;
         return STATUS_SUCCESS;
@@ -3944,22 +4087,27 @@ VOID MsmBoRelease(A740_BO *Bo)
     KeReleaseMutex(&g_BoLock, FALSE);
 }
 
-ULONG MsmBoMaxInFlightFence(A740_BO *Bo)
+static ULONG MsmBoLastFenceFast(A740_BO *Bo);
+
+ULONG MsmPresentFence(A740_ALLOCATION *Al)
 {
-    ULONG fence = 0u;
-    if (Bo == NULL) {
-        return 0u;
+    ULONG fence;
+    A740_BO *Bo = Al->Bo;
+    if (!Bo) return 0u;
+    /* Only validated presentation allocations may narrow the wait. Never
+     * use this shortcut for freeing, unmapping, reclaim or sparse writes. */
+    BOOLEAN passive = (BOOLEAN)(KeGetCurrentIrql() == PASSIVE_LEVEL);
+    if (passive) KeWaitForSingleObject(&g_BoLock, Executive, KernelMode, FALSE, NULL);
+    BOOLEAN pinned = (BOOLEAN)(Bo->SubmitPins != 0u);
+    fence = (ULONG)InterlockedCompareExchange(&Bo->LastWriteFence, 0, 0);
+    if (!MsmExplicitProducer(&Al->Desc, Bo->Handle, Bo->Size, fence, pinned, Bo->UntrackedAccess)) {
+        fence = passive ? BoMaxInFlightFenceLocked(Bo) : MsmBoLastFenceFast(Bo);
     }
-    if (KeGetCurrentIrql() != PASSIVE_LEVEL) {
-        return MsmBoLastFenceFast(Bo);
-    }
-    KeWaitForSingleObject(&g_BoLock, Executive, KernelMode, FALSE, NULL);
-    fence = BoMaxInFlightFenceLocked(Bo);
-    KeReleaseMutex(&g_BoLock, FALSE);
+    if (passive) KeReleaseMutex(&g_BoLock, FALSE);
     return fence;
 }
 
-ULONG MsmBoLastFenceFast(A740_BO *Bo)
+static ULONG MsmBoLastFenceFast(A740_BO *Bo)
 {
     ULONG fence;
     if (Bo == NULL) {
@@ -4110,6 +4258,7 @@ A740_BO *MsmBoCreateContiguous(SIZE_T Size)
     }
     g_NextHandle = (h + 1 < BO_MAX) ? (h + 1) : 1;
     bo->Handle = h;
+    bo->ScanId = ++g_NextScanId;
     g_BoTable[h] = bo;
     InsertTailList(&g_Bos, &bo->Link);
     g_BoCount++;
@@ -4132,7 +4281,9 @@ VOID MsmRemapAllBos(VOID)
     KeWaitForSingleObject(&g_BoLock, Executive, KernelMode, FALSE, NULL);
     for (e = g_Bos.Flink; e != &g_Bos; e = e->Flink) {
         A740_BO *bo = CONTAINING_RECORD(e, A740_BO, Link);
-        bo->LastFence = 0u;
+        bo->LastFence = bo->ConsumerFence = bo->PresentedDwmSubmitSeq = 0u;
+        bo->LastRing = ~0u;
+        InterlockedExchange(&bo->LastWriteFence, 0);
         cleared++;
     }
     for (ULONG qi = 1u; qi <= A740_MAX_SUBMITQUEUES; qi++) {

@@ -6,6 +6,54 @@
  * and host clang (-Wall -Wextra -Werror -fsanitize=address,undefined).
  */
 #include "disp_mpo.h"
+#include "disp_rotate.h"
+
+void a740_mpo_fit_primary(A740_MPO_PLANE_IN *p, uint32_t W, uint32_t H)
+{
+    /* A full-screen independent RGB flip may already have a panel-sized
+     * destination, even though its full source is a smaller game mode.
+     * Leave application video, cropped windows and multi-plane layouts alone. */
+    if (!p->alpha_blend && p->format != A740_MPO_FMT_NV12 &&
+        p->src_l == 0 && p->src_t == 0 && p->src_r == (int32_t)p->surf_w && p->src_b == (int32_t)p->surf_h &&
+        p->dst_l == 0 && p->dst_t == 0 && p->dst_r == (int32_t)W && p->dst_b == (int32_t)H &&
+        (p->surf_w != W || p->surf_h != H)) {
+        A740_VIEWPORT v = a740_viewport(p->surf_w, p->surf_h, W, H, A740_ROT_IDENTITY);
+        p->dst_l = (int32_t)v.x;
+        p->dst_t = (int32_t)v.y;
+        p->dst_r = (int32_t)(v.x + v.w);
+        p->dst_b = (int32_t)(v.y + v.h);
+    }
+}
+
+static int32_t mpo_edge(int32_t pos, uint32_t size, uint32_t start, uint32_t extent)
+{
+    uint32_t edge = pos < 0 ? 0u : (uint32_t)pos;
+    if (edge > size) edge = size;
+    return (int32_t)(start + (uint64_t)edge * extent / size);
+}
+
+/* WDDM destinations and clips are half-open rectangles in the same
+ * pre-rotated desktop coordinate space as the composed pointer. */
+int a740_mpo_map_to_panel(A740_MPO_PLANE_IN *p, uint32_t sw, uint32_t sh,
+                          uint32_t pw, uint32_t ph)
+{
+    if (!p || sw < 2 || sh < 2 || pw < 2 || ph < 2 ||
+        p->dst_l < 0 || p->dst_t < 0 || p->dst_r <= p->dst_l || p->dst_b <= p->dst_t ||
+        (uint32_t)p->dst_r > sw || (uint32_t)p->dst_b > sh) return 0;
+    A740_VIEWPORT v = a740_viewport(sw, sh, pw, ph, A740_ROT_IDENTITY);
+    p->dst_l = mpo_edge(p->dst_l, sw, v.x, v.w);
+    p->dst_r = mpo_edge(p->dst_r, sw, v.x, v.w);
+    p->dst_t = mpo_edge(p->dst_t, sh, v.y, v.h);
+    p->dst_b = mpo_edge(p->dst_b, sh, v.y, v.h);
+    if (p->has_clip_rect) {
+        p->clip_l = mpo_edge(p->clip_l, sw, v.x, v.w);
+        p->clip_r = mpo_edge(p->clip_r, sw, v.x, v.w);
+        p->clip_t = mpo_edge(p->clip_t, sh, v.y, v.h);
+        p->clip_b = mpo_edge(p->clip_b, sh, v.y, v.h);
+        if (p->clip_l >= p->clip_r || p->clip_t >= p->clip_b) return 0;
+    }
+    return p->dst_l < p->dst_r && p->dst_t < p->dst_b;
+}
 
 /* ============================================================================
  * Static SM8550 DPU 9.0 Pipe Descriptor Table (dpu_9_0_sm8550.h + dpu_hw_ctl.c)
@@ -451,7 +499,10 @@ int a740_mpo_plan_frame(
                 if (is_yuv) {
                     left_sw &= ~1U;
                 }
-                if (left_dw < 2U || right_dw < 2U || left_sw < 2U || (final_sw - left_sw) < 2U) {
+                /* Both SSPPs start at phase zero. Reject fractional seams
+                 * instead of rounding the two halves to different steps. */
+                if (left_dw < 2U || right_dw < 2U || left_sw < 2U || (final_sw - left_sw) < 2U ||
+                    (uint64_t)left_sw * final_dw != (uint64_t)final_sw * left_dw) {
                     if (out_failing_plane) *out_failing_plane = i;
                     return 0;
                 }

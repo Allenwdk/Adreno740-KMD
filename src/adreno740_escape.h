@@ -31,6 +31,26 @@
 #define TOPAZGPU_NR_WAIT_SCANOUT_IDLE       0x1005
 #define TOPAZGPU_NR_GET_MEM_STATS           0x1006
 
+#define TOPAZGPU_NR_WAIT_SCANOUT_IDLE_V2    0x1007
+
+#define TOPAZGPU_SCANOUT_RETIRED            0u
+#define TOPAZGPU_SCANOUT_BUSY               1u
+#define TOPAZGPU_SCANOUT_TIMEOUT            2u
+#define TOPAZGPU_SCANOUT_INVALID_ALLOC      3u
+#define TOPAZGPU_SCANOUT_DEVICE_LOST        4u
+
+#define TOPAZGPU_SCANOUT_F_POLL_ONLY        0x1u
+
+struct topazgpu_wait_scanout_idle_v2 {
+    unsigned int handle;
+    unsigned int timeout_ms;
+    unsigned int flags;
+    unsigned int result;
+    unsigned int reason;
+    unsigned int reserved;
+    unsigned long long present_serial;
+};
+
 struct topazgpu_wait_scanout_idle {
     unsigned handle;
     unsigned timeout_ms;
