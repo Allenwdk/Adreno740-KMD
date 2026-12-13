@@ -644,6 +644,7 @@ static ULONG BoMaxInFlightFenceLocked(A740_BO *Bo)
 static VOID MsmSleepUs(ULONG Us);
 
 static NTSTATUS BoEnsureResidentLocked(A740_BO *Bo);
+static BOOLEAN BoWaitEvictNotBusyLocked(A740_BO *Bo);
 static VOID BoFreeEvictBacking(PVOID Section, PUCHAR Bitmap);
 
 /* Free BO whose Refs reached 0. Called with g_BoLock HELD; temporarily releases g_BoLock
@@ -1634,7 +1635,7 @@ SIZE_T MsmShrinkEvict(SIZE_T TargetBytes, ULONGLONG MinIdle100ns)
                     st = ZwCreateSection(&hSec, SECTION_ALL_ACCESS, &oa, &secSize,
                                          PAGE_READWRITE, SEC_COMMIT, NULL);
                     if (NT_SUCCESS(st)) {
-                        st = ObReferenceObjectByHandle(hSec, SECTION_ALL_ACCESS, *MmSectionObjectType,
+                        st = ObReferenceObjectByHandle(hSec, SECTION_ALL_ACCESS, NULL,
                                                        KernelMode, &secObj, NULL);
                         ZwClose(hSec);
                     }
