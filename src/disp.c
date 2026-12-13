@@ -937,11 +937,32 @@ static ULONG DispMdssEnsureBoIova(A740_BO *Bo)
     return mapped;
 }
 
+/* Wait for DPU9 INTF_1 vertical blanking (VFP/VSW/early-VBP: lines >= 2173 or < 110, ~630 us
+ * at 120 Hz) before performing a live ARM SMMU-500 S2CR stream-context swap + global TLBI so
+ * active-video pixel fetch is completely idle (eliminates 1-frame boot splash handover glitch). */
+static ULONG DispWaitVBlankWindow(VOID)
+{
+    ULONG ln = 0u;
+    if (g_MdpVa == NULL || !g_IntfTimingValid || g_DispCcVa == NULL || !IsG116GateOpenQuiet(g_DispCcVa)) {
+        return 0u;
+    }
+    ULONG vtot = g_IntfVtotal;
+    for (ULONG w = 0u; w < 4000u; w++) {
+        ln = MmioR32(g_MdpVa, DPU_INTF1_OFFSET + DPU_INTF_LINE_COUNT_REG);
+        if (ln < 110u || (vtot > 2173u && ln >= 2173u && ln < vtot)) {
+            break;
+        }
+        KeStallExecutionProcessor(5u);
+    }
+    return ln;
+}
+
 static VOID DispRestoreMdssSmmu(VOID)
 {
     DispRevertToSplashFb();
     InterlockedExchange(&g_MdssSmmuStage1, 0);
     if (g_AppsSmmuVa != NULL && g_MdssSmmuSlotCnt > 0u) {
+        (void)DispWaitVBlankWindow();
         for (ULONG i = 0u; i < g_MdssSmmuSlotCnt; i++) {
             ULONG slot = g_MdssSmmuSlots[i];
             if (g_MdssSmmuAllocatedSmr[i]) {
@@ -1139,8 +1160,9 @@ static BOOLEAN DispSetupMdssSmmuBypass(VOID)
     }
     KeMemoryBarrier();
 
+    ULONG smmuSwitchLine = DispWaitVBlankWindow();
     if (g_MdssSmmuSlotCnt > 0u) {
-        /* Atomically switch existing ABL MDSS S2CRs to our CB (SMR stays VALID!) */
+        /* Atomically switch existing ABL MDSS S2CRs to our CB (SMR stays VALID!) inside VBlank */
         for (ULONG i = 0u; i < g_MdssSmmuSlotCnt; i++) {
             MmioW32(g_AppsSmmuVa, 0x0C00u + 4u * g_MdssSmmuSlots[i], cbIdx);
         }
@@ -1161,6 +1183,7 @@ static BOOLEAN DispSetupMdssSmmuBypass(VOID)
     for (ULONG n = 0u; n < 100000u; n++) {
         if ((MmioR32(g_AppsSmmuVa, 0x0074u) & 1u) == 0u) break;
     }
+    LogPrint("disp: MDSS SMMU S2CR switched inside VBlank line=%u (vtot=%u)\n", smmuSwitchLine, g_IntfVtotal);
 
     if (wantStage1) {
         KeStallExecutionProcessor(500u); /* let live DPU9 fetch splash FB through L1[2] Stage-1! */
@@ -4045,6 +4068,15 @@ static BOOLEAN DispTryZeroCopyDirectScanout(A740_ALLOCATION *Al, ULONG SrcPitch,
                       : 0u;
     ULONG ctlFlushBefore = MmioR32(g_MdpVa, g_ActiveCtlOff + DPU_CTL_FLUSH);
     if (addrChanged) {
+        /* Stay clear of SM8550 DPU9's pre-VBlank PROG_FETCH window (last 160 scanlines)
+         * when changing SSPP address/stride (e.g. boot 12192->12288 pitch handover). */
+        if (g_IntfTimingValid && g_IntfVtotal > 200u && g_MdpVa != NULL) {
+            for (ULONG w = 0u; w < 200u; w++) {
+                ULONG ln = MmioR32(g_MdpVa, DPU_INTF1_OFFSET + DPU_INTF_LINE_COUNT_REG);
+                if (ln < (g_IntfVtotal - 160u)) break;
+                KeStallExecutionProcessor(5u);
+            }
+        }
         if (mpoWasMulti) {
             DispMpoRestoreSinglePlaneLocked((ULONG)basePa, SrcPitch, Al->Desc.format);
         } else {
@@ -4188,6 +4220,15 @@ static BOOLEAN DispTryImmediateDirectFlip(A740_ALLOCATION *Al, PHYSICAL_ADDRESS 
                 : 0u;
     ctlFlushBefore = MmioR32(g_MdpVa, g_ActiveCtlOff + DPU_CTL_FLUSH);
     if (addrChanged) {
+        /* Stay clear of SM8550 DPU9's pre-VBlank PROG_FETCH window (last 160 scanlines)
+         * when changing SSPP address/stride (e.g. boot 12192->12288 pitch handover). */
+        if (g_IntfTimingValid && g_IntfVtotal > 200u && g_MdpVa != NULL) {
+            for (ULONG w = 0u; w < 200u; w++) {
+                ULONG ln = MmioR32(g_MdpVa, DPU_INTF1_OFFSET + DPU_INTF_LINE_COUNT_REG);
+                if (ln < (g_IntfVtotal - 160u)) break;
+                KeStallExecutionProcessor(5u);
+            }
+        }
         if (mpoWasMulti) {
             DispMpoRestoreSinglePlaneLocked((ULONG)basePa, srcPitch, Al->Desc.format);
         } else {
@@ -5679,8 +5720,9 @@ NTSTATUS DispSetPowerState(ULONG Uid, DEVICE_POWER_STATE Ps)
                     KeMemoryBarrier();
                     InterlockedIncrement(&g_MpoLayerSeq);
                     InterlockedExchange(&g_MpoLastCommittedSeq, 0);
-                    DispRevertToSplashFb();
                     RtlZeroMemory(g_FbVa, g_FbBytes);
+                    KeMemoryBarrier();
+                    DispRevertToSplashFb();
                     g_ShadowDirty = TRUE;
                     KeReleaseMutex(&g_ScanLock, FALSE);
                 }
@@ -6118,7 +6160,7 @@ static VOID DispDsiResetCmdFifo(volatile UCHAR *Dsi)
 static VOID DispWaitActiveLine(ULONG MinLine, ULONG MaxLine)
 {
     if (g_MdpVa == NULL || !g_IntfTimingValid) return;
-    for (ULONG w = 0u; w < 3000u; w++) {
+    for (ULONG w = 0u; w < 4000u; w++) {
         ULONG line = MmioR32(g_MdpVa, DPU_INTF1_OFFSET + DPU_INTF_LINE_COUNT_REG);
         if (line >= MinLine && line < MaxLine) break;
         KeStallExecutionProcessor(5u);
@@ -6528,19 +6570,20 @@ NTSTATUS DispCommitVidPn(PDXGKRNL_INTERFACE Dxgk, const DXGKARG_COMMITVIDPN *A)
         if (prevTgt0Src >= 0 || InterlockedCompareExchange(&g_AppliedDbv, 0, 0) != 0) {
             InterlockedExchange(&g_DisplayBlank, 1);
             InterlockedExchange(&g_TargetDbv, 0);
+            DispApplyDbv(0u);
             if (KeGetCurrentIrql() == PASSIVE_LEVEL) {
                 if (g_ScanLockInit && g_FbVa != NULL && g_FbBytes > 0u) {
                     KeWaitForSingleObject(&g_ScanLock, Executive, KernelMode, FALSE, NULL);
                     g_FlipAlloc = NULL;
-                    DispRevertToSplashFb();
                     RtlZeroMemory(g_FbVa, g_FbBytes);
+                    KeMemoryBarrier();
+                    DispRevertToSplashFb();
                     g_ShadowDirty = TRUE;
                     KeReleaseMutex(&g_ScanLock, FALSE);
                 }
                 LogPrint("disp: CommitVidPn Target 0 OFF (hasTgt0=%u pwrOff=%u) -> FB blanked & target=0\n",
                          hasTgt0 ? 1u : 0u, A->Flags.PathPoweredOff);
             }
-            DispApplyDbv(0u);
         }
         /* Second-screen-only active-stylus guard: NT36532E in-cell TDDI disables active-pen LHB
          * uplink scanning in 144 Hz timing (B2=00, B3=00). While the internal backlight is off,
