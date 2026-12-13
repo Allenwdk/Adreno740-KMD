@@ -22,6 +22,10 @@ typedef struct {
     uint32_t repeated;
     uint64_t count;
     uint64_t deadline;
+    uint64_t started;
+    uint64_t lastPulse;
+    uint64_t lastDelivery;
+    uint64_t firstFallback;
 } A740_VBLANK;
 
 static inline int A740VblankResourcePair(unsigned count, int exclusiveLevel, int reversed)
@@ -38,6 +42,11 @@ static inline void A740VblankStart(A740_VBLANK *v, int available,
                                    uint64_t now, uint64_t probeTicks)
 {
     v->mode = available ? A740_VBLANK_PROBE : A740_VBLANK_SOFTWARE;
+    v->started = now;
+    v->lastPulse = 0;
+    v->lastDelivery = 0;
+    v->firstFallback = 0;
+    v->frame = 0;
     v->proof = 0;
     v->repeated = 0;
     v->deadline = available ? now + probeTicks : 0;
@@ -79,6 +88,7 @@ static inline int A740VblankPulse(A740_VBLANK *v, uint32_t frame,
         }
         return 0;
     }
+    v->lastPulse = now;
     v->frame = frame;
     v->repeated = 0;
     ++v->count;
@@ -95,9 +105,20 @@ static inline int A740VblankPulse(A740_VBLANK *v, uint32_t frame,
 /* A live IRQ with an undeliverable WDDM callback must also time out. */
 static inline void A740VblankDelivered(A740_VBLANK *v, uint64_t now, uint64_t watchTicks)
 {
-    if (v->mode == A740_VBLANK_HARDWARE) {
+    if (v->mode == A740_VBLANK_HARDWARE && now >= v->started) {
+        v->lastDelivery = now;
         v->deadline = now + watchTicks;
     }
+}
+
+/* Only the first successful software callback after a fault wakes the
+ * diagnostic worker. A completion from a previous power cycle is stale. */
+static inline int A740VblankFallbackDelivered(A740_VBLANK *v, uint64_t now)
+{
+    if (v->mode != A740_VBLANK_FAILED || now < v->started || v->firstFallback != 0)
+        return 0;
+    v->firstFallback = now;
+    return 1;
 }
 
 static inline int A740VblankUsesSoftware(A740_VBLANK_MODE mode)

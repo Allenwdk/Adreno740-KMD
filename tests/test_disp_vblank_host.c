@@ -85,6 +85,22 @@ static void test_probe_and_storm(void)
     assert(A740VblankPulse(&v, 2, 4016, A740_VBLANK_WATCH_MS));
     assert(A740VblankPulse(&v, 3, 4056, A740_VBLANK_WATCH_MS));
     assert(A740VblankExpire(&v, 4116)); /* IRQs present but notification delivery failed */
+    assert(v.lastPulse == 4056 && !v.lastDelivery && !v.firstFallback);
+    assert(A740VblankFallbackDelivered(&v, 4117));
+    assert(!A740VblankFallbackDelivered(&v, 4125) && v.firstFallback == 4117);
+
+    A740VblankStop(&v);
+    A740VblankStart(&v, 1, 5000, A740_VBLANK_PROBE_MS);
+    assert(!v.lastPulse && !v.lastDelivery && !v.firstFallback && !v.frame);
+    assert(!A740VblankPulse(&v, 70, 5008, A740_VBLANK_WATCH_MS));
+    assert(A740VblankPulse(&v, 71, 5016, A740_VBLANK_WATCH_MS));
+    A740VblankDelivered(&v, 4115, A740_VBLANK_WATCH_MS);
+    assert(!v.lastDelivery && v.deadline == 5116);
+    A740VblankDelivered(&v, 5020, A740_VBLANK_WATCH_MS);
+    assert(v.lastDelivery == 5020 && v.deadline == 5120);
+    assert(A740VblankExpire(&v, 5120));
+    assert(!A740VblankFallbackDelivered(&v, 4117));
+    assert(A740VblankFallbackDelivered(&v, 5121));
 }
 
 int main(void)
