@@ -2603,9 +2603,12 @@ NTSTATUS DispStart(PDXGKRNL_INTERFACE Dxgk)
         }
     }
 
-    if (g_IntfTimingValid && g_IntfBootHtotal >= 600u && g_IntfBootHtotal <= 660u) {
+    /* Use live g_IntfVtotal (not stale g_IntfBootVtotal) because DispStart() above already
+     * switched a 60 Hz boot panel to 120 Hz; leaving g_HwPanelHz=60 caused DispCommitVidPn(60)
+     * to skip DispHwSetRefreshHz(60), desyncing 60 Hz software VSync against 120 Hz hardware! */
+    if (g_IntfTimingValid && g_IntfBootHtotal >= 600u && g_IntfBootHtotal <= 660u && g_IntfVtotal < 4250u) {
         g_HwPanelHz = 144u;
-    } else if (g_IntfTimingValid && g_IntfBootVtotal >= 4250u) {
+    } else if (g_IntfTimingValid && g_IntfVtotal >= 4250u) {
         g_HwPanelHz = 60u;
     } else {
         g_HwPanelHz = 120u;
@@ -6247,12 +6250,16 @@ static BOOLEAN DispHwSetRefreshHz(UINT Hz)
         ULONG curVtotal = vper / htotal;
         if ((curVtotal >= 2100u && curVtotal <= 2300u) || (curVtotal >= 4250u && curVtotal <= 4550u)) {
             ULONG hpw = hline & 0xFFFFu;
+            /* Keep programmable fetch at (vtotal - 25) lines (~95 us before VSync at both 60 & 120 Hz).
+             * Hardcoding 2173 at 60 Hz (vtotal=4396) latched CTL_FLUSH 8.43 ms early (mid-frame!),
+             * halving DWM's 16.67 ms budget and causing 30 FPS judder during 60 Hz touch scrolling. */
+            ULONG progFetchLine = (newVtotal > 2198u) ? (newVtotal - 25u) : 2173u;
             MmioW32(g_MdpVa, base + DPU_INTF_HSYNC_CTL, (newHtotal << 16) | hpw);
             MmioW32(g_MdpVa, base + DPU_INTF_VSYNC_PERIOD_F0, newVtotal * newHtotal);
             MmioW32(g_MdpVa, base + DPU_INTF_VSYNC_PULSE_W_F0, 2u * newHtotal);
             MmioW32(g_MdpVa, base + DPU_INTF_DISPLAY_V_START_F0, 140u * newHtotal);
             MmioW32(g_MdpVa, base + DPU_INTF_DISPLAY_V_END_F0, (2172u * newHtotal) - 1u);
-            MmioW32(g_MdpVa, base + DPU_INTF_PROG_FETCH_START, (2173u * newHtotal) + 1u);
+            MmioW32(g_MdpVa, base + DPU_INTF_PROG_FETCH_START, (progFetchLine * newHtotal) + 1u);
             activeCnt++;
         }
     }
@@ -6601,6 +6608,7 @@ static NTSTATUS AddSourceModes(const DXGK_VIDPN_INTERFACE *VidPnIf, D3DKMDT_HVID
         { 1920u, 1280u },
         { 1920u, 1080u },
         { 1600u,  900u },
+        { 1524u, 1016u },
         { 1440u,  960u },
         { 1280u,  720u },
         { 1024u,  768u },
