@@ -1152,33 +1152,16 @@ static NTSTATUS APIENTRY TgCreateAllocation(const HANDLE hAdapter, DXGKARG_CREAT
         /* GDI texture surfaces (window redirection) get a BO so DWM on the UMD can sample them.
          * Never fabricate a private BO for bo==0 standard PRIMARY allocations created by win32k/dxgkrnl:
          * dxgmms2 owns their backing pages, so a private zero-filled BO would scan out pure black. */
-        if (al->Desc.kind == TOPAZGPU_ALLOC_VIDMM_BO &&
-            d != NULL && ai->pPrivateDriverData != NULL &&
-            ai->PrivateDriverDataSize >= sizeof(*d)) {
-            ULONG gemFlags = al->Desc.reserved[0];
-            BOOLEAN isCrit = DetectCriticalProcess();
-            if (MsmWantWcForVidMm(al->Size, gemFlags, isCrit)) {
-                /* Scanout / WC display planes keep dedicated MmWriteCombined path */
-                ExFreePoolWithTag(al, A740_POOL_TAG);
-                for (ULONG j = 0; j < i; j++) {
-                    AllocRelease((A740_ALLOCATION *)A->pAllocationInfo[j].hAllocation);
-                    A->pAllocationInfo[j].hAllocation = NULL;
-                }
-                return STATUS_NOT_SUPPORTED;
-            }
-            al->Bo = MsmBoCreateVidMmShell(al->Size, gemFlags, isCrit);
+        if (al->Desc.kind == TOPAZGPU_ALLOC_VIDMM_BO && al->Desc.bo != 0) {
+            al->Bo = MsmBoAcquireVidMmShell(al->Desc.bo, al->Size);
             if (al->Bo == NULL) {
                 ExFreePoolWithTag(al, A740_POOL_TAG);
                 for (ULONG j = 0; j < i; j++) {
                     AllocRelease((A740_ALLOCATION *)A->pAllocationInfo[j].hAllocation);
                     A->pAllocationInfo[j].hAllocation = NULL;
                 }
-                return STATUS_NO_MEMORY;
+                return STATUS_INVALID_PARAMETER;
             }
-            al->Desc.bo = al->Bo->Handle;
-            al->Desc.bo_offset = 0;
-            ((struct topazgpu_alloc *)ai->pPrivateDriverData)->bo = al->Desc.bo;
-            ((struct topazgpu_alloc *)ai->pPrivateDriverData)->reserved[1] = 1u;
         } else if (al->Desc.bo == 0 && al->Desc.kind == TOPAZGPU_ALLOC_GDI &&
             al->Desc.reserved[0] == D3DKMDT_GDISURFACE_TEXTURE &&
             d != NULL && ai->pPrivateDriverData != NULL &&
@@ -1450,7 +1433,6 @@ static NTSTATUS APIENTRY TgOpenAllocation(const HANDLE hDevice, const DXGKARG_OP
                 }
                 KeReleaseSpinLock(&d->Process->VmLock, oldIrql);
             }
-            MsmBoVidMmAttachOwner(al->Bo, d);
         }
         A->pOpenAllocation[i].hDeviceSpecificAllocation = al;
     }

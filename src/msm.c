@@ -2111,6 +2111,65 @@ static NTSTATUS GemNew(struct drm_msm_gem_new *A, PVOID Owner)
     alignedSize = ROUND_TO_PAGES((SIZE_T)A->size);
     ownerAsid = OwnerProcessAsid(Owner);
 
+    /* WDDM 2.7 VidMm shell BO fast path: UMD asks for a lazy VidMm shell BO backed by
+     * dxgmms2 via D3DKMTCreateAllocation2(priv.bo = handle). If this allocation needs WC
+     * scanout memory, strip the shell flag and allocate WC directly right here! */
+    if ((A->flags & TOPAZGPU_GEM_F_VIDMM_SHELL) != 0u) {
+        ULONG cleanFlags = A->flags & ~TOPAZGPU_GEM_F_VIDMM_SHELL;
+        if (!MsmWantWcForVidMm(alignedSize, cleanFlags, isCritical)) {
+            if (!HwStart()) {
+                return STATUS_DEVICE_HARDWARE_ERROR;
+            }
+            bo = (A740_BO *)ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*bo), A740_POOL_TAG);
+            if (bo == NULL) {
+                return STATUS_NO_MEMORY;
+            }
+            InitializeListHead(&bo->Maps);
+            InitializeListHead(&bo->Vmas);
+            InitializeListHead(&bo->Owners);
+            bo->Size = alignedSize;
+            bo->Flags = cleanFlags;
+            bo->Madv = MSM_MADV_WILLNEED;
+            bo->Refs = 1;
+            bo->VidMmBacked = TRUE;
+            bo->VidMmResident = FALSE;
+            bo->Mdl = NULL;
+            bo->IsCompositorBo = isCritical;
+            bo->OwnerAsid = ownerAsid;
+            bo->LastRing = 0xFFFFFFFFu;
+            bo->LastUsed100ns = A740Time100ns();
+            if (Owner != NULL) {
+                A740_DEVICE *ownDev = (A740_DEVICE *)Owner;
+                A740_AS *devAs = (A740_AS *)InterlockedCompareExchangePointer((PVOID volatile *)&ownDev->MsmAs, NULL, NULL);
+                if (devAs != NULL) {
+                    BoTrackAsid(bo, HwAsId(devAs));
+                }
+            }
+            KeWaitForSingleObject(&g_BoLock, Executive, KernelMode, FALSE, NULL);
+            for (h = g_NextHandle; h < BO_MAX && g_BoTable[h] != NULL; h++) {}
+            if (h == BO_MAX) {
+                for (h = 1; h < BO_MAX && g_BoTable[h] != NULL; h++) {}
+            }
+            if (h == BO_MAX || !OwnAdd(Owner, bo)) {
+                KeReleaseMutex(&g_BoLock, FALSE);
+                ExFreePoolWithTag(bo, A740_POOL_TAG);
+                return STATUS_NO_MEMORY;
+            }
+            g_NextHandle = (h + 1 < BO_MAX) ? (h + 1) : 1;
+            bo->Handle = h;
+            bo->ScanId = ++g_NextScanId;
+            g_BoTable[h] = bo;
+            InsertTailList(&g_Bos, &bo->Link);
+            g_BoCount++;
+            g_VidMmBoCount++;
+            KeReleaseMutex(&g_BoLock, FALSE);
+            A->handle = h;
+            return STATUS_SUCCESS;
+        }
+        /* Scanout/WC required: clear shell bit so UMD knows this is a ready KMD WC BO */
+        A->flags = cleanFlags;
+    }
+
     /* Atomically enforce dynamic cap + protected DWM/system headroom reserve under g_BoLock,
      * reserving alignedSize in g_BoPendingBytes so concurrent threads cannot overshoot into the reserve. */
     KeWaitForSingleObject(&g_BoLock, Executive, KernelMode, FALSE, NULL);
@@ -5243,73 +5302,20 @@ BOOLEAN MsmWantWcForVidMm(SIZE_T AlignedSize, ULONG GemFlags, BOOLEAN IsCritical
                      DispNeedsWcScanout(AlignedSize, scanoutHint, seenHint, IsCritical));
 }
 
-A740_BO *MsmBoCreateVidMmShell(SIZE_T Size, ULONG GemFlags, BOOLEAN IsCritical)
+A740_BO *MsmBoAcquireVidMmShell(ULONG Handle, SIZE_T ExpectedSize)
 {
-    SIZE_T alignedSize = ROUND_TO_PAGES(Size);
-    A740_BO *bo;
-    ULONG h;
-
-    if (alignedSize == 0 || alignedSize > 0x20000000ULL || !HwStart()) {
-        return NULL;
-    }
-    bo = (A740_BO *)ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*bo), A740_POOL_TAG);
-    if (bo == NULL) {
-        return NULL;
-    }
-    InitializeListHead(&bo->Maps);
-    InitializeListHead(&bo->Vmas);
-    InitializeListHead(&bo->Owners);
-    bo->Size = alignedSize;
-    bo->Flags = GemFlags;
-    bo->Madv = MSM_MADV_WILLNEED;
-    bo->Refs = 1; /* Owned by A740_ALLOCATION until AllocRelease */
-    bo->VidMmBacked = TRUE;
-    bo->VidMmResident = FALSE;
-    bo->Mdl = NULL;
-    bo->IsCompositorBo = IsCritical;
-    bo->LastRing = 0xFFFFFFFFu;
-    bo->LastUsed100ns = A740Time100ns();
+    A740_BO *bo = NULL;
 
     KeWaitForSingleObject(&g_BoLock, Executive, KernelMode, FALSE, NULL);
-    for (h = g_NextHandle; h < BO_MAX && g_BoTable[h] != NULL; h++) {}
-    if (h == BO_MAX) {
-        for (h = 1; h < BO_MAX && g_BoTable[h] != NULL; h++) {}
+    bo = BoGet(Handle);
+    if (bo != NULL && bo->VidMmBacked && bo->Mdl == NULL &&
+        bo->Madv != __MSM_MADV_PURGED && bo->Size == ExpectedSize) {
+        bo->Refs++;
+    } else {
+        bo = NULL;
     }
-    if (h == BO_MAX) {
-        KeReleaseMutex(&g_BoLock, FALSE);
-        ExFreePoolWithTag(bo, A740_POOL_TAG);
-        return NULL;
-    }
-    g_NextHandle = (h + 1 < BO_MAX) ? (h + 1) : 1;
-    bo->Handle = h;
-    bo->ScanId = ++g_NextScanId;
-    g_BoTable[h] = bo;
-    InsertTailList(&g_Bos, &bo->Link);
-    g_BoCount++;
-    g_VidMmBoCount++;
     KeReleaseMutex(&g_BoLock, FALSE);
     return bo;
-}
-
-VOID MsmBoVidMmAttachOwner(A740_BO *Bo, PVOID Owner)
-{
-    if (Bo == NULL || Owner == NULL) {
-        return;
-    }
-    KeWaitForSingleObject(&g_BoLock, Executive, KernelMode, FALSE, NULL);
-    if (Bo->Refs > 0 && !OwnHasLocked(Owner, Bo)) {
-        Bo->OwnerAsid = OwnerProcessAsid(Owner);
-        Bo->IsCompositorBo = OwnerIsCritical(Owner);
-        A740_DEVICE *ownDev = (A740_DEVICE *)Owner;
-        A740_AS *devAs = (A740_AS *)InterlockedCompareExchangePointer((PVOID volatile *)&ownDev->MsmAs, NULL, NULL);
-        if (devAs != NULL) {
-            BoTrackAsid(Bo, HwAsId(devAs));
-        }
-        if (OwnAdd(Owner, Bo)) {
-            Bo->Refs++;
-        }
-    }
-    KeReleaseMutex(&g_BoLock, FALSE);
 }
 
 VOID MsmBoVidMmCommitPages(A740_BO *Bo, PMDL Mdl)
