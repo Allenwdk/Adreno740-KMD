@@ -1144,11 +1144,19 @@ static NTSTATUS APIENTRY TgCreateAllocation(const HANDLE hAdapter, DXGKARG_CREAT
             d != NULL && ai->pPrivateDriverData != NULL &&
             ai->PrivateDriverDataSize >= sizeof(*d)) {
             al->Bo = MsmBoCreate(al->Size);
-            if (al->Bo != NULL) {
-                al->Desc.bo = al->Bo->Handle;
-                al->Desc.bo_offset = 0;
-                ((struct topazgpu_alloc *)ai->pPrivateDriverData)->bo = al->Desc.bo;
+            if (al->Bo == NULL) {
+                LogPrint("CreateAllocation: GDI texture MsmBoCreate(%llu) FAILED (%ux%u pitch=%u)\n",
+                         (ULONGLONG)al->Size, al->Desc.width, al->Desc.height, al->Desc.pitch);
+                ExFreePoolWithTag(al, A740_POOL_TAG);
+                for (ULONG j = 0; j < i; j++) {
+                    AllocRelease((A740_ALLOCATION *)A->pAllocationInfo[j].hAllocation);
+                    A->pAllocationInfo[j].hAllocation = NULL;
+                }
+                return STATUS_NO_MEMORY;
             }
+            al->Desc.bo = al->Bo->Handle;
+            al->Desc.bo_offset = 0;
+            ((struct topazgpu_alloc *)ai->pPrivateDriverData)->bo = al->Desc.bo;
         } else if (al->Desc.bo != 0) {
             SIZE_T checkSize = al->Desc.size != 0 ? (SIZE_T)al->Desc.size : PAGE_SIZE;
             al->Bo = MsmBoAcquire(al->Desc.bo);
@@ -1244,11 +1252,20 @@ static NTSTATUS APIENTRY TgDescribeAllocation(const HANDLE hAdapter, DXGKARG_DES
     }
     A->PrivateDriverFormatAttribute = 0;
     A->Rotation = D3DDDI_ROTATION_IDENTITY;
-    if ((al->Desc.flags & TOPAZGPU_ALLOC_F_PRIMARY) != 0u && ++descLog <= 20u) {
-        LogPrint("DescribeAllocation src=%u %ux%u fmt=%u hz=%u/%u kind=%u fl=0x%x\n",
+    if ((al->Desc.flags & TOPAZGPU_ALLOC_F_PRIMARY) != 0u) {
+        ULONG rot = (al->Desc.flags & TOPAZGPU_ALLOC_ROT_MASK) >> TOPAZGPU_ALLOC_ROT_SHIFT;
+        if (rot >= 1u && rot <= 4u) {
+            A->Rotation = (D3DDDI_ROTATION)rot;
+        } else if (A->Flags.CheckDisplayMode) {
+            A->Rotation = DispGetSourceRotation(al->Desc.vidpn);
+        }
+    }
+    if ((al->Desc.flags & TOPAZGPU_ALLOC_F_PRIMARY) != 0u &&
+        (++descLog <= 20u || A->Rotation != D3DDDI_ROTATION_IDENTITY)) {
+        LogPrint("DescribeAllocation src=%u %ux%u fmt=%u hz=%u/%u rot=%u kind=%u fl=0x%x\n",
                  al->Desc.vidpn, A->Width, A->Height, (ULONG)A->Format,
                  A->RefreshRate.Numerator, A->RefreshRate.Denominator,
-                 al->Desc.kind, A->Flags.Value);
+                 (ULONG)A->Rotation, al->Desc.kind, A->Flags.Value);
     }
     return STATUS_SUCCESS;
 }
@@ -1289,16 +1306,36 @@ static NTSTATUS APIENTRY TgGetStandardAllocationDriverData(const HANDLE hAdapter
         d.height = A->pCreateGdiSurfaceData->Height;
         d.format = A->pCreateGdiSurfaceData->Format;
         d.reserved[0] = A->pCreateGdiSurfaceData->Type;
-        A->pCreateGdiSurfaceData->Pitch = d.width * 4;
+        /* Adreno 740 / Turnip linear 2D textures require 256-byte row pitch alignment
+         * (e.g. 3048x2032 -> pitch 12288, size 24,969,216 B; 1524x1016 -> pitch 6144).
+         * Without alignment, DWM's OpenResource import of GDI redirection textures
+         * (such as desktop wallpaper) fails with VK_ERROR_INVALID_EXTERNAL_HANDLE. */
+        if (d.width <= 16384u &&
+            (A->pCreateGdiSurfaceData->Type == D3DKMDT_GDISURFACE_TEXTURE ||
+             A->pCreateGdiSurfaceData->Type == D3DKMDT_GDISURFACE_TEXTURE_CPUVISIBLE ||
+             A->pCreateGdiSurfaceData->Type == D3DKMDT_GDISURFACE_TEXTURE_CROSSADAPTER)) {
+            d.pitch = (d.width * 4u + 255u) & ~255u;
+        } else {
+            d.pitch = d.width * 4u;
+        }
+        A->pCreateGdiSurfaceData->Pitch = d.pitch;
         break;
     default:
         return STATUS_NOT_SUPPORTED;
     }
-    if (d.width > 16384u || d.height > 16384u) {
+    if (d.width == 0u || d.height == 0u || d.width > 16384u || d.height > 16384u) {
         return STATUS_INVALID_PARAMETER;
     }
-    d.pitch = d.width * 4;
-    d.size = d.pitch * d.height;
+    if (d.pitch == 0u) {
+        d.pitch = d.width * 4u;
+    }
+    {
+        ULONGLONG sz64 = (ULONGLONG)d.pitch * (ULONGLONG)d.height;
+        if (sz64 == 0ULL || sz64 > 0x20000000ULL) {
+            return STATUS_INVALID_PARAMETER;
+        }
+        d.size = (unsigned)sz64;
+    }
     if (A->pAllocationPrivateDriverData != NULL) {
         RtlCopyMemory(A->pAllocationPrivateDriverData, &d, sizeof(d));
     }
@@ -2499,7 +2536,7 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
     NTSTATUS st;
 
     LogOpen();
-    LogPrint("==== Adreno 740 WDDM 2.7 KMD v2.18.14.0 ====\n");
+    LogPrint("==== Adreno 740 WDDM 2.7 KMD v2.18.18.0 ====\n");
     LogFlush();
     MsmInit();
 

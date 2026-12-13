@@ -197,6 +197,7 @@ static BOOLEAN                  g_RightUsesSrcXy = FALSE;
 static BOOLEAN                  g_IntfTimingValid = FALSE;
 static ULONG                    g_IntfVtotal = 2198u;
 static volatile LONG            g_DisplayBlank = 0;
+static volatile LONG            g_Tgt0Visible = 1;
 static volatile LONG            g_FreezeInFb = 0;
 static volatile LONGLONG        g_ModeSwitchUntilQpc = 0;
 static volatile LONG            g_DfpsHoldLogCnt = 0;
@@ -690,11 +691,25 @@ static VOID DispRevertToSplashFbEx(BOOLEAN WaitLatch, A740_ALLOCATION *ExpectedA
             reverted = TRUE;
         }
         InterlockedExchange(&g_DirectFlipBusy, 0);
-        /* Wait >1 VSync (8.33 ms @ 120 Hz) so DPU9 latches splash FB before caller frees/unmaps old BO */
+        /* Wait until DPU9 latches splash FB CTL_FLUSH (up to 24 ms to cover 60 Hz 16.67 ms VBlank)
+         * before caller frees/unmaps old BO or tears down MDSS Stage-1 SMMU. */
         if (WaitLatch && reverted && KeGetCurrentIrql() == PASSIVE_LEVEL) {
-            LARGE_INTEGER latchDelay;
-            latchDelay.QuadPart = -100000LL; /* 10 ms */
-            KeDelayExecutionThread(KernelMode, FALSE, &latchDelay);
+            LARGE_INTEGER freq = { 0 }, t0 = KeQueryPerformanceCounter(&freq);
+            LONGLONG maxTicks = (freq.QuadPart > 0) ? ((freq.QuadPart * 24LL) / 1000LL) : 0LL;
+            LARGE_INTEGER stepDelay;
+            stepDelay.QuadPart = -20000LL; /* 2 ms poll */
+            for (ULONG iter = 0u; iter < 12u; iter++) {
+                KeDelayExecutionThread(KernelMode, FALSE, &stepDelay);
+                if (g_MdpVa != NULL && g_DispCcVa != NULL && IsG116GateOpenQuiet(g_DispCcVa)) {
+                    ULONG fl = MmioR32(g_MdpVa, g_ActiveCtlOff + DPU_CTL_FLUSH);
+                    if ((fl & g_ActiveFlushMask) == 0u) {
+                        break;
+                    }
+                }
+                if (maxTicks > 0LL && (KeQueryPerformanceCounter(NULL).QuadPart - t0.QuadPart) >= maxTicks) {
+                    break;
+                }
+            }
         }
     }
 }
@@ -2510,6 +2525,7 @@ NTSTATUS DispStart(PDXGKRNL_INTERFACE Dxgk)
     g_LastVsyncQpc = 0;
     g_TargetDbv = -1;
     g_AppliedDbv = -1;
+    InterlockedExchange(&g_Tgt0Visible, 1);
     RtlZeroMemory(g_PanelScan, sizeof(g_PanelScan));
     RtlZeroMemory(&g_DpScan, sizeof(g_DpScan));
     g_ScanPending = 0;
@@ -2777,6 +2793,10 @@ VOID DispStop(VOID)
     DispDpFreeStaging();
     g_DpFlipAlloc = NULL;
     g_FlipAlloc = NULL;
+    /* Restore native single-plane GOP scanout BEFORE clearing g_ActiveMpoPlan or
+     * restoring MDSS SMMU so DispMpoNeedsSinglePlaneReconfig() unstages any active
+     * QSEED4 / DMA overlay pipes cleanly before page tables are freed. */
+    DispRevertToSplashFb();
     RtlZeroMemory(g_MpoLayers, sizeof(g_MpoLayers));
     RtlZeroMemory(g_MpoLayerLatch, sizeof(g_MpoLayerLatch));
     for (ULONG l = 0u; l < DPU9_MPO_MAX_PLANES; l++) {
@@ -5647,6 +5667,18 @@ NTSTATUS DispSetPowerState(ULONG Uid, DEVICE_POWER_STATE Ps)
             if (KeGetCurrentIrql() == PASSIVE_LEVEL) {
                 if (g_ScanLockInit && g_FbVa != NULL && g_FbBytes > 0u) {
                     KeWaitForSingleObject(&g_ScanLock, Executive, KernelMode, FALSE, NULL);
+                    g_FlipAlloc = NULL;
+                    InterlockedExchange(&g_MpoActive, 0);
+                    InterlockedIncrement(&g_MpoLayerSeq);
+                    KeMemoryBarrier();
+                    for (ULONG l = 0u; l < DPU9_MPO_MAX_PLANES; l++) {
+                        g_MpoLayers[l].Enabled = FALSE;
+                        g_MpoLayers[l].Touched = FALSE;
+                        g_MpoLayers[l].Alloc = NULL;
+                    }
+                    KeMemoryBarrier();
+                    InterlockedIncrement(&g_MpoLayerSeq);
+                    InterlockedExchange(&g_MpoLastCommittedSeq, 0);
                     DispRevertToSplashFb();
                     RtlZeroMemory(g_FbVa, g_FbBytes);
                     g_ShadowDirty = TRUE;
@@ -5666,9 +5698,12 @@ NTSTATUS DispSetPowerState(ULONG Uid, DEVICE_POWER_STATE Ps)
                  * In "Second screen only", Target 0 enters D3 while Target 1 needs live VSync + F0. */
                 DispEnterLowPower();
             }
-        } else if (InterlockedCompareExchange(&g_Tgt0SrcId, 0, 0) < 0 &&
-                   InterlockedCompareExchange(&g_Tgt1SrcId, 0, 0) >= 0) {
-            /* Adapter D0 can resume DP while the internal panel is still absent. */
+        } else if (InterlockedCompareExchange(&g_Tgt0SrcId, 0, 0) < 0 ||
+                   InterlockedCompareExchange(&g_Tgt0Visible, 0, 0) == 0) {
+            /* Do NOT illuminate backlight or unblank while Target 0 is detached (tgt0Src=-1)
+             * or explicitly hidden (SetVidPnSourceVisibility vis=0) during S0ix wake:
+             * Windows keeps the panel hidden until CommitVidPn + SetVidPnSourceVisibility(vis=1)
+             * so the pre-sleep desktop never flashes before Lock Screen / LogonUI! */
             DispExitLowPower();
         } else {
             DispExitLowPower();
@@ -5738,6 +5773,18 @@ UINT DispGetSourceRefreshHz(UINT SrcId)
     return DispGetTargetHz();
 }
 
+D3DDDI_ROTATION DispGetSourceRotation(UINT SrcId)
+{
+    LONG t0 = InterlockedCompareExchange(&g_Tgt0SrcId, 0, 0);
+    if (t0 >= 0 && (LONG)SrcId == t0) {
+        ULONG norm = a740_rot_normalize((ULONG)InterlockedCompareExchange(&g_ActiveRotation, 0, 0));
+        if (norm >= 1u && norm <= 4u) {
+            return (D3DDDI_ROTATION)norm;
+        }
+    }
+    return D3DDDI_ROTATION_IDENTITY;
+}
+
 NTSTATUS DispSetVisibility(const DXGKARG_SETVIDPNSOURCEVISIBILITY *A)
 {
     static LONG s_LastVis0 = -1;
@@ -5792,6 +5839,7 @@ NTSTATUS DispSetVisibility(const DXGKARG_SETVIDPNSOURCEVISIBILITY *A)
     }
     if (forTgt0) {
         LONG v = A->Visible ? 1 : 0;
+        InterlockedExchange(&g_Tgt0Visible, v);
         if (InterlockedExchange(&s_LastVis0, v) != v) {
             LogPrint("disp: SetVidPnSourceVisibility(tgt0) src=%u vis=%u\n", A->VidPnSourceId, A->Visible);
         }
@@ -6325,6 +6373,7 @@ NTSTATUS DispCommitVidPn(PDXGKRNL_INTERFACE Dxgk, const DXGKARG_COMMITVIDPN *A)
     if (hasTgt0 && a740_rot_is_pinned(tgt0Rot)) {
         LONG prevRot = InterlockedExchange(&g_ActiveRotation, (LONG)tgt0Rot);
         if ((UINT)prevRot != tgt0Rot) {
+            DispInvalidateQseed();
             LogPrint("disp: CommitVidPn rotation %ld -> %u\n", prevRot, tgt0Rot);
         }
     }
@@ -6355,7 +6404,7 @@ NTSTATUS DispCommitVidPn(PDXGKRNL_INTERFACE Dxgk, const DXGKARG_COMMITVIDPN *A)
              srcW[0], srcH[0], srcW[1], srcH[1]);
 
     if (hasTgt0 && (hz == 60u || hz == 120u || hz == 144u)) {
-        LONG prev = InterlockedExchange(&g_TargetHz, (LONG)hz);
+        BOOLEAN hzOk = TRUE;
         if (g_HwPanelHz != hz) {
             /* Snapshot live desktop into g_FbVa ONLY on actual DFPS refresh-rate switches
              * so 120<->144Hz mode switches stay zero-flash without stalling ESC/fullscreen vis=0! */
@@ -6390,8 +6439,12 @@ NTSTATUS DispCommitVidPn(PDXGKRNL_INTERFACE Dxgk, const DXGKARG_COMMITVIDPN *A)
             }
             if (DispHwSetRefreshHz(hz)) {
                 g_HwPanelHz = hz;
+            } else {
+                hzOk = FALSE;
+                InterlockedExchange(&g_FreezeInFb, 0);
+                LogPrint("disp: HW DFPS switch -> %u Hz failed; keeping g_TargetHz=%u\n", hz, g_HwPanelHz);
             }
-            {
+            if (hzOk) {
                 LARGE_INTEGER qFreq = {0};
                 LARGE_INTEGER qNow = KeQueryPerformanceCounter(&qFreq);
                 if (qFreq.QuadPart > 0) {
@@ -6400,11 +6453,14 @@ NTSTATUS DispCommitVidPn(PDXGKRNL_INTERFACE Dxgk, const DXGKARG_COMMITVIDPN *A)
                 InterlockedExchange(&g_DfpsHoldLogCnt, 0);
             }
         }
-        if (prev != (LONG)hz && InterlockedCompareExchange(&g_VsyncEnabled, 0, 0) != 0) {
-            KIRQL vsIrql;
-            KeAcquireSpinLock(&g_VsyncLock, &vsIrql);
-            DispVsyncRecomputeLocked(TRUE);
-            KeReleaseSpinLock(&g_VsyncLock, vsIrql);
+        if (hzOk) {
+            LONG prev = InterlockedExchange(&g_TargetHz, (LONG)hz);
+            if (prev != (LONG)hz && InterlockedCompareExchange(&g_VsyncEnabled, 0, 0) != 0) {
+                KIRQL vsIrql;
+                KeAcquireSpinLock(&g_VsyncLock, &vsIrql);
+                DispVsyncRecomputeLocked(TRUE);
+                KeReleaseSpinLock(&g_VsyncLock, vsIrql);
+            }
         }
     }
     /* Route committed primary allocation independently to Target 0 and/or Target 1 */
@@ -6499,6 +6555,13 @@ NTSTATUS DispCommitVidPn(PDXGKRNL_INTERFACE Dxgk, const DXGKARG_COMMITVIDPN *A)
                 LogPrint("disp: Second-screen-only -> lowered internal NT36532E TDDI to 120Hz for active pen\n");
             }
         }
+    } else if (A->Flags.PathPowerTransition &&
+               InterlockedCompareExchange(&g_Tgt0Visible, 0, 0) == 0) {
+        /* Power-on CommitVidPn while Windows still holds SetVidPnSourceVisibility(vis=0):
+         * stay blanked with backlight off until SetVidPnSourceVisibility(vis=1) arrives so
+         * the pre-sleep primary is not flashed before Lock Screen / LogonUI takes over. */
+        LONG appliedDbv = InterlockedCompareExchange(&g_AppliedDbv, 0, 0);
+        if (appliedDbv < 0) DispInvalidateQseed();
     } else {
         LONG wasBlank = InterlockedExchange(&g_DisplayBlank, 0);
         LONG appliedDbv = InterlockedCompareExchange(&g_AppliedDbv, 0, 0);
@@ -8876,11 +8939,7 @@ VOID DispSetPanelStretchFill(ULONG StretchFill, BOOLEAN Persist)
         DispSavePanelStretchReg(val);
     }
     if (g_DispStarted && (ULONG)prev != val) {
-        while (InterlockedCompareExchange(&g_DirectFlipBusy, 1, 0) != 0) {
-            KeStallExecutionProcessor(1u);
-        }
-        g_ActiveMpoPlan.needs_reprogram = 1u;
-        InterlockedExchange(&g_DirectFlipBusy, 0);
+        DispInvalidateQseed();
         g_Tgt0LastScaledSrcW = 0u;
         g_Tgt0LastScaledSrcH = 0u;
         g_ShadowDirty = TRUE;

@@ -410,6 +410,7 @@ NTSTATUS DispSetSourceAddress(const DXGKARG_SETVIDPNSOURCEADDRESS *A);
 NTSTATUS DispSetVisibility(const DXGKARG_SETVIDPNSOURCEVISIBILITY *A);
 UINT     DispGetTargetHz(VOID);
 UINT     DispGetSourceRefreshHz(UINT SrcId);
+D3DDDI_ROTATION DispGetSourceRotation(UINT SrcId);
 ULONG    DispGetPanelStretchFill(VOID);
 VOID     DispSetPanelStretchFill(ULONG StretchFill, BOOLEAN Persist);
 NTSTATUS DispSetPowerState(ULONG Uid, DEVICE_POWER_STATE Ps);

@@ -111,6 +111,11 @@ struct topazgpu_escape {
 #define TOPAZGPU_ALLOC_F_PRIMARY     0x1
 #define TOPAZGPU_ALLOC_F_D3D12       0x2
 #define TOPAZGPU_ALLOC_F_PRESENT     0x4
+/* Primary display-mode rotation (D3DDDI_ROTATION 1..4) carried in unused flags bits [10:8]
+ * and DXGI_DDI_PRIMARY_NONPREROTATED in bit 11, preserving the 64-byte topazgpu_alloc ABI. */
+#define TOPAZGPU_ALLOC_ROT_SHIFT     8u
+#define TOPAZGPU_ALLOC_ROT_MASK      (7u << TOPAZGPU_ALLOC_ROT_SHIFT)
+#define TOPAZGPU_ALLOC_NONPREROT     (1u << 11)
 
 struct topazgpu_alloc {
     unsigned magic;
