@@ -1948,7 +1948,7 @@ static NTSTATUS APIENTRY TgBuildPagingBuffer(const HANDLE hAdapter, DXGKARG_BUIL
         A740_ALLOCATION *nrAl = (A740_ALLOCATION *)A->NotifyResidency.hAllocation;
         if (nrAl != NULL && nrAl->Desc.kind == TOPAZGPU_ALLOC_VIDMM_BO &&
             nrAl->Bo != NULL && nrAl->Bo->VidMmBacked &&
-            !A->NotifyResidency.Flags.Resident) {
+            !A->NotifyResidency.Resident) {
             MsmBoVidMmEvictPages(nrAl->Bo);
             if (nrAl->PtMdl != NULL) {
                 RtlZeroMemory(MmGetMdlPfnArray(nrAl->PtMdl), (nrAl->Size >> PAGE_SHIFT) * sizeof(PFN_NUMBER));
