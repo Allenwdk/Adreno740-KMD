@@ -157,7 +157,29 @@ static inline int a740_mpo3_validate_single_plane(
     return 1;
 }
 
-/* Target-aware abort predicate for DispWaitFlipFence():
+/* One budget per worker dispatch, shared across planes and replacements.
+ * Only a producer that used the entire budget may time out. Give a newer
+ * producer a fresh dispatch instead of charging it for an older frame. */
+typedef struct {
+    uint32_t fence, producers, slices;
+} A740_SCAN_WAIT;
+
+enum { A740_SCAN_WAIT_SLICE, A740_SCAN_REQUEUE, A740_SCAN_TIMEOUT };
+
+static inline int a740_scan_wait_next(A740_SCAN_WAIT *s, uint32_t fence, uint32_t max_slices)
+{
+    if (fence != s->fence) {
+        s->fence = fence;
+        ++s->producers;
+    }
+    if (s->slices >= max_slices)
+        return s->producers == 1 ? A740_SCAN_TIMEOUT : A740_SCAN_REQUEUE;
+    if (s->producers > 8u) return A740_SCAN_REQUEUE;
+    ++s->slices;
+    return A740_SCAN_WAIT_SLICE;
+}
+
+/* Target-aware abort predicate for scanout fence waits:
  * Target 0 (internal DSI) checks tgt0_blank; Target 1 (external DP) checks dp_active/dp_visible
  * and MUST NEVER abort when Target 0 is blanked in Second-screen-only mode! */
 static inline int a740_disp_flip_wait_aborted(

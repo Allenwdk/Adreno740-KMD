@@ -311,7 +311,7 @@ static BOOLEAN                  DispTryQseed4ScaledScanout(A740_ALLOCATION *Al, 
                                                            BOOLEAN AllowPassiveMap, BOOLEAN *OutAddrChanged,
                                                            ULONG *OutFrameBefore, ULONG *OutCtlFlushBefore);
 static BOOLEAN                  DispTryImmediateMpoCommit(LONG SnapSeq);
-static BOOLEAN                  DispCommitMpoSnapshotPassive(VOID);
+static BOOLEAN                  DispCommitMpoSnapshotPassive(ULONG *OutWaitFence);
 
 /* Active VidPN topology mapping: which VidPnSourceId drives each VidPnTargetId (-1 = inactive) */
 static volatile LONG            g_Tgt0SrcId = 0;
@@ -2770,7 +2770,7 @@ VOID DispAllocDestroyed(A740_ALLOCATION *Al)
     InterlockedExchange(&g_MpoLastCommittedSeq, 0);
 
     if (mpoHit) {
-        if (mpoHasRemaining && DispCommitMpoSnapshotPassive()) {
+        if (mpoHasRemaining && DispCommitMpoSnapshotPassive(NULL)) {
             /* Wait >1 VSync (10 ms @ 120 Hz) so DPU9 latches unstaging of the destroyed plane */
             if (KeGetCurrentIrql() == PASSIVE_LEVEL) {
                 LARGE_INTEGER latchDelay;
@@ -4098,52 +4098,71 @@ static BOOLEAN DispTryImmediateDirectFlip(A740_ALLOCATION *Al, PHYSICAL_ADDRESS 
     return TRUE;
 }
 
-/* Mainline Linux drm_atomic_helper_wait_for_fences() equivalent:
- * Wait in 50ms slices up to 2000ms (matching WDDM TdrDelay / 4x hangcheck) so heavy
- * frames (>200ms, e.g. VolumeShaderBM) NEVER flip an unrendered stale backbuffer (which
- * causes visible frame-rollback / twitching), while immediately yielding if superseded by
- * a newer flip or display blank. */
-static BOOLEAN DispWaitFlipFence(A740_ALLOCATION *Al,
-                                 PVOID volatile *ActiveFlipPtr,
-                                 ULONG WaitFence,
-                                 BOOLEAN IsDpTarget,
-                                 BOOLEAN *OutSuperseded)
-{
-    const ULONG sliceMs   = 50u;
-    const ULONG maxWaitMs = A740_CROSS_RING_SYNC_TIMEOUT_MS;
-    ULONG waitedMs = 0u;
+static ULONG DispPanelScanoutLocked(VOID);
+static ULONG DispDpScanoutLocked(VOID);
 
-    if (OutSuperseded != NULL) {
-        *OutSuperseded = FALSE;
-    }
-    if (WaitFence == 0u || HwIsFenceDonePublic(WaitFence)) {
-        return TRUE;
-    }
-    while (waitedMs < maxWaitMs) {
-        if (a740_disp_flip_wait_aborted(
-                g_DispStarted ? 1 : 0,
-                IsDpTarget ? 1 : 0,
-                InterlockedCompareExchange(&g_DisplayBlank, 0, 0) != 0 ? 1 : 0,
-                InterlockedCompareExchange(&g_DpActive, 0, 0) != 0 ? 1 : 0,
-                InterlockedCompareExchange(&g_DpVisible, 0, 0) != 0 ? 1 : 0)) {
-            return FALSE;
-        }
-        if (ActiveFlipPtr != NULL &&
-            InterlockedCompareExchangePointer(ActiveFlipPtr, NULL, NULL) != Al) {
-            if (OutSuperseded != NULL) {
-                *OutSuperseded = TRUE;
+static VOID DispAcknowledgePanelFlip(VOID)
+{
+    ULONGLONG id = (ULONGLONG)InterlockedCompareExchange64(&g_MpoPendingPresentId, 0, 0);
+    if (g_FlipAlloc != NULL || id != 0ULL)
+        DispRecordCommittedFlip(g_FlipAddr, id, FALSE, 0u, 0u, FALSE);
+    DispMpoSyncTouchedLayers(FALSE, 0u, 0u, 0u, FALSE);
+}
+
+/* Worker and EngThread fallback. The locked pass returns only an unresolved
+ * producer fence, never a borrowed allocation, layer snapshot or mapping.
+ * Consume a kick only immediately before rebuilding ALL live target state. */
+static VOID DispRunScanout(BOOLEAN IsDpTarget)
+{
+    volatile LONG *pending = IsDpTarget ? &g_DpScanPending : &g_ScanPending;
+    const ULONG sliceMs = 50u;
+    A740_SCAN_WAIT wait = {0};
+
+    for (;;) {
+        KeWaitForSingleObject(&g_ScanLock, Executive, KernelMode, FALSE, NULL);
+        InterlockedExchange(pending, 0);
+        if (!g_DispStarted) break;
+        ULONG fence = IsDpTarget ? DispDpScanoutLocked() : DispPanelScanoutLocked();
+        if (!fence) break;
+
+        int action = a740_scan_wait_next(&wait, fence, A740_CROSS_RING_SYNC_TIMEOUT_MS / sliceMs);
+        if (action == A740_SCAN_TIMEOUT) {
+            /* Retire the live PresentId without programming unfinished pixels.
+             * A racing kick belongs to the next pass. */
+            if (g_DispStarted && !*pending) {
+                if (IsDpTarget) {
+                    ULONGLONG id = (ULONGLONG)InterlockedCompareExchange64(&g_DpMpoPendingPresentId, 0, 0);
+                    DispDpRecordCommittedFlip(g_DpFlipAddr, id, FALSE, 0u, 0u, 0u, FALSE, NULL, FALSE);
+                } else {
+                    DispAcknowledgePanelFlip();
+                }
             }
-            return FALSE;
+            break;
         }
-        if (HwWaitFenceEx(WaitFence, sliceMs, FALSE)) {
-            return TRUE;
+        /* Keep the entire software queue visible to DispScanoutBusy (V2)
+         * until the next locked pass, including on the last retry. */
+        InterlockedExchange(pending, 1);
+        if (action == A740_SCAN_REQUEUE) {
+            if (KeGetCurrentThread() != g_ScanThread) DispKickScanout();
+            break;
         }
-        waitedMs += sliceMs;
+        KeReleaseMutex(&g_ScanLock, FALSE);
+        MsmNotifyScanout();
+        if (!a740_disp_flip_wait_aborted(g_DispStarted, IsDpTarget, g_DisplayBlank,
+                                         g_DpActive, g_DpVisible))
+            (void)HwWaitFenceEx(fence, sliceMs, FALSE);
+        /* Completion, timeout and supersession all require a fresh snapshot. */
     }
-    return HwIsFenceDonePublic(WaitFence);
+    KeReleaseMutex(&g_ScanLock, FALSE);
+    MsmNotifyScanout();
 }
 
 VOID DispScanoutWork(VOID)
+{
+    if (g_DispStarted) DispRunScanout(FALSE);
+}
+
+static ULONG DispPanelScanoutLocked(VOID)
 {
     A740_ALLOCATION *al;
     PHYSICAL_ADDRESS addr;
@@ -4152,29 +4171,12 @@ VOID DispScanoutWork(VOID)
     PMDL tmpMdl = NULL;
     ULONG srcPitch, copyW, copyH;
 
-    /* Consume the kick only after taking the lock used by the V2 snapshot. */
-    if (!g_DispStarted) return;
-    KeWaitForSingleObject(&g_ScanLock, Executive, KernelMode, FALSE, NULL);
-    InterlockedExchange(&g_ScanPending, 0);
-    if (!g_DispStarted || g_FbVa == NULL ||
-        InterlockedCompareExchange(&g_Tgt0SrcId, 0, 0) < 0) {
-        KeReleaseMutex(&g_ScanLock, FALSE);
-        return;
-    }
+    if (g_FbVa == NULL || InterlockedCompareExchange(&g_Tgt0SrcId, 0, 0) < 0)
+        return 0u;
     if (InterlockedCompareExchange(&g_DisplayBlank, 0, 0) != 0) {
-        /* Never starve Target 0's VSync flip/PresentId completion while SetVidPnSourceVisibility(0)
-         * is active during a mode or Clone switch; record the committed flip without touching FB. */
-        al = g_FlipAlloc;
-        addr = g_FlipAddr;
-        pendingId = (ULONGLONG)InterlockedCompareExchange64(&g_MpoPendingPresentId, 0, 0);
-        if (al != NULL || pendingId != 0ULL) {
-            DispRecordCommittedFlip(addr, pendingId, FALSE, 0u, 0u, FALSE);
-        }
-        if (InterlockedCompareExchange(&g_MpoActive, 0, 0) != 0) {
-            DispMpoSyncTouchedLayers(FALSE, 0u, 0u, 0u, FALSE);
-        }
-        KeReleaseMutex(&g_ScanLock, FALSE);
-        return;
+        /* Keep Target 0 PresentId completion alive during a mode or Clone switch. */
+        DispAcknowledgePanelFlip();
+        return 0u;
     }
 
     /* During a DFPS refresh-rate switch, Windows/DWM briefly presents 1-2 cleared all-black
@@ -4183,38 +4185,28 @@ VOID DispScanoutWork(VOID)
      * arrives (or 500 ms cap), while acknowledging PresentId so dxgkrnl never stalls. */
     if (InterlockedCompareExchange(&g_FreezeInFb, 0, 0) != 0) {
         A740_ALLOCATION *fAl = g_FlipAlloc;
-        PHYSICAL_ADDRESS fAddr = g_FlipAddr;
         ULONGLONG fPid = (ULONGLONG)InterlockedCompareExchange64(&g_MpoPendingPresentId, 0, 0);
         LARGE_INTEGER nowQpc = KeQueryPerformanceCounter(NULL);
         LONGLONG untilQpc = InterlockedCompareExchange64(&g_ModeSwitchUntilQpc, 0, 0);
         if (fAl != NULL && fAl->Bo != NULL) {
             ULONG waitFence = MsmPresentFence(fAl);
-            if (waitFence != 0u) {
-                (void)HwWaitFenceEx(waitFence, 30u, FALSE);
-            }
+            if (waitFence && !HwIsFenceDonePublic(waitFence)) return waitFence;
         }
         if (untilQpc != 0 && nowQpc.QuadPart < untilQpc && DispIsSampledBlack(fAl)) {
             if (InterlockedIncrement(&g_DfpsHoldLogCnt) <= 6) {
                 LogPrint("disp: DFPS hold-black-flip id=%llu (staying frozen in g_FbVa)\n", fPid);
             }
-            if (fAl != NULL || fPid != 0ULL) {
-                DispRecordCommittedFlip(fAddr, fPid, FALSE, 0u, 0u, FALSE);
-            }
-            if (InterlockedCompareExchange(&g_MpoActive, 0, 0) != 0) {
-                DispMpoSyncTouchedLayers(FALSE, 0u, 0u, 0u, FALSE);
-            }
-            KeReleaseMutex(&g_ScanLock, FALSE);
-            return;
+            DispAcknowledgePanelFlip();
+            return 0u;
         }
         InterlockedExchange(&g_FreezeInFb, 0);
         LogPrint("disp: DFPS unfreeze id=%llu (non-black or window ended)\n", fPid);
     }
     /* Try full hardware SM8550 DPU 9.0 Multi-Plane Overlay commit when MPO3 is active! */
+    ULONG producer = 0u;
     if (InterlockedCompareExchange(&g_MpoActive, 0, 0) != 0 &&
-        DispCommitMpoSnapshotPassive()) {
-        KeReleaseMutex(&g_ScanLock, FALSE);
-        MsmNotifyScanout();
-        return;
+        DispCommitMpoSnapshotPassive(&producer)) {
+        return producer;
     }
     al = g_FlipAlloc;
     addr = g_FlipAddr;
@@ -4222,25 +4214,10 @@ VOID DispScanoutWork(VOID)
     if (al != NULL && g_FbVa != NULL) {
         if (al->Bo != NULL) {
             ULONG waitFence = MsmPresentFence(al);
-            if (waitFence != 0u) {
-                BOOLEAN superseded = FALSE;
-                if (!DispWaitFlipFence(al, (PVOID volatile *)&g_FlipAlloc, waitFence, FALSE, &superseded)) {
-                    if (!superseded) {
-                        /* Never flip an unrendered stale backbuffer (prevents frame rollback/twitch);
-                         * keep current valid frame on panel while acknowledging DWM PresentId cleanly. */
-                        DispRecordCommittedFlip(addr, pendingId, FALSE, 0u, 0u, FALSE);
-                        DispMpoSyncTouchedLayers(FALSE, 0u, 0u, 0u, FALSE);
-                    }
-                    KeReleaseMutex(&g_ScanLock, FALSE);
-                    return;
-                }
-            }
+            if (waitFence && !HwIsFenceDonePublic(waitFence)) return waitFence;
         }
-        /* If a newer flip superseded 'al' while waiting on its GPU fence, never scan out stale 'al'! */
-        if (InterlockedCompareExchangePointer((PVOID volatile *)&g_FlipAlloc, NULL, NULL) != al) {
-            KeReleaseMutex(&g_ScanLock, FALSE);
-            return;
-        }
+        if (InterlockedCompareExchangePointer((PVOID volatile *)&g_FlipAlloc, NULL, NULL) != al)
+            return 0u;
         srcPitch = al->Desc.pitch ? al->Desc.pitch : g_PostInfo.Pitch;
         if (srcPitch >= 4u) {
             ULONG pitchW = srcPitch / 4u;
@@ -4259,8 +4236,7 @@ VOID DispScanoutWork(VOID)
                 DispMpoSyncTouchedLayers(addrChanged, frameBefore, ctlFlushBefore, g_ActiveFlushMask, g_IntfTimingValid);
                 g_ScanCount++;
                 g_ShadowDirty = TRUE;
-                KeReleaseMutex(&g_ScanLock, FALSE);
-                return;
+                return 0u;
             }
             if (!isNativeSize &&
                 DispTryQseed4ScaledScanout(al, srcPitch, srcW, srcH, TRUE, &addrChanged, &frameBefore, &ctlFlushBefore)) {
@@ -4268,8 +4244,7 @@ VOID DispScanoutWork(VOID)
                 DispMpoSyncTouchedLayers(addrChanged, frameBefore, ctlFlushBefore, g_ActiveFlushMask, g_IntfTimingValid);
                 g_ScanCount++;
                 g_ShadowDirty = TRUE;
-                KeReleaseMutex(&g_ScanLock, FALSE);
-                return;
+                return 0u;
             }
         }
         src = AllocPixels(al);
@@ -4572,7 +4547,7 @@ VOID DispScanoutWork(VOID)
             }
         }
     }
-    KeReleaseMutex(&g_ScanLock, FALSE);
+    return 0u;
 }
 
 VOID DispSystemDisplayEnable(VOID)
@@ -5140,14 +5115,16 @@ static BOOLEAN DispTryImmediateDpDirectFlip(A740_ALLOCATION *Al, PHYSICAL_ADDRES
 
 static VOID DispDpScanoutWork(VOID)
 {
+    if (g_DispStarted) DispRunScanout(TRUE);
+}
+
+static ULONG DispDpScanoutLocked(VOID)
+{
     A740_ALLOCATION *al;
     PHYSICAL_ADDRESS addr;
     A740_DP_HW_IO io;
 
-    if (!g_DispStarted) return;
-    KeWaitForSingleObject(&g_ScanLock, Executive, KernelMode, FALSE, NULL);
-    InterlockedExchange(&g_DpScanPending, 0);
-    if (!g_DispStarted || InterlockedCompareExchange(&g_DpActive, 0, 0) == 0 ||
+    if (InterlockedCompareExchange(&g_DpActive, 0, 0) == 0 ||
         InterlockedCompareExchange(&g_DpVisible, 0, 0) == 0) {
         /* Even while DP pipeline is quiesced/blanked (e.g. during unplug or mode-switch),
          * still retire pending PresentId/address so dxgkrnl never hits TDR 0x117 waiting on Target 1! */
@@ -5155,8 +5132,7 @@ static VOID DispDpScanoutWork(VOID)
             LONG64 pendingId = InterlockedCompareExchange64(&g_DpMpoPendingPresentId, 0, 0);
             DispDpRecordCommittedFlip(g_DpFlipAddr, (ULONGLONG)pendingId, FALSE, 0u, 0u, 0u, FALSE, NULL, TRUE);
         }
-        KeReleaseMutex(&g_ScanLock, FALSE);
-        return;
+        return 0u;
     }
 
     LONG64 dpPendingId = InterlockedCompareExchange64(&g_DpMpoPendingPresentId, 0, 0);
@@ -5170,23 +5146,10 @@ static VOID DispDpScanoutWork(VOID)
         ULONG srcH = al->Desc.height ? al->Desc.height : dstH;
         if (al->Bo != NULL) {
             ULONG waitFence = MsmPresentFence(al);
-            if (waitFence != 0u) {
-                BOOLEAN superseded = FALSE;
-                if (!DispWaitFlipFence(al, (PVOID volatile *)&g_DpFlipAlloc, waitFence, TRUE, &superseded)) {
-                    if (!superseded) {
-                        /* Never flip an unrendered stale backbuffer, while still promoting
-                         * latched PresentId/address so dxgkrnl never hits VSync TDR 0x117. */
-                        DispDpRecordCommittedFlip(addr, (ULONGLONG)dpPendingId, FALSE, 0u, 0u, 0u, FALSE, NULL, FALSE);
-                    }
-                    KeReleaseMutex(&g_ScanLock, FALSE);
-                    return;
-                }
-            }
+            if (waitFence && !HwIsFenceDonePublic(waitFence)) return waitFence;
         }
-        if (InterlockedCompareExchangePointer((PVOID volatile *)&g_DpFlipAlloc, NULL, NULL) != al) {
-            KeReleaseMutex(&g_ScanLock, FALSE);
-            return;
-        }
+        if (InterlockedCompareExchangePointer((PVOID volatile *)&g_DpFlipAlloc, NULL, NULL) != al)
+            return 0u;
         if (srcPitch >= 4u) {
             ULONG pitchW = srcPitch / 4u;
             ULONG sizeH = (ULONG)(al->Size / srcPitch);
@@ -5263,8 +5226,7 @@ static VOID DispDpScanoutWork(VOID)
                              g_DpZeroCopyCount, basePa, srcW, srcH, srcPitch, al->Desc.format,
                              (ULONGLONG)dpPendingId, p0, pMid, fcnt, intr);
                 }
-                KeReleaseMutex(&g_ScanLock, FALSE);
-                return;
+                return 0u;
             }
         }
 
@@ -5354,7 +5316,7 @@ static VOID DispDpScanoutWork(VOID)
             }
         }
     }
-    KeReleaseMutex(&g_ScanLock, FALSE);
+    return 0u;
 }
 
 VOID DispNotifyDpHotplug(BOOLEAN Connected)
@@ -8156,8 +8118,20 @@ static VOID DispYieldMpoSnapshot(VOID)
     MsmNotifyScanout();
 }
 
-/* PASSIVE_LEVEL MPO3 commit from DispScanoutWork (waits GPU fences + maps MDSS SMMU IOVAs) */
-static BOOLEAN DispCommitMpoSnapshotPassive(VOID)
+/* Allocation destruction must unstage synchronously before releasing the BO.
+ * Only this caller retains the mutex while draining the remaining planes. */
+static BOOLEAN DispWaitTeardownFence(ULONG Fence)
+{
+    for (ULONG ms = 0u; ms < A740_CROSS_RING_SYNC_TIMEOUT_MS; ms += 50u) {
+        if (!g_DispStarted || g_DisplayBlank) return FALSE;
+        if (HwWaitFenceEx(Fence, 50u, FALSE)) return TRUE;
+    }
+    return HwIsFenceDonePublic(Fence);
+}
+
+/* TRUE handles the flip (including a deferred producer wait), FALSE allows
+ * single-plane fallback. NULL OutWaitFence is synchronous destruction only. */
+static BOOLEAN DispCommitMpoSnapshotPassive(ULONG *OutWaitFence)
 {
     A740_MPO_LAYER_STATE snap[DPU9_MPO_MAX_PLANES];
     A740_MPO_PLANE_IN inPlanes[DPU9_MPO_MAX_PLANES];
@@ -8183,7 +8157,7 @@ static BOOLEAN DispCommitMpoSnapshotPassive(VOID)
     A740_MPO_LAYER_STATE readySnap[DPU9_MPO_MAX_PLANES];
     LONG readySeq = 0;
     BOOLEAN hasReady = FALSE;
-    BOOLEAN worker = (BOOLEAN)(KeGetCurrentThread() == g_ScanThread);
+    BOOLEAN worker = (BOOLEAN)(OutWaitFence != NULL && KeGetCurrentThread() == g_ScanThread);
     for (ULONG retry = 0u; retry < 8u; retry++) {
         if (!DispMpoSnapshotLayers(snap, &snapSeq)) {
             if (hasReady) break;
@@ -8221,40 +8195,21 @@ static BOOLEAN DispCommitMpoSnapshotPassive(VOID)
             /* Newer snapshot is still rendering on GPU; commit protected readySnap now! */
             break;
         }
-        BOOLEAN allReady = TRUE, resample = FALSE;
         for (ULONG l = 0u; l < DPU9_MPO_MAX_PLANES; l++) {
             if (!snap[l].Enabled || snap[l].Alloc == NULL || snap[l].Alloc->Bo == NULL) continue;
             if (!BoIsWc(snap[l].Alloc->Bo)) {
                 return FALSE; /* Never scan out a non-WC cached BO on non-coherent DPU9 */
             }
             ULONG waitFence = MsmPresentFence(snap[l].Alloc);
-            if (waitFence != 0u) {
-                BOOLEAN superseded = FALSE;
-                if (worker && !retry && !HwIsFenceDonePublic(waitFence)) {
-                    /* Wait on the scalar fence only. A newer flip may replace
-                     * this image or destruction may invalidate the allocation.
-                     * Bound resampling to one pass to avoid producer starvation. */
-                    DispYieldMpoSnapshot();
-                    BOOLEAN ready = DispWaitFlipFence(NULL, NULL, waitFence, FALSE, NULL);
-                    KeWaitForSingleObject(&g_ScanLock, Executive, KernelMode, FALSE, NULL);
-                    if (!ready || !g_DispStarted || !g_MpoActive || g_DisplayBlank ||
-                        g_FreezeInFb || g_Tgt0SrcId < 0 || DispIsTarget0CloneMode() ||
-                        !g_ZeroCopyHwVerified || !g_MdpVa || !g_DispCcVa || g_LutActive)
-                        return TRUE;
-                    panelW = g_PostInfo.Width ? g_PostInfo.Width : SHENG_FB_WIDTH;
-                    panelH = g_PostInfo.Height ? g_PostInfo.Height : SHENG_FB_HEIGHT;
-                    resample = TRUE;
-                    break;
+            if (waitFence && !HwIsFenceDonePublic(waitFence)) {
+                /* No protected readySnap exists on this branch. Unwind the
+                 * entire plan before waiting, on every plane and retry. */
+                if (OutWaitFence != NULL) {
+                    *OutWaitFence = waitFence;
+                    return TRUE;
                 }
-                if (!DispWaitFlipFence(snap[l].Alloc, NULL, waitFence, FALSE, &superseded)) {
-                    allReady = FALSE;
-                    break;
-                }
+                if (!DispWaitTeardownFence(waitFence)) return FALSE;
             }
-        }
-        if (resample) continue;
-        if (!allReady) {
-            return FALSE;
         }
         RtlCopyMemory(readySnap, snap, sizeof(readySnap));
         readySeq = snapSeq;
