@@ -1297,6 +1297,7 @@ static BOOLEAN UkeUsbPhyRouteDpAux(LONG Lane)
 }
 #endif
 
+#ifndef ADRENO_TARGET_UKE
 /*
  * Check whether SM8550 DWC3 USB30 host controller (0x0A600000) is active with
  * an attached/training USB 2.0 (PORTSC0) or USB 3.0 (PORTSC1) hub/device.
@@ -1353,6 +1354,7 @@ static BOOLEAN DpDetectUsbDeviceAttached(DP_KERNEL_IO_CTX *k)
              mstr, snps, cmd, p0, p1, p1Pls, attached ? 1u : 0u);
     return attached;
 }
+#endif
 
 static VOID DpProcessAltModeEvent(const A740_DP_ALTMODE_EVENT *ev)
 {

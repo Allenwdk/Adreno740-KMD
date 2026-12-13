@@ -1343,7 +1343,7 @@ static VOID MsmLogBoSummaryLocked(PCSTR Tag)
         if (b->Madv == MSM_MADV_DONTNEED) dnKb += kb;
         else willKb += kb;
         if (hasMaps) mappedKb += kb;
-        if (b->Refs > 1u) multiRefKb += kb;
+        if (b->Refs > 1) multiRefKb += kb;
         if (b->Size >= (16ULL * 1024ULL * 1024ULL)) {
             big16Cnt++;
             big16Kb += kb;
@@ -3493,8 +3493,8 @@ NTSTATUS MsmEscape(struct topazgpu_escape *E, PVOID Owner)
         g_SubmitQueues[slot].Owner = Owner;
         sq->id = slot;
         if (g_SubmitQueues[slot].Prio != 2u) {
-            static ULONG s_PrioSqLogs = 0;
-            if (InterlockedIncrement((volatile LONG *)&s_PrioSqLogs) <= 12u) {
+            static volatile LONG s_PrioSqLogs = 0;
+            if (InterlockedIncrement(&s_PrioSqLogs) <= 12) {
                 LogPrint("msm: SUBMITQUEUE_NEW id=%u prio=%u (req=%u)\n",
                          slot, g_SubmitQueues[slot].Prio, sq->prio);
             }

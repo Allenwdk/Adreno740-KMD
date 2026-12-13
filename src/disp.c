@@ -163,7 +163,6 @@ static ULONG                    g_OrigLeftUnpack = DPU_SSPP_UNPACK_BGRA;
 static ULONG                    g_OrigRightUnpack = DPU_SSPP_UNPACK_BGRA;
 static ULONG                    g_CurLeftUnpack = DPU_SSPP_UNPACK_BGRA;
 static ULONG                    g_CurRightUnpack = DPU_SSPP_UNPACK_BGRA;
-static BOOLEAN                  g_OrigUnpackValid = FALSE;
 static ULONG                    g_OrigLm0Op = 0u;
 static ULONG                    g_OrigLm1Op = (1u << 31);
 static BOOLEAN                  g_MpoTopologyVerified = FALSE;
@@ -256,8 +255,10 @@ static volatile LONG            g_MpoActive = 0;
 #define DSI6G_TIMING_DB_MODE        0x01E8u
 #define DSI6G_TPG_DMA_FIFO_RESET    0x01ECu
 
+#ifndef ADRENO_TARGET_UKE
 static ULONG g_IntfBootHtotal = 752u;
 static ULONG g_IntfBootVtotal = 2198u;
+#endif
 
 static BOOLEAN DispHwSetRefreshHz(UINT Hz);
 static VOID DispDpScanoutWork(VOID);
@@ -274,7 +275,6 @@ static VOID DispDpFreeStaging(VOID);
 static BOOLEAN DispDpPipelineEnable(const A740_DP_TIMING *Timing);
 static VOID DispDpMakeMdpIo(A740_DP_HW_IO *io);
 static volatile LONG            g_MpoPlaneCount = 0;
-static volatile ULONGLONG       g_MpoPresentIds[4] = { 0, 0, 0, 0 };
 static volatile ULONG           g_MpoLayerIds[4] = { 0, 1, 2, 3 };
 static volatile LONG64          g_MpoPendingPresentId = 0;
 static volatile LONG64          g_MpoCommittedPresentId = 0;
@@ -2803,7 +2803,6 @@ NTSTATUS DispStart(PDXGKRNL_INTERFACE Dxgk, BOOLEAN DpuLine)
         g_DirectFlipCount = 0;
         g_LastDirectPa = 0;
         g_ZeroCopyHwVerified = FALSE;
-        g_OrigUnpackValid = FALSE;
         g_MpoTopologyVerified = FALSE;
         /* Auto-discover exact active DPU 9.0 SSPP pipes & CTL_n carrying ABL splash FB
          * (mainline dpu_9_0_sm8550.h, dpu_hw_ctl.c CTL_FETCH_PIPE_ACTIVE=0x0FC,
@@ -2865,7 +2864,6 @@ NTSTATUS DispStart(PDXGKRNL_INTERFACE Dxgk, BOOLEAN DpuLine)
                 g_OrigRightUnpack = MmioR32(g_MdpVa, rightOff + DPU_SSPP_SRC_UNPACK_PATTERN);
                 g_CurLeftUnpack = g_OrigLeftUnpack;
                 g_CurRightUnpack = g_OrigRightUnpack;
-                g_OrigUnpackValid = TRUE;
                 g_OrigLm0Op = MmioR32(g_MdpVa, DPU9_MPO_LM0_OFF + DPU9_MPO_LM_OP_MODE);
                 g_OrigLm1Op = MmioR32(g_MdpVa, DPU9_MPO_LM1_OFF + DPU9_MPO_LM_OP_MODE);
                 g_ActiveCtlOff = ctlOff;
@@ -2921,8 +2919,10 @@ NTSTATUS DispStart(PDXGKRNL_INTERFACE Dxgk, BOOLEAN DpuLine)
                     ULONG lcnt = MmioR32(g_MdpVa, DPU_INTF1_OFFSET + DPU_INTF_LINE_COUNT_REG);
                     ULONG fcnt = MmioR32(g_MdpVa, DPU_INTF1_OFFSET + DPU_INTF_FRAME_COUNT_REG);
                     g_IntfVtotal = vtotal;
+#ifndef ADRENO_TARGET_UKE
                     g_IntfBootHtotal = htotal;
                     g_IntfBootVtotal = vtotal;
+#endif
                     g_IntfTimingValid = TRUE;
                     LogPrint("disp: DPU9 INTF1 LIVE en=%u htotal=%u vtotal=%u line=%u frame=%u (PLL active)\n",
                              en, htotal, vtotal, lcnt, fcnt);
@@ -3330,7 +3330,6 @@ static BOOLEAN DispIsBoScanningWithFlipInFlight(const A740_BO *Bo, BOOLEAN Allow
 VOID DispAllocDestroyed(A740_ALLOCATION *Al)
 {
     BOOLEAN mpoHit = FALSE;
-    BOOLEAN mpoHasRemaining = FALSE;
     BOOLEAN dpBoHit = FALSE;
     if (!g_DispStarted || Al == NULL) {
         return;
@@ -6859,7 +6858,7 @@ static VOID DispInspectVidPnTopology(PDXGKRNL_INTERFACE Dxgk, D3DKMDT_HVIDPN Vid
     }
 }
 
-
+#ifndef ADRENO_TARGET_UKE
 static VOID DispDsiResetCmdFifo(volatile UCHAR *Dsi)
 {
     MmioW32(Dsi, DSI6G_TPG_CTRL, 0u);
@@ -6958,6 +6957,8 @@ static BOOLEAN DispDsiSendBroadcastHsDcs(volatile UCHAR *Dsi0, volatile UCHAR *D
     return done;
 }
 
+#endif
+
 /*
  * Seamless hardware 60Hz / 120Hz / 144Hz DFPS switching for Xiaomi Pad 6S Pro (N81A_PANEL_PA, NT36532E Dual-DSI 3:1 DSC).
  * Exact sequence matching Xiaomi SM8550 sde_encoder.c (N81A_PANEL_PA) + dtbo.img (identical ~198.4 MHz PLL):
@@ -6972,6 +6973,7 @@ static BOOLEAN DispDsiSendBroadcastHsDcs(volatile UCHAR *Dsi0, volatile UCHAR *D
  */
 static BOOLEAN DispHwSetRefreshHz(UINT Hz)
 {
+#ifndef ADRENO_TARGET_UKE
     /* Official Xiaomi sheng dtbo.img qcom,mdss-dsi-timing-switch-video-command (dsi_hs_mode):
      * MSM embedded packet format: [WC_LSB, WC_MSB, DT=0x39, flags(0x40=LONG, 0xC0=LAST|LONG)], [cmd, val, 0xFF, 0xFF] */
     static const ULONG kCmd144[6] = {
@@ -6989,6 +6991,7 @@ static BOOLEAN DispHwSetRefreshHz(UINT Hz)
         0x40390002u, 0xFFFF01FBu,
         0xC0390002u, 0xFFFF80B2u
     };
+#endif
     static const ULONG kIntfOff[2] = { DPU_INTF1_OFFSET, DPU_INTF2_OFFSET };
 #ifdef ADRENO_TARGET_UKE
     ULONG newVtotal = (Hz == 60u) ? 4620u : 2310u;
