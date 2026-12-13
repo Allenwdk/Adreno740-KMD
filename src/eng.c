@@ -227,7 +227,7 @@ static VOID Blt(const A740_CMD *C)
         return;
     }
     if (C->Src->Bo != NULL) {
-        ULONG waitFence = MsmBoMaxInFlightFence(C->Src->Bo);
+        ULONG waitFence = MsmPresentFence(C->Src);
         if (waitFence != 0u && !HwIsFenceDonePublic(waitFence)) {
             (void)HwWaitFenceEx(waitFence, 250u, FALSE);
         }

@@ -215,6 +215,10 @@ typedef struct _A740_MPO_PLANE_IN {
     uint32_t iova_base;      /* 32-bit MDSS IOVA (0 allowed in CheckMPO3 validation-only mode) */
 } A740_MPO_PLANE_IN;
 
+void a740_mpo_fit_primary(A740_MPO_PLANE_IN *p, uint32_t W, uint32_t H);
+int a740_mpo_map_to_panel(A740_MPO_PLANE_IN *p, uint32_t sw, uint32_t sh,
+                          uint32_t pw, uint32_t ph);
+
 /* Planned hardware register configuration for a single active SSPP */
 typedef struct _A740_MPO_HW_PIPE {
     uint8_t  pipe_id;        /* A740_DPU9_PIPE_ID (0..7) */
