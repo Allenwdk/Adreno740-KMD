@@ -150,6 +150,23 @@ static inline A740_VIEWPORT a740_viewport(uint32_t sw, uint32_t sh,
     return v;
 }
 
+/* Optional stretch-to-fill variant: when stretch_fill is non-zero, fills the
+ * entire physical panel (0,0..pw,ph) without letterbox or pillarbox bars. */
+static inline A740_VIEWPORT a740_viewport_ex(uint32_t sw, uint32_t sh,
+                                             uint32_t pw, uint32_t ph,
+                                             uint32_t rot, uint32_t stretch_fill)
+{
+    A740_VIEWPORT v = {0, 0, pw, ph};
+    if (!sw || !sh || !pw || !ph) {
+        v.w = v.h = 0;
+        return v;
+    }
+    if (stretch_fill) {
+        return v;
+    }
+    return a740_viewport(sw, sh, pw, ph, rot);
+}
+
 static inline uint32_t a740_rot_map_pixel(
     uint32_t px_val,
     int is_rgba,
@@ -187,7 +204,7 @@ static inline uint32_t a740_rot_map_pixel(
  *
  * Returns number of dirty tile-rows written to dst_fb.
  */
-static inline uint32_t a740_rot_blit_32x32(
+static inline uint32_t a740_rot_blit_32x32_ex(
     uint32_t rot,
     const uint8_t *src,
     uint32_t src_w,
@@ -204,7 +221,8 @@ static inline uint32_t a740_rot_blit_32x32(
     const uint32_t *lut_r,
     const uint32_t *lut_g,
     const uint32_t *lut_b,
-    uint32_t tile_buf[32][32]
+    uint32_t tile_buf[32][32],
+    uint32_t stretch_fill
 )
 {
     uint32_t dirty_spans = 0u;
@@ -219,7 +237,7 @@ static inline uint32_t a740_rot_blit_32x32(
         return 0u;
     }
 
-    A740_VIEWPORT v = a740_viewport(src_w, src_h, fb_w, fb_h, rot);
+    A740_VIEWPORT v = a740_viewport_ex(src_w, src_h, fb_w, fb_h, rot, stretch_fill);
     int swap = a740_rot_is_portrait(rot);
     uint32_t rw = swap ? src_h : src_w, rh = swap ? src_w : src_h;
     for (ty = 0u; ty < fb_h; ty += 32u) {
@@ -285,6 +303,32 @@ static inline uint32_t a740_rot_blit_32x32(
         }
     }
     return dirty_spans;
+}
+
+static inline uint32_t a740_rot_blit_32x32(
+    uint32_t rot,
+    const uint8_t *src,
+    uint32_t src_w,
+    uint32_t src_h,
+    uint32_t src_pitch,
+    uint8_t *dst_fb,
+    uint8_t *shadow,
+    uint32_t fb_w,
+    uint32_t fb_h,
+    uint32_t fb_pitch,
+    int force_all,
+    int is_rgba,
+    int lut_active,
+    const uint32_t *lut_r,
+    const uint32_t *lut_g,
+    const uint32_t *lut_b,
+    uint32_t tile_buf[32][32]
+)
+{
+    return a740_rot_blit_32x32_ex(rot, src, src_w, src_h, src_pitch,
+                                  dst_fb, shadow, fb_w, fb_h, fb_pitch,
+                                  force_all, is_rgba, lut_active,
+                                  lut_r, lut_g, lut_b, tile_buf, 0u);
 }
 
 #endif /* A740_DISP_ROTATE_H */

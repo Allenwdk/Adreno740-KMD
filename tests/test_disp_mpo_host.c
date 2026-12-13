@@ -866,6 +866,55 @@ static void test_qseed_fallback(void)
     check_golden_vig(&m, 1, 0);
 }
 
+static void test_stretch_fill_and_sharp_de(void)
+{
+    /* 1. 1920x1080 stretched to 3048x2032: zero black bars + stronger QSEED4 DE (>=1.8x vertical) */
+    A740_MPO_PLANE_IN in = make_rgb_plane(0, A740_MPO_FMT_X8R8G8B8, 0, 0, 0, 1920, 1080, 0x40000000U);
+    CHECK(a740_mpo_map_to_panel_ex(&in, 1920, 1080, 3048, 2032, 1u));
+    CHECK(in.dst_l == 0 && in.dst_t == 0 && in.dst_r == 3048 && in.dst_b == 2032);
+
+    A740_MPO_FRAME_PLAN stretch_plan, fit_plan;
+    CHECK(a740_mpo_plan_frame(&in, 1, 3048, 2032, 1, 0, 0, 1, &stretch_plan, NULL));
+    CHECK(stretch_plan.pipe_count == 2);
+    CHECK(stretch_plan.pipes[0].out_w == 1524 && stretch_plan.pipes[0].out_h == 2032 && stretch_plan.pipes[0].out_y == 0);
+    CHECK(stretch_plan.pipes[1].out_w == 1524 && stretch_plan.pipes[1].out_h == 2032 && stretch_plan.pipes[1].out_y == 0);
+    CHECK(stretch_plan.pipes[0].qseed_de_enabled && stretch_plan.pipes[0].qseed_de_sharpen == 0x00100010U);
+    CHECK(stretch_plan.pipes[0].qseed_de_threshold == 0x02000020U);
+
+    /* 2. Switching between stretched and aspect-fit must force a full QSEED4 reconfig */
+    A740_MPO_PLANE_IN fit_in = make_rgb_plane(0, A740_MPO_FMT_X8R8G8B8, 0, 0, 0, 1920, 1080, 0x40000000U);
+    CHECK(a740_mpo_map_to_panel_ex(&fit_in, 1920, 1080, 3048, 2032, 0u));
+    CHECK(fit_in.dst_t == 158 && fit_in.dst_b == 1872);
+    CHECK(a740_mpo_plan_frame(&fit_in, 1, 3048, 2032, 1, 0, 0, 1, &fit_plan, NULL));
+    CHECK(fit_plan.pipes[0].qseed_de_sharpen == 0x000C000CU);
+
+    MOCK_MDP m = {0};
+    A740_MPO_LUT_CACHE cache;
+    A740_MPO_HW_IO io = { &m, mock_rd32, mock_wr32, &cache };
+    A740_MPO_COMMIT_RESULT res;
+    a740_mpo_invalidate_hw(&cache, NULL);
+    a740_mpo_commit_plan(&io, &fit_plan, NULL, 0, 0, &res);
+    CHECK(res.full_reconfig);
+    m.write_cnt = 0;
+    a740_mpo_commit_plan(&io, &stretch_plan, &fit_plan, 0, 0, &res);
+    CHECK(res.full_reconfig && !res.fast_iflip);
+
+    /* 3. 4:3 (1440x1080) stretched to 3048x2032 eliminates left/right bars */
+    A740_MPO_PLANE_IN p43 = make_rgb_plane(0, A740_MPO_FMT_X8R8G8B8, 0, 0, 0, 1440, 1080, 0x40000000U);
+    CHECK(a740_mpo_map_to_panel_ex(&p43, 1440, 1080, 3048, 2032, 1u));
+    CHECK(p43.dst_l == 0 && p43.dst_t == 0 && p43.dst_r == 3048 && p43.dst_b == 2032);
+    CHECK(a740_mpo_plan_frame(&p43, 1, 3048, 2032, 1, 0, 0, 1, &stretch_plan, NULL));
+    CHECK(stretch_plan.pipe_count == 2 && stretch_plan.pipes[0].qseed_de_sharpen == 0x00100010U);
+
+    /* 4. a740_mpo_fit_primary_ex leaves full-panel dst intact when stretch_fill=1 */
+    A740_MPO_PLANE_IN fs = make_rgb_plane(0, A740_MPO_FMT_X8R8G8B8, 0, 0, 0, 1920, 1080, 0x40000000U);
+    fs.dst_r = 3048; fs.dst_b = 2032;
+    a740_mpo_fit_primary_ex(&fs, 3048, 2032, 1u);
+    CHECK(fs.dst_l == 0 && fs.dst_t == 0 && fs.dst_r == 3048 && fs.dst_b == 2032);
+    a740_mpo_fit_primary_ex(&fs, 3048, 2032, 0u);
+    CHECK(fs.dst_t == 158 && fs.dst_b == 1872);
+}
+
 int main(void)
 {
     test_qseed_golden_and_residency();
@@ -874,6 +923,7 @@ int main(void)
     test_qseed_phase_and_fetch();
     test_qseed_fallback();
     test_scaled_desktop();
+    test_stretch_fill_and_sharp_de();
     test_single_plane_fullscreen();
     test_two_plane_alpha_and_iflip();
     test_four_planes_all_pairs();

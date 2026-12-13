@@ -176,6 +176,13 @@ static void test_scaled_pointer(void)
     assert(v.x == 158 && v.y == 0 && v.w == 1714 && v.h == 3048);
     v = a740_viewport(1024, 768, 3048, 2032, A740_ROT_IDENTITY);
     assert(v.x == 168 && v.w == 2710 && v.h == 2032);
+    /* Stretch-to-fill eliminates both top/bottom (16:9) and left/right (4:3) bars */
+    v = a740_viewport_ex(1920, 1080, 3048, 2032, A740_ROT_IDENTITY, 1u);
+    assert(v.x == 0 && v.y == 0 && v.w == 3048 && v.h == 2032);
+    v = a740_viewport_ex(1440, 1080, 3048, 2032, A740_ROT_IDENTITY, 1u);
+    assert(v.x == 0 && v.y == 0 && v.w == 3048 && v.h == 2032);
+    v = a740_viewport_ex(1920, 1080, 3048, 2032, A740_ROT_IDENTITY, 0u);
+    assert(v.x == 0 && v.y == 158 && v.w == 3048 && v.h == 1714);
 }
 
 int main(void)

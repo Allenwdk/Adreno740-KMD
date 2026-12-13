@@ -45,6 +45,55 @@ static BOOLEAN                  g_BacklightLockInit = FALSE;
 static KSPIN_LOCK               g_VsyncLock;
 static KSPIN_LOCK               g_DirectFlipLock;
 static BOOLEAN                  g_DispStarted = FALSE;
+static volatile LONG            g_PanelStretchFill = 0;
+
+ULONG DispGetPanelStretchFill(VOID)
+{
+    return (ULONG)InterlockedCompareExchange(&g_PanelStretchFill, 0, 0);
+}
+
+static VOID DispLoadPanelStretchReg(VOID)
+{
+    UNICODE_STRING keyPath, valName;
+    OBJECT_ATTRIBUTES oa;
+    HANDLE hKey = NULL;
+    UCHAR buf[sizeof(KEY_VALUE_PARTIAL_INFORMATION) + sizeof(ULONG)];
+    ULONG retLen = 0u;
+
+    if (KeGetCurrentIrql() != PASSIVE_LEVEL) return;
+    RtlInitUnicodeString(&keyPath, L"\\Registry\\Machine\\SYSTEM\\CurrentControlSet\\Services\\Adreno740\\Parameters");
+    InitializeObjectAttributes(&oa, &keyPath, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, NULL, NULL);
+    if (!NT_SUCCESS(ZwOpenKey(&hKey, KEY_READ, &oa)) || hKey == NULL) return;
+    RtlInitUnicodeString(&valName, L"PanelStretchFill");
+    if (NT_SUCCESS(ZwQueryValueKey(hKey, &valName, KeyValuePartialInformation, buf, sizeof(buf), &retLen))) {
+        KEY_VALUE_PARTIAL_INFORMATION *kv = (KEY_VALUE_PARTIAL_INFORMATION *)buf;
+        if (kv->Type == REG_DWORD && kv->DataLength >= sizeof(ULONG)) {
+            ULONG val = 0u;
+            RtlCopyMemory(&val, kv->Data, sizeof(ULONG));
+            InterlockedExchange(&g_PanelStretchFill, val ? 1 : 0);
+        }
+    }
+    ZwClose(hKey);
+}
+
+static VOID DispSavePanelStretchReg(ULONG StretchFill)
+{
+    UNICODE_STRING keyPath, valName;
+    OBJECT_ATTRIBUTES oa;
+    HANDLE hKey = NULL;
+    ULONG disp = 0u;
+    ULONG val = StretchFill ? 1u : 0u;
+
+    if (KeGetCurrentIrql() != PASSIVE_LEVEL) return;
+    RtlInitUnicodeString(&keyPath, L"\\Registry\\Machine\\SYSTEM\\CurrentControlSet\\Services\\Adreno740\\Parameters");
+    InitializeObjectAttributes(&oa, &keyPath, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, NULL, NULL);
+    if (!NT_SUCCESS(ZwCreateKey(&hKey, KEY_WRITE, &oa, 0u, NULL, REG_OPTION_NON_VOLATILE, &disp)) || hKey == NULL) {
+        return;
+    }
+    RtlInitUnicodeString(&valName, L"PanelStretchFill");
+    (void)ZwSetValueKey(hKey, &valName, 0u, REG_DWORD, &val, sizeof(val));
+    ZwClose(hKey);
+}
 static BOOLEAN                  g_TimerResSet = FALSE;
 static volatile LONG            g_VsyncEnabled = 0;
 static volatile LONG            g_TargetHz = 120;
@@ -2573,6 +2622,7 @@ NTSTATUS DispStart(PDXGKRNL_INTERFACE Dxgk)
     DpInitAndProbe();
 
     InterlockedExchange(&g_DispLowPower, 0);
+    DispLoadPanelStretchReg();
     if (g_DispPowerCbReg == NULL) {
         NTSTATUS pst = PoRegisterPowerSettingCallback(
             NULL, &kDispGuidConsoleDisplayState, DispConsoleDisplayCb, NULL, &g_DispPowerCbReg);
@@ -3373,6 +3423,17 @@ static VOID DispComputeAspectRect(ULONG SrcW, ULONG SrcH, ULONG DstW, ULONG DstH
     *OutH = v.h;
 }
 
+static VOID DispComputePanelRect(ULONG SrcW, ULONG SrcH, ULONG DstW, ULONG DstH,
+                                 ULONG *OutX, ULONG *OutY, ULONG *OutW, ULONG *OutH)
+{
+    A740_VIEWPORT v = a740_viewport_ex(SrcW, SrcH, DstW, DstH, A740_ROT_IDENTITY,
+                                       DispGetPanelStretchFill());
+    *OutX = v.x;
+    *OutY = v.y;
+    *OutW = v.w;
+    *OutH = v.h;
+}
+
 /* Single-pass fused dirty-row Clone blit: reads each cached source row ONCE, skips unchanged rows
  * via g_ShadowVa (0 extra RAM!), and scales dirty rows to BOTH Target 0 and Target 1 in one pass! */
 static VOID DispBlitCloneSlice(CLONE_SLICE_JOB *Job, ULONG *RowBuf)
@@ -3462,7 +3523,7 @@ static ULONG DispBlitCloneDualDirty(
 
     RtlZeroMemory(curDirtyBits, sizeof(curDirtyBits));
 
-    DispComputeAspectRect(SrcW, SrcH, Dst0W, Dst0H, &ox0, &oy0, &ow0, &oh0);
+    DispComputePanelRect(SrcW, SrcH, Dst0W, Dst0H, &ox0, &oy0, &ow0, &oh0);
     DispComputeAspectRect(SrcW, SrcH, Dst1W, Dst1H, &ox1, &oy1, &ow1, &oh1);
 
     for (ULONG x = 0u; x < ow0; x++) {
@@ -3551,7 +3612,8 @@ static VOID DispLoadScaleSrcRow(ULONG *DstBuf, const UCHAR *Src, ULONG Sy, ULONG
 
 static VOID DispBlitScaledAspect(PUCHAR Dst, ULONG DstW, ULONG DstH, ULONG DstPitch,
                                  const UCHAR *Src, ULONG SrcW, ULONG SrcH, ULONG SrcPitch,
-                                 BOOLEAN IsRgba, BOOLEAN UseLut, BOOLEAN ClearBorders)
+                                 BOOLEAN IsRgba, BOOLEAN UseLut, BOOLEAN ClearBorders,
+                                 BOOLEAN StretchFill)
 {
     ULONG outW, outH, outX, outY;
 
@@ -3560,7 +3622,11 @@ static VOID DispBlitScaledAspect(PUCHAR Dst, ULONG DstW, ULONG DstH, ULONG DstPi
         return;
     }
 
-    DispComputeAspectRect(SrcW, SrcH, DstW, DstH, &outX, &outY, &outW, &outH);
+    if (StretchFill) {
+        outX = 0u; outY = 0u; outW = DstW; outH = DstH;
+    } else {
+        DispComputeAspectRect(SrcW, SrcH, DstW, DstH, &outX, &outY, &outW, &outH);
+    }
 
     /* Half-pixel-centered fixed-point (8-bit, 0..256) horizontal bilinear lookup table */
     {
@@ -3743,13 +3809,14 @@ VOID DispPresentRects(A740_ALLOCATION *Dst, const UCHAR *DstPixels, const RECT *
                 BOOLEAN needRevert = (BOOLEAN)(g_LastDirectPa != 0ULL);
                 g_Tgt0LastScaledSrcW = g_Tgt0LastScaledSrcH = 0u;
                 if (swRot) {
-                    a740_rot_blit_32x32(swRot, DstPixels, rawW, rawH, dstPitch,
+                    a740_rot_blit_32x32_ex(swRot, DstPixels, rawW, rawH, dstPitch,
                         (uint8_t *)g_FbVa, NULL, fbW, fbH, g_PostInfo.Pitch, 1, isRgba, g_LutActive,
                         (const uint32_t *)g_LutR, (const uint32_t *)g_LutG, (const uint32_t *)g_LutB,
-                        (uint32_t (*)[32])g_RotTile);
+                        (uint32_t (*)[32])g_RotTile, DispGetPanelStretchFill());
                 } else {
                     DispBlitScaledAspect((PUCHAR)g_FbVa, fbW, fbH, g_PostInfo.Pitch,
-                                         DstPixels, rawW, rawH, dstPitch, isRgba, g_LutActive, TRUE);
+                                         DstPixels, rawW, rawH, dstPitch, isRgba, g_LutActive, TRUE,
+                                         DispGetPanelStretchFill() != 0u);
                 }
                 g_ShadowDirty = TRUE;
                 if (needRevert) {
@@ -4440,7 +4507,8 @@ static ULONG DispPanelScanoutLocked(VOID)
                         BOOLEAN clearBorders = (BOOLEAN)(needRevert ||
                                                          g_Tgt0LastScaledSrcW != rawW || g_Tgt0LastScaledSrcH != rawH);
                         DispBlitScaledAspect((PUCHAR)g_FbVa, fbW, fbH, g_PostInfo.Pitch,
-                                             src, rawW, rawH, srcPitch, isRgba, g_LutActive, clearBorders);
+                                             src, rawW, rawH, srcPitch, isRgba, g_LutActive, clearBorders,
+                                             DispGetPanelStretchFill() != 0u);
                         g_Tgt0LastScaledSrcW = rawW;
                         g_Tgt0LastScaledSrcH = rawH;
                         g_CloneShadowW = 0u;
@@ -4497,12 +4565,12 @@ static ULONG DispPanelScanoutLocked(VOID)
                         g_ShadowDirty = FALSE;
                         t0 = KeQueryPerformanceCounter(&freq);
                         if (swRot != 0u) {
-                            dirtyRows = a740_rot_blit_32x32(
+                            dirtyRows = a740_rot_blit_32x32_ex(
                                 swRot, src, copyW, copyH, srcPitch,
                                 (uint8_t *)g_FbVa, g_ShadowVa, fbW, fbH, g_PostInfo.Pitch,
                                 forceAll ? 1 : 0, isRgba ? 1 : 0, g_LutActive ? 1 : 0,
                                 (const uint32_t *)g_LutR, (const uint32_t *)g_LutG, (const uint32_t *)g_LutB,
-                                (uint32_t (*)[32])g_RotTile);
+                                (uint32_t (*)[32])g_RotTile, DispGetPanelStretchFill());
                         } else {
                             for (row = 0; row < copyH; row++) {
                                 const UCHAR *srcRow = src + (SIZE_T)row * srcPitch;
@@ -5285,7 +5353,7 @@ static ULONG DispDpScanoutLocked(VOID)
                 if (srcW != dstW || srcH != dstH) {
                     BOOLEAN clearBorders = (BOOLEAN)(!g_DpCloneSlotValid[bIdx] || g_DpLastScaledSrcW != srcW || g_DpLastScaledSrcH != srcH);
                     DispBlitScaledAspect(dstVa, dstW, dstH, dstPitch,
-                                         src, srcW, srcH, srcPitch, isRgba, FALSE, clearBorders);
+                                         src, srcW, srcH, srcPitch, isRgba, FALSE, clearBorders, FALSE);
                     g_DpLastScaledSrcW = srcW;
                     g_DpLastScaledSrcH = srcH;
                     g_DpCloneSlotValid[bIdx] = TRUE;
@@ -6301,7 +6369,8 @@ NTSTATUS DispCommitVidPn(PDXGKRNL_INTERFACE Dxgk, const DXGKARG_COMMITVIDPN *A)
                                 if (sh > al->Size / srcPitch) sh = (ULONG)(al->Size / srcPitch);
                                 DispBlitScaledAspect((PUCHAR)g_FbVa, g_PostInfo.Width, g_PostInfo.Height,
                                                      g_PostInfo.Pitch, src, sw, sh, srcPitch,
-                                                     al->Desc.format == 32u, g_LutActive, TRUE);
+                                                     al->Desc.format == 32u, g_LutActive, TRUE,
+                                                     DispGetPanelStretchFill() != 0u);
                                 g_Tgt0LastScaledSrcW = g_Tgt0LastScaledSrcH = 0u;
                             }
                         }
@@ -7684,7 +7753,7 @@ static BOOLEAN DispRemapScaledMpoPlaneToPanel(A740_MPO_PLANE_IN *P, ULONG PanelW
     if (t0 < 0 || t0 > 1) return FALSE;
     ULONG sw = (ULONG)InterlockedCompareExchange(&g_SrcWidth[t0], 0, 0);
     ULONG sh = (ULONG)InterlockedCompareExchange(&g_SrcHeight[t0], 0, 0);
-    return (BOOLEAN)a740_mpo_map_to_panel(P, sw, sh, PanelW, PanelH);
+    return (BOOLEAN)a740_mpo_map_to_panel_ex(P, sw, sh, PanelW, PanelH, DispGetPanelStretchFill());
 }
 
 /* Check and both commit paths must agree on coordinate space. Only
@@ -7699,7 +7768,7 @@ static BOOLEAN DispPreparePanelPlanes(A740_MPO_PLANE_IN *Planes, ULONG Count, UL
     if (DispIsTarget0ScaledMode()) {
         return Count == 1u && DispRemapScaledMpoPlaneToPanel(Planes, W, H);
     }
-    if (Count == 1u) a740_mpo_fit_primary(Planes, W, H);
+    if (Count == 1u) a740_mpo_fit_primary_ex(Planes, W, H, DispGetPanelStretchFill());
     return TRUE;
 }
 
@@ -8002,7 +8071,7 @@ static BOOLEAN DispTryQseed4ScaledScanout(
         return FALSE;
     }
 
-    DispComputeAspectRect(SrcW, SrcH, panelW, panelH, &outX, &outY, &outW, &outH);
+    DispComputePanelRect(SrcW, SrcH, panelW, panelH, &outX, &outY, &outW, &outH);
     srcR.left = 0; srcR.top = 0; srcR.right = (LONG)SrcW; srcR.bottom = (LONG)SrcH;
     dstR.left = (LONG)outX; dstR.top = (LONG)outY;
     dstR.right = (LONG)(outX + outW); dstR.bottom = (LONG)(outY + outH);
@@ -8789,4 +8858,25 @@ NTSTATUS DispSetVidPnSourceAddressWithMultiPlaneOverlay3(DXGKARG_SETVIDPNSOURCEA
     /* Also covers a software-only replacement and DIRQL commits. */
     MsmNotifyScanout();
     return STATUS_SUCCESS;
+}
+
+VOID DispSetPanelStretchFill(ULONG StretchFill, BOOLEAN Persist)
+{
+    ULONG val = StretchFill ? 1u : 0u;
+    LONG prev = InterlockedExchange(&g_PanelStretchFill, (LONG)val);
+    if (Persist) {
+        DispSavePanelStretchReg(val);
+    }
+    if (g_DispStarted && (ULONG)prev != val) {
+        while (InterlockedCompareExchange(&g_DirectFlipBusy, 1, 0) != 0) {
+            KeStallExecutionProcessor(1u);
+        }
+        g_ActiveMpoPlan.needs_reprogram = 1u;
+        InterlockedExchange(&g_DirectFlipBusy, 0);
+        g_Tgt0LastScaledSrcW = 0u;
+        g_Tgt0LastScaledSrcH = 0u;
+        g_ShadowDirty = TRUE;
+        DispKickScanout();
+        LogPrint("disp: PanelStretchFill -> %u (persist=%u)\n", val, Persist ? 1u : 0u);
+    }
 }
