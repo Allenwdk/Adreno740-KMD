@@ -93,6 +93,7 @@ typedef struct _A740_BO_VMA {
     A740_AS   *As;
     ULONGLONG  Iova;
     BOOLEAN    Softpinned;
+    BOOLEAN    PtesMapped;
 } A740_BO_VMA;
 
 #define A740_BO_MAX_ACTIVE_ASIDS 4u
@@ -117,6 +118,8 @@ typedef struct _A740_BO {
     BOOLEAN    ScatteredWc; /* Scattered 4KB MmWriteCombined pages (zero <4GB contig pressure!) */
     BOOLEAN    IsCompositorBo; /* Allocated by DWM / critical compositor process */
     BOOLEAN    HasVmBind;      /* Mapped via DRM_MSM_VM_BIND sparse op (never evict) */
+    BOOLEAN    VidMmBacked;    /* Physical pages owned/paged by Windows dxgmms2 (never TgFreePhysicalMdl) */
+    BOOLEAN    VidMmResident;  /* TRUE while dxgmms2 has committed all PFNs via UPDATE_PAGE_TABLE */
     BOOLEAN    Evicted;        /* Physical pages evicted to pageable section (or all-zero) */
     BOOLEAN    EvictBusy;      /* Eviction or restore currently in progress outside g_BoLock */
     BOOLEAN    EvictAbort;     /* Concurrent waiter requested in-flight eviction to abort */
@@ -144,11 +147,17 @@ typedef struct _A740_BO {
     UCHAR      Metadata[256];
 } A740_BO;
 
+struct _A740_PROCESS;
+
 typedef struct _A740_ALLOCATION {
     volatile LONG         Refs;
     struct topazgpu_alloc Desc;
     SIZE_T                Size;
     A740_BO              *Bo;
+    struct _A740_PROCESS *VidMmOwnerProcess;
+    LIST_ENTRY            VidMmProcLink;
+    ULONGLONG             VidMmGpuVa;
+    BOOLEAN               OnVidMmProcList;
     PMDL                  ApMdl;
     PMDL                  ApPartial;
     PVOID                 ApVa;
@@ -174,6 +183,7 @@ typedef struct _A740_PROCESS {
     BOOLEAN                 IsLinuxVm;
     GUID                    VmGuid;
     KSPIN_LOCK              VmLock;
+    LIST_ENTRY              VidMmAllocs;
     A740_VM_SPACE           Vm;
 } A740_PROCESS;
 
@@ -368,6 +378,11 @@ VOID     MsmNotifyScanout(VOID);
 VOID     MsmNotifyConsumerProgress(VOID);
 A740_BO *MsmBoCreate(SIZE_T Size);
 A740_BO *MsmBoCreateContiguous(SIZE_T Size);
+BOOLEAN  MsmWantWcForVidMm(SIZE_T AlignedSize, ULONG GemFlags, BOOLEAN IsCritical);
+A740_BO *MsmBoCreateVidMmShell(SIZE_T Size, ULONG GemFlags, BOOLEAN IsCritical);
+VOID     MsmBoVidMmAttachOwner(A740_BO *Bo, PVOID Owner);
+VOID     MsmBoVidMmCommitPages(A740_BO *Bo, PMDL Mdl);
+VOID     MsmBoVidMmEvictPages(A740_BO *Bo);
 VOID     MsmRemapAllBos(VOID);
 A740_BO *MsmBoAcquire(ULONG Name);
 VOID     MsmBoRelease(A740_BO *Bo);
