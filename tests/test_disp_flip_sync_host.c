@@ -3,6 +3,30 @@
 #include <stdint.h>
 #include "../src/disp_flip_sync.h"
 
+static void test_panel_arm_window(void) {
+    const uint32_t fetch = 2200u * 627u, enabled = 1u << 31;
+    assert(a740_mpo_retry_current(42, 42, 40));
+    assert(!a740_mpo_retry_current(42, 44, 40));
+    assert(!a740_mpo_retry_current(42, 42, 42));
+    assert(!a740_mpo_retry_current(0, 0, 40));
+    assert(!a740_mpo_retry_current(43, 43, 40));
+    assert(a740_mpo_retry_current(42, 42, 0)); /* splash replaced the desktop */
+    /* An unrelated pipe can proceed. A pending pipe cannot, even on the
+     * last permitted attempt or with the frame counter advancing. */
+    for (unsigned attempt = 0; attempt < 16; ++attempt) {
+        assert(!a740_dpu_can_arm(3, 2, attempt, 2400, 627, fetch, enabled));
+    }
+    assert(a740_dpu_can_arm(1, 2, 2198, 2400, 627, fetch, enabled));
+    assert(!a740_dpu_can_arm(0, 2, 2199, 2400, 627, fetch, enabled));
+    assert(!a740_dpu_can_arm(0, 2, 2400, 2400, 627, fetch, enabled));
+    assert(a740_dpu_can_arm(0, 2, 2238, 2400, 627, 0, 0));
+    assert(!a740_dpu_can_arm(0, 2, 2239, 2400, 627, 0, 0));
+    assert(!a740_dpu_can_arm(UINT32_MAX, 2, 0, 2400, 627, fetch, enabled));
+    assert(!a740_dpu_can_arm(0, 2, 0, 2400, 0, fetch, enabled));
+    assert(!a740_dpu_can_arm(0, 2, 0, 2400, 627, UINT32_MAX, enabled));
+    assert(!a740_dpu_can_arm(0, 2, 0, 2400, 627, fetch, UINT32_MAX));
+}
+
 static void test_dpu_latch_confirmation(void) {
     const uint32_t mask = 0x3u; /* VIG0 + VIG1 */
 
@@ -221,12 +245,13 @@ static void test_bo_scan_wait_predicate(void) {
 }
 
 int main(void) {
+    test_panel_arm_window();
     test_dpu_latch_confirmation();
     test_mpo3_single_plane_validation();
     test_three_stage_flip_protocol();
     test_target_aware_flip_wait_abort();
     test_present_target_primary_guard();
     test_bo_scan_wait_predicate();
-    printf("ALL 6 disp_flip_sync HOST SUITES PASSED!\n");
+    printf("ALL 7 disp_flip_sync HOST SUITES PASSED!\n");
     return 0;
 }
