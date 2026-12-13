@@ -116,6 +116,14 @@ typedef struct _A740_BO {
     BOOLEAN    Contiguous;
     BOOLEAN    ScatteredWc; /* Scattered 4KB MmWriteCombined pages (zero <4GB contig pressure!) */
     BOOLEAN    IsCompositorBo; /* Allocated by DWM / critical compositor process */
+    BOOLEAN    HasVmBind;      /* Mapped via DRM_MSM_VM_BIND sparse op (never evict) */
+    BOOLEAN    Evicted;        /* Physical pages evicted to pageable section (or all-zero) */
+    BOOLEAN    EvictBusy;      /* Eviction or restore currently in progress outside g_BoLock */
+    BOOLEAN    EvictAbort;     /* Concurrent waiter requested in-flight eviction to abort */
+    ULONGLONG  LastUsed100ns;  /* Last QPC 100ns timestamp when BO was created/submitted/mapped */
+    PVOID      EvictSection;   /* Referenced pageable kernel section object (NULL if all-zero) */
+    PUCHAR     EvictBitmap;    /* 1-bit-per-4KB-page non-zero bitmap (NULL if all-zero) */
+    ULONG      EvictNonZeroPages; /* Compacted 4KB page count stored in EvictSection */
     ULONGLONG  ScanId; /* unique across GEM handle and pool address reuse */
     ULONG      ConsumerFence;
     volatile LONG PresentedDwmSubmitSeq;
@@ -368,6 +376,7 @@ ULONG    MsmPresentFence(A740_ALLOCATION *Al);
 BOOLEAN  MsmTryPresentReady(A740_ALLOCATION *Al);
 VOID     MsmMarkRedirected(A740_BO *Bo);
 SIZE_T   MsmShrinkPurge(SIZE_T TargetBytes);
+SIZE_T   MsmShrinkEvict(SIZE_T TargetBytes, ULONGLONG MinIdle100ns);
 VOID     MsmNotifyShrinkWake(VOID);
 BOOLEAN  DispIsLowPower(VOID);
 VOID     MsmGetMemoryStats(PULONG OutBoCount, PULONGLONG OutBoBytes, PULONGLONG OutDontNeedBytes);
