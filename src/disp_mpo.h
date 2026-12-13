@@ -138,19 +138,31 @@ typedef enum _A740_DPU9_PIPE_ID {
 
 /* VIG-only QSEED4 (scaler_blk.base = 0x0A00) and CSC10 (csc_blk.base = 0x1A00) */
 #define DPU9_MPO_VIG_QSEED_BASE      0x0A00U
+#define DPU9_MPO_QSEED_HW_VERSION    0x000U
 #define DPU9_MPO_QSEED_OP_MODE       0x004U
 #define DPU9_MPO_QSEED_PHASE_STEP_YH 0x010U
 #define DPU9_MPO_QSEED_PHASE_STEP_YV 0x014U
 #define DPU9_MPO_QSEED_PHASE_STEP_UH 0x018U
 #define DPU9_MPO_QSEED_PHASE_STEP_UV 0x01CU
 #define DPU9_MPO_QSEED_PRELOAD       0x020U
+#define DPU9_MPO_QSEED_DE_SHARPEN     0x024U
+#define DPU9_MPO_QSEED_DE_SHARPEN_CTL 0x028U
+#define DPU9_MPO_QSEED_DE_SHAPE_CTL   0x02CU
+#define DPU9_MPO_QSEED_DE_THRESHOLD   0x030U
+#define DPU9_MPO_QSEED_DE_ADJUST_A    0x034U
+#define DPU9_MPO_QSEED_DE_ADJUST_B    0x038U
+#define DPU9_MPO_QSEED_DE_ADJUST_C    0x03CU
 #define DPU9_MPO_QSEED_SRC_Y_RGB     0x040U
 #define DPU9_MPO_QSEED_SRC_UV        0x044U
 #define DPU9_MPO_QSEED_DST_SIZE      0x048U
+#define DPU9_MPO_QSEED_COEF_LUT_CTRL 0x04CU
+#define DPU9_MPO_QSEED_DIR_WEIGHT    0x060U
 #define DPU9_MPO_QSEED_PHASE_INIT_YH 0x090U
 #define DPU9_MPO_QSEED_PHASE_INIT_YV 0x094U
 #define DPU9_MPO_QSEED_PHASE_INIT_UH 0x098U
 #define DPU9_MPO_QSEED_PHASE_INIT_UV 0x09CU
+#define DPU9_MPO_QSEED_Y_SEP_LUT     0x100U
+#define DPU9_MPO_QSEED_UV_SEP_LUT    0x300U
 
 #define DPU9_MPO_VIG_CSC10_OP_MODE   0x1A00U
 #define DPU9_MPO_VIG_CSC10_COEFF_OFF 0x1A04U /* csc_blk.base (0x1A00) + CSC_10BIT_OFFSET (4) */
@@ -242,18 +254,28 @@ typedef struct _A740_MPO_HW_PIPE {
     uint32_t src_format;
     uint32_t src_unpack;
 
+    uint32_t pe_c0_lr, pe_c0_tb, pe_c0_req;
+    uint32_t pe_c1c2_lr, pe_c1c2_tb, pe_c1c2_req;
+    uint32_t pe_c3_lr, pe_c3_tb, pe_c3_req;
+
     /* QSEED4 fields (used only when is_vig != 0) */
     uint32_t qseed_op_mode;
+    uint32_t phase_init_yh, phase_init_yv, phase_init_uh, phase_init_uv;
     uint32_t phase_step_yh;
     uint32_t phase_step_yv;
     uint32_t phase_step_uh;
     uint32_t phase_step_uv;
     uint32_t src_uv_wh;
+    uint32_t qseed_preload, qseed_src_y_wh, qseed_dir_weight;
+    uint32_t qseed_de_sharpen, qseed_de_sharpen_ctl, qseed_de_shape_ctl, qseed_de_threshold;
+    uint32_t qseed_de_adjust_a, qseed_de_adjust_b, qseed_de_adjust_c;
+    uint8_t  qseed_lut_idx, qseed_lut_required, qseed_de_enabled;
 } A740_MPO_HW_PIPE;
 
 /* Complete atomic DPU 9.0 frame plan for Target 0 (LM0 + LM1 -> CTL0) */
 typedef struct _A740_MPO_FRAME_PLAN {
     uint32_t valid;
+    uint32_t needs_reprogram; /* Retain previous routing/flush bits across power loss. */
     uint32_t panel_w;
     uint32_t panel_h;
     uint32_t stage_count;    /* Number of active LM blend stages (0..4) */
@@ -276,11 +298,22 @@ typedef struct _A740_MPO_FRAME_PLAN {
     uint32_t layer_visible_mask; /* Bit (1<<layer_index) for each visible plane */
 } A740_MPO_FRAME_PLAN;
 
+/* Residency belongs to the physical VIGs, independent of the current frame. */
+#define A740_MPO_LUT_COLD 0xFFU
+typedef struct _A740_MPO_LUT_CACHE {
+    uint8_t index[2];
+} A740_MPO_LUT_CACHE;
+
+/* Set both VIGs cold. Pass the active plan on reset to force the next
+ * commit through full programming, or NULL when initializing the cache. */
+void a740_mpo_invalidate_hw(A740_MPO_LUT_CACHE *cache, A740_MPO_FRAME_PLAN *active);
+
 /* MMIO callback interface for freestanding hardware commit (KMD MMIO or mock test) */
 typedef struct _A740_MPO_HW_IO {
     void     *ctx;
     uint32_t (*rd32)(void *ctx, uint32_t mdp_off);
     void     (*wr32)(void *ctx, uint32_t mdp_off, uint32_t val);
+    A740_MPO_LUT_CACHE *lut_cache; /* NULL means no residency guarantee. */
 } A740_MPO_HW_IO;
 
 typedef struct _A740_MPO_COMMIT_RESULT {

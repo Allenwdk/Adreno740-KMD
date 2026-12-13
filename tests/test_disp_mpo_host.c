@@ -26,7 +26,7 @@ static int g_Fail = 0;
 /* ============================================================================
  * Mock SM8550 MDP MMIO Register File (records every write + guards DP pipes!)
  * ========================================================================== */
-#define MOCK_MAX_WRITES 512
+#define MOCK_MAX_WRITES 2048U
 
 typedef struct _MOCK_WRITE {
     uint32_t off;
@@ -66,10 +66,12 @@ static void mock_wr32(void *ctx, uint32_t off, uint32_t val)
             m->dma_vig_only_touched = 1;
         }
     }
-    if (m->write_cnt < MOCK_MAX_WRITES) {
-        m->writes[m->write_cnt].off = off;
-        m->writes[m->write_cnt].val = val;
+    if (m->write_cnt >= MOCK_MAX_WRITES) {
+        CHECK(m->write_cnt < MOCK_MAX_WRITES);
+        return;
     }
+    m->writes[m->write_cnt].off = off;
+    m->writes[m->write_cnt].val = val;
     m->write_cnt++;
 }
 
@@ -82,6 +84,40 @@ static int mock_find_last(const MOCK_MDP *m, uint32_t off, uint32_t *out_val)
         }
     }
     return 0;
+}
+
+static uint32_t mock_count(const MOCK_MDP *m, uint32_t base, uint32_t bytes)
+{
+    uint32_t count = 0;
+    for (uint32_t i = 0; i < m->write_cnt; ++i) {
+        if (m->writes[i].off >= base && m->writes[i].off - base < bytes) ++count;
+    }
+    return count;
+}
+
+static void check_bilinear(MOCK_MDP *m, const A740_MPO_HW_PIPE *p, uint32_t op)
+{
+    uint32_t src = (p->src_h << 16) | p->src_w;
+    uint32_t uv = p->is_yuv ? ((p->src_h / 2U) << 16) | (p->src_w / 2U) : src;
+    uint32_t q = p->sspp_off + DPU9_MPO_VIG_QSEED_BASE;
+    CHECK(p->scaler_en && !p->qseed_de_enabled && !p->qseed_lut_required);
+    CHECK(mock_rd32(m, q + DPU9_MPO_QSEED_OP_MODE) == op);
+    CHECK(mock_rd32(m, q + DPU9_MPO_QSEED_PRELOAD) == 0x02040204U);
+    CHECK(mock_rd32(m, q + DPU9_MPO_QSEED_SRC_Y_RGB) == src);
+    CHECK(mock_rd32(m, q + DPU9_MPO_QSEED_SRC_UV) == uv);
+    for (uint32_t c = 0; c < 3; ++c) {
+        uint32_t pe = p->sspp_off + 0x100U + c * 16;
+        CHECK(mock_count(m, pe, 12) == 3);
+        CHECK(!mock_rd32(m, pe) && !mock_rd32(m, pe + 4));
+        CHECK(mock_rd32(m, pe + 8) == (c == 1 ? uv : src));
+    }
+    for (uint32_t i = 0; i < 4; ++i) {
+        uint32_t val;
+        CHECK(mock_find_last(m, q + 0x90U + 4 * i, &val) && val == 0);
+    }
+    CHECK(mock_count(m, q, 0x1000U) == 13);
+    CHECK(!mock_count(m, q + 0x024U, 28) && !mock_count(m, q + 0x04CU, 0x44U));
+    CHECK(!mock_count(m, q + 0x100U, 0x300U));
 }
 
 static A740_MPO_PLANE_IN make_rgb_plane(
@@ -120,7 +156,7 @@ static void test_single_plane_fullscreen(void)
     A740_MPO_PLANE_IN in = make_rgb_plane(0U, A740_MPO_FMT_X8R8G8B8, 0U, 0, 0, 3048, 2032, 0x40000000U);
     A740_MPO_FRAME_PLAN plan;
     MOCK_MDP mdp;
-    A740_MPO_HW_IO io = { &mdp, mock_rd32, mock_wr32 };
+    A740_MPO_HW_IO io = { &mdp, mock_rd32, mock_wr32, NULL };
     A740_MPO_COMMIT_RESULT res;
     uint32_t v = 0U;
 
@@ -141,6 +177,12 @@ static void test_single_plane_fullscreen(void)
     CHECK(plan.lm_color3_mask == (1U << 1));
 
     a740_mpo_commit_plan(&io, &plan, NULL, 0U, (1U << 31), &res);
+    for (uint32_t i = 0; i < 2; ++i) {
+        uint32_t q = plan.pipes[i].sspp_off + DPU9_MPO_VIG_QSEED_BASE;
+        CHECK(!plan.pipes[i].scaler_en);
+        CHECK(mock_count(&mdp, q, 0x1000U) == 1);
+        CHECK(mock_rd32(&mdp, q + DPU9_MPO_QSEED_OP_MODE) == 0x4000U);
+    }
     CHECK(mdp.dp_pipe_touched == 0);
     CHECK(mdp.dma_vig_only_touched == 0);
     CHECK(res.full_reconfig == 1U && res.fast_iflip == 0U);
@@ -159,7 +201,7 @@ static void test_two_plane_alpha_and_iflip(void)
     A740_MPO_PLANE_IN planes[2];
     A740_MPO_FRAME_PLAN plan1, plan2, plan3;
     MOCK_MDP mdp;
-    A740_MPO_HW_IO io = { &mdp, mock_rd32, mock_wr32 };
+    A740_MPO_HW_IO io = { &mdp, mock_rd32, mock_wr32, NULL };
     A740_MPO_COMMIT_RESULT res;
     uint32_t v = 0U;
 
@@ -223,7 +265,7 @@ static void test_four_planes_all_pairs(void)
     A740_MPO_PLANE_IN planes[4];
     A740_MPO_FRAME_PLAN plan;
     MOCK_MDP mdp;
-    A740_MPO_HW_IO io = { &mdp, mock_rd32, mock_wr32 };
+    A740_MPO_HW_IO io = { &mdp, mock_rd32, mock_wr32, NULL };
     uint32_t v = 0U;
 
     planes[0] = make_rgb_plane(0U, A740_MPO_FMT_A8R8G8B8, 1U,  100,  100,  800,  600, 0x41000000U); /* pure left -> DMA4 */
@@ -289,7 +331,7 @@ static void test_nv12_csc10_and_qseed4(void)
     A740_MPO_PLANE_IN planes[2];
     A740_MPO_FRAME_PLAN plan;
     MOCK_MDP mdp;
-    A740_MPO_HW_IO io = { &mdp, mock_rd32, mock_wr32 };
+    A740_MPO_HW_IO io = { &mdp, mock_rd32, mock_wr32, NULL };
     uint32_t v = 0U;
 
     /* Layer 0 (top): DWM UI 3048x2032 Premultiplied Alpha (1:1 RGB -> DMA0+DMA1!) */
@@ -328,6 +370,12 @@ static void test_nv12_csc10_and_qseed4(void)
           (v & 1U) != 0U && (v & (1U << 12)) != 0U);
     CHECK(mock_find_last(&mdp, DPU9_MPO_SSPP_VIG0_OFF + DPU9_MPO_SSPP_PE_C1C2_REQ, &v) &&
           v == ((540U << 16) | 480U));
+
+    for (uint32_t i = 0; i < 2; ++i) check_bilinear(&mdp, &plan.pipes[i], 0x83035001U);
+    planes[1].src_r = 1918; /* 959px is not an even chroma boundary. */
+    CHECK(!a740_mpo_plan_frame(&planes[1], 1, 3048, 2032, 1, 0, 0, 0, NULL, NULL));
+    CHECK(!a740_mpo_plan_frame(&planes[1], 1, 3048, 2032, 1, 0, 0, 1, &plan, NULL));
+    planes[1].src_r = 1920;
 
     /* 2nd scaled/YUV plane MUST be cleanly rejected (only 1 VIG pair on Target 0!) */
     planes[0].dst_r = 1524; /* Scale Layer 0 down 2x while Layer 1 is NV12 */
@@ -399,7 +447,7 @@ static void test_safety_rejections(void)
 static void test_per_pipe_partial_geometry_update(void)
 {
     MOCK_MDP mdp;
-    A740_MPO_HW_IO io = { &mdp, NULL, mock_wr32 };
+    A740_MPO_HW_IO io = { &mdp, NULL, mock_wr32, NULL };
     A740_MPO_PLANE_IN planes[2];
     A740_MPO_FRAME_PLAN plan1, plan2, plan3;
     A740_MPO_COMMIT_RESULT res;
@@ -446,7 +494,7 @@ static void test_scaled_desktop(void)
 {
     A740_MPO_FRAME_PLAN plan;
     MOCK_MDP mdp = {0};
-    A740_MPO_HW_IO io = { &mdp, mock_rd32, mock_wr32 };
+    A740_MPO_HW_IO io = { &mdp, mock_rd32, mock_wr32, NULL };
     for (uint32_t rot = 1; rot <= 4; ++rot) {
         A740_MPO_PLANE_IN p = make_rgb_plane(0, A740_MPO_FMT_X8R8G8B8, 0,
                                               0, 0, 1920, 1080, 0x40000000);
@@ -497,13 +545,334 @@ static void test_scaled_desktop(void)
         CHECK(plan.pipes[0].out_y == 0 && plan.pipes[0].out_h == 2032);
         CHECK(plan.pipes[1].out_x == 1524 && plan.pipes[1].out_w == 1524);
     }
-    A740_MPO_PLANE_IN p = make_rgb_plane(0, A740_MPO_FMT_X8R8G8B8, 0, 0, 0, 1919, 1080, 0x40000000);
-    p.dst_r = 3048;
-    CHECK(!a740_mpo_plan_frame(&p, 1, 3048, 2032, 1, 0, 0, 1, &plan, NULL));
+}
+
+static void expect_write(const MOCK_MDP *m, uint32_t index, uint32_t off, uint32_t val)
+{
+    CHECK(index < m->write_cnt && m->writes[index].off == off && m->writes[index].val == val);
+}
+
+/* Check the bus trace against literal SM8550 offsets, independently of the
+ * driver's register definitions. The first LUT word really is a write of 0. */
+static void check_golden_vig(const MOCK_MDP *m, uint32_t vig, int cold)
+{
+    static const uint32_t lut[] = {
+        0x00000000U, 0xFE000200U, 0xFC000400U, 0xFAFF0700U, 0xF9FE0AFFU, 0xF8FC0DFFU,
+        0xF6FB10FFU, 0xF6F913FEU, 0xF4F717FEU, 0xF2F51BFEU, 0xF2F21FFDU, 0xF1EF23FDU,
+        0xF1EC27FCU, 0xF0E92CFBU, 0xEFE630FBU, 0xEFE235FAU, 0xEEDE3AFAU, 0xEEDA3FF9U,
+        0xEED644F8U, 0xEDD249F8U, 0xEECD4EF7U, 0xEDC953F7U, 0xEDC459F6U, 0xEEBF5EF5U,
+        0xEDBB64F4U, 0xEDB56AF4U, 0xEEB06FF3U, 0xEEAB74F3U, 0xEEA67AF2U, 0xEEA180F1U,
+        0xEF9B85F1U, 0xEF968BF0U, 0xF09090F0U
+    };
+    static const uint32_t de[] = {
+        0x000C000CU, 0x00F48600U, 0x03FF0000U, 0x02000028U,
+        0x3F800066U, 0x02004000U, 0x3FE00000U
+    };
+    const uint32_t base = vig ? 0x6000U : 0x4000U;
+    const uint32_t q = base + 0xA00U;
+    const uint32_t lr = vig ? 0x00000600U : 0x06000000U;
+    const uint32_t init_h = vig ? 0x001A5068U : 0x001A5428U;
+    const uint32_t preload = vig ? 0x020C020CU : 0x02060206U;
+    uint32_t n = 0;
+    while (n < m->write_cnt && m->writes[n].off != base) ++n;
+    expect_write(m, n, base, 0x043803C0U);
+    expect_write(m, n + 1, base + 8, vig ? 960U : 0U);
+    expect_write(m, n + 2, base + 12, (1714U << 16) | 1524U);
+    expect_write(m, n + 3, base + 16, (158U << 16) | (vig * 1524U));
+    while (n < m->write_cnt && m->writes[n].off != base + 0x100U) ++n;
+    for (uint32_t c = 0; c < 3; ++c) {
+        uint32_t pe = base + 0x100U + c * 16;
+        expect_write(m, n++, pe, lr);
+        expect_write(m, n++, pe + 4, 0);
+        expect_write(m, n++, pe + 8, 0x043803C6U);
+    }
+    expect_write(m, n++, base + 0x060U, 0xFFFFU);
+    expect_write(m, n++, base + 0x064U, 0xFF00U);
+    expect_write(m, n++, base + 0x074U, 0x44556666U);
+    expect_write(m, n++, base + 0x078U, 0x00112233U);
+    expect_write(m, n++, base + 0x06CU, 1);
+    expect_write(m, n++, base + 0x134U, 15);
+    for (uint32_t i = 0; i < 7; ++i) expect_write(m, n++, q + 0x024U + i * 4, de[i]);
+    expect_write(m, n++, q + 0x060U, 0xD9U);
+    if (cold) {
+        for (uint32_t i = 0; i < 33; ++i) expect_write(m, n++, q + 0x100U + i * 4, lut[i]);
+        expect_write(m, n++, q + 0x04CU, 1);
+    }
+    for (uint32_t i = 0; i < 2; ++i) {
+        expect_write(m, n++, q + 0x090U + i * 8, init_h);
+        expect_write(m, n++, q + 0x094U + i * 8, 0x001A54E8U);
+    }
+    for (uint32_t i = 0; i < 2; ++i) {
+        expect_write(m, n++, q + 0x010U + i * 8, 0x00142850U);
+        expect_write(m, n++, q + 0x014U + i * 8, 0x001429D1U);
+    }
+    expect_write(m, n++, q + 0x020U, preload);
+    expect_write(m, n++, q + 0x040U, 0x043803C6U);
+    expect_write(m, n++, q + 0x044U, 0x043803C6U);
+    expect_write(m, n++, q + 0x048U, (1714U << 16) | 1524U);
+    expect_write(m, n++, q + 0x004U, 0x80004111U);
+    expect_write(m, n, base + 0x1A00U, 0);
+    CHECK(mock_count(m, q, 0x1000U) == (cold ? 55U : 21U));
+    CHECK(!mock_count(m, q + 0x064U, 4)); /* DE_LPF_BLEND */
+    CHECK(!mock_count(m, q + 0x300U, 33 * 4));
+    CHECK(!m->dp_pipe_touched && !m->dma_vig_only_touched);
+}
+
+static A740_MPO_PLANE_IN scaled_primary(int32_t w, int32_t h)
+{
+    A740_MPO_PLANE_IN in = make_rgb_plane(0, A740_MPO_FMT_X8R8G8B8, 0, 0, 0, w, h, 0x40000000U);
+    CHECK(a740_mpo_map_to_panel(&in, in.surf_w, in.surf_h, 3048, 2032));
+    return in;
+}
+
+static void test_qseed_golden_and_residency(void)
+{
+    A740_MPO_PLANE_IN in = scaled_primary(1920, 1080);
+    A740_MPO_FRAME_PLAN plan, next;
+    A740_MPO_LUT_CACHE cache;
+    MOCK_MDP m = {0};
+    A740_MPO_HW_IO io = { &m, mock_rd32, mock_wr32, &cache };
+    A740_MPO_COMMIT_RESULT res;
+    a740_mpo_invalidate_hw(&cache, NULL);
+    CHECK(cache.index[0] == 0xFF && cache.index[1] == 0xFF);
+    CHECK(a740_mpo_plan_frame(&in, 1, 3048, 2032, 1, 0, 0, 1, &plan, NULL));
+    a740_mpo_commit_plan(&io, &plan, NULL, 0, 0, &res);
+    CHECK(res.full_reconfig && !res.fast_iflip);
+    CHECK(cache.index[0] == 0 && cache.index[1] == 0);
+    check_golden_vig(&m, 0, 1);
+    check_golden_vig(&m, 1, 1);
+
+    in.iova_base += 0x01000000U;
+    CHECK(a740_mpo_plan_frame(&in, 1, 3048, 2032, 1, 0, 0, 1, &next, NULL));
+    m.write_cnt = 0;
+    a740_mpo_commit_plan(&io, &next, &plan, 0, 0, &res);
+    CHECK(res.fast_iflip && !res.full_reconfig && m.write_cnt == 5);
+    for (uint32_t i = 0; i < 2; ++i) {
+        uint32_t base = next.pipes[i].sspp_off;
+        expect_write(&m, 2 * i, base + 0x014U, in.iova_base);
+        expect_write(&m, 2 * i + 1, base + 0x024U, in.pitch_bytes);
+        CHECK(mock_count(&m, base + 0xA00U, 0x1000U) == 0);
+    }
+    expect_write(&m, 4, 0x15018U, 3);
+
+    /* Force full programming with both LUTs resident, then only VIG0 resident. */
+    for (int reload_right = 0; reload_right <= 1; ++reload_right) {
+        plan = next;
+        plan.pipes[1].qseed_de_adjust_c ^= 1U;
+        if (reload_right) cache.index[1] = A740_MPO_LUT_COLD;
+        m.write_cnt = 0;
+        a740_mpo_commit_plan(&io, &next, &plan, 0, 0, &res);
+        CHECK(res.full_reconfig && !res.fast_iflip);
+        CHECK(res.flush_written == a740_mpo_compute_write_flush_mask(&next, &plan));
+        check_golden_vig(&m, 0, 0);
+        check_golden_vig(&m, 1, reload_right);
+    }
+
+    /* After power loss even an otherwise identical frame must reprogram both banks. */
+    plan = next;
+    a740_mpo_invalidate_hw(&cache, &plan);
+    CHECK(cache.index[0] == 0xFF && cache.index[1] == 0xFF);
+    m.write_cnt = 0;
+    a740_mpo_commit_plan(&io, &next, &plan, 0, 0, &res);
+    CHECK(res.full_reconfig && !res.fast_iflip);
+    CHECK(res.flush_written == a740_mpo_compute_write_flush_mask(&next, &plan));
+    check_golden_vig(&m, 0, 1);
+    check_golden_vig(&m, 1, 1);
+}
+
+/* A scaled foreground layer puts VIG0/1 at plan indices 2/3. Residency
+ * follows the hardware IDs even when the DMA background changes size. */
+static void test_qseed_with_dma_background(void)
+{
+    A740_MPO_PLANE_IN layers[2];
+    A740_MPO_FRAME_PLAN plan, next;
+    A740_MPO_COMMIT_RESULT res;
+    A740_MPO_LUT_CACHE cache;
+    MOCK_MDP m = {0};
+    A740_MPO_HW_IO io = { &m, mock_rd32, mock_wr32, &cache };
+    layers[0] = scaled_primary(1920, 1080);
+    layers[1] = make_rgb_plane(1, A740_MPO_FMT_X8R8G8B8, 0, 0, 0, 3048, 2032, 0x42000000U);
+    a740_mpo_invalidate_hw(&cache, NULL);
+    CHECK(a740_mpo_plan_frame(layers, 2, 3048, 2032, 1, 0, 0, 1, &plan, NULL));
+    CHECK(plan.pipe_count == 4 && plan.pipes[2].pipe_id == A740_PIPE_VIG0);
+    a740_mpo_commit_plan(&io, &plan, NULL, 0, 0, &res);
+    check_golden_vig(&m, 0, 1);
+    check_golden_vig(&m, 1, 1);
+    CHECK(cache.index[0] == 0 && cache.index[1] == 0);
+
+    layers[1].src_r = layers[1].dst_r = 3000;
+    CHECK(a740_mpo_plan_frame(layers, 2, 3048, 2032, 1, 0, 0, 1, &next, NULL));
+    m.write_cnt = 0;
+    a740_mpo_commit_plan(&io, &next, &plan, 0, 0, &res);
+    CHECK(res.flush_written == DPU9_MPO_FLUSH_DMA1);
+    CHECK(!mock_count(&m, 0x4000U, 0x8000U));
+    CHECK(!m.dp_pipe_touched && !m.dma_vig_only_touched);
+}
+
+/* Change one field in the previous plan at a time. Prediction must include
+ * CTL and the mixers even if the address and nominal geometry are unchanged. */
+static void test_qseed_reconfig_fields(void)
+{
+    A740_MPO_PLANE_IN in = scaled_primary(1920, 1080);
+    A740_MPO_FRAME_PLAN plan, prev;
+    CHECK(a740_mpo_plan_frame(&in, 1, 3048, 2032, 1, 0, 0, 1, &plan, NULL));
+    prev = plan;
+    uint32_t full = a740_mpo_compute_write_flush_mask(&plan, NULL);
+    CHECK(full & DPU9_MPO_FLUSH_CTL);
+#define CHECK_RECONFIG(field) do { \
+    prev.pipes[1].field ^= 1U; \
+    CHECK(a740_mpo_compute_write_flush_mask(&plan, &prev) == full); \
+    prev.pipes[1].field ^= 1U; \
+} while (0)
+    CHECK_RECONFIG(pe_c0_lr);   CHECK_RECONFIG(pe_c0_tb);   CHECK_RECONFIG(pe_c0_req);
+    CHECK_RECONFIG(pe_c1c2_lr); CHECK_RECONFIG(pe_c1c2_tb); CHECK_RECONFIG(pe_c1c2_req);
+    CHECK_RECONFIG(pe_c3_lr);   CHECK_RECONFIG(pe_c3_tb);   CHECK_RECONFIG(pe_c3_req);
+    CHECK_RECONFIG(phase_init_yh); CHECK_RECONFIG(phase_init_yv);
+    CHECK_RECONFIG(phase_init_uh); CHECK_RECONFIG(phase_init_uv);
+    CHECK_RECONFIG(phase_step_yh); CHECK_RECONFIG(phase_step_yv);
+    CHECK_RECONFIG(phase_step_uh); CHECK_RECONFIG(phase_step_uv);
+    CHECK_RECONFIG(qseed_src_y_wh); CHECK_RECONFIG(src_uv_wh);
+    CHECK_RECONFIG(qseed_preload); CHECK_RECONFIG(qseed_dir_weight);
+    CHECK_RECONFIG(qseed_lut_idx); CHECK_RECONFIG(qseed_lut_required);
+    CHECK_RECONFIG(qseed_op_mode); CHECK_RECONFIG(qseed_de_enabled);
+    CHECK_RECONFIG(qseed_de_sharpen); CHECK_RECONFIG(qseed_de_sharpen_ctl);
+    CHECK_RECONFIG(qseed_de_shape_ctl); CHECK_RECONFIG(qseed_de_threshold);
+    CHECK_RECONFIG(qseed_de_adjust_a); CHECK_RECONFIG(qseed_de_adjust_b); CHECK_RECONFIG(qseed_de_adjust_c);
+#undef CHECK_RECONFIG
+    CHECK(!a740_mpo_compute_write_flush_mask(&plan, &prev));
+}
+
+#define TEST_ONE 2097152LL
+
+/* Recover the full Q21 sample from the programmed fetch origin, integer
+ * preload and fractional phase. The horizontal/vertical origins are 12-5
+ * and 4-1 respectively. Compare to a single unsplit sampling grid. */
+static void check_rgb_grid(const A740_MPO_PLANE_IN *in, const A740_MPO_FRAME_PLAN *plan,
+                           int crosshair)
+{
+    const int64_t sw = in->src_r - in->src_l, sh = in->src_b - in->src_t;
+    const int64_t dw = in->dst_r - in->dst_l, dh = in->dst_b - in->dst_t;
+    const int64_t dx = sw * TEST_ONE / dw, dy = sh * TEST_ONE / dh;
+    const int64_t origin_x = in->src_l * TEST_ONE + 16384 - (TEST_ONE - dx + 1) / 2;
+    const int64_t origin_y = in->src_t * TEST_ONE + 16384 - (TEST_ONE - dy + 1) / 2;
+    int64_t column = 0, previous = origin_x - dx;
+    uint32_t x_hits = 0, y_hits = 0;
+    for (uint32_t i = 0; i < plan->pipe_count; ++i) {
+        const A740_MPO_HW_PIPE *p = &plan->pipes[i];
+        uint32_t left = (p->pe_c0_lr >> 8) & 255U, right = p->pe_c0_lr >> 24;
+        uint32_t request = p->src_w + left + right;
+        int64_t x0 = ((int64_t)p->src_x - left + (p->qseed_preload & 127U) - 7) * TEST_ONE + p->phase_init_yh;
+        int64_t y0 = ((int64_t)p->src_y + ((p->qseed_preload >> 8) & 127U) - 3) * TEST_ONE + p->phase_init_yv;
+        CHECK(p->scaler_en && p->qseed_lut_required && !p->qseed_lut_idx && p->qseed_de_enabled);
+        CHECK(p->phase_step_yh == dx && p->phase_step_yv == dy);
+        CHECK(p->phase_step_uh == dx && p->phase_step_uv == dy);
+        CHECK(p->phase_init_yh == p->phase_init_uh && p->phase_init_yv == p->phase_init_uv);
+        CHECK((p->pe_c0_lr & 0x00FF00FFU) == 0 && left <= 127 && right <= 127);
+        CHECK(p->pe_c0_lr == p->pe_c1c2_lr && p->pe_c0_lr == p->pe_c3_lr);
+        CHECK(!p->pe_c0_tb && !p->pe_c1c2_tb && !p->pe_c3_tb);
+        CHECK((int64_t)p->src_x - left >= in->src_l && (int64_t)p->src_x + p->src_w + right <= in->src_r);
+        CHECK(request <= in->surf_w && p->pe_c0_req == ((p->src_h << 16) | request));
+        CHECK(p->pe_c1c2_req == p->pe_c0_req && p->pe_c3_req == p->pe_c0_req);
+        CHECK(p->qseed_src_y_wh == p->pe_c0_req && p->src_uv_wh == p->pe_c0_req);
+        CHECK(p->out_x == in->dst_l + column && p->out_h == dh);
+        for (uint32_t x = 0; x < p->out_w; ++x, ++column) {
+            int64_t sample = x0 + (int64_t)x * p->phase_step_yh;
+            CHECK(sample == origin_x + column * dx);
+            CHECK(sample - previous == dx); /* includes 1523 -> 1524 */
+            previous = sample;
+            int64_t pixel = (sample + TEST_ONE / 2) / TEST_ONE;
+            if (pixel >= 957 && pixel <= 959) ++x_hits;
+        }
+        for (uint32_t y = 0; y < p->out_h; ++y) {
+            int64_t sample = y0 + (int64_t)y * p->phase_step_yv;
+            CHECK(sample == origin_y + y * dy);
+            int64_t pixel = (sample + TEST_ONE / 2) / TEST_ONE;
+            if (!i && pixel >= 537 && pixel <= 539) ++y_hits;
+        }
+    }
+    CHECK(column == dw);
+    if (crosshair) CHECK(x_hits == 5 && y_hits == 5);
+}
+
+static void test_qseed_phase_and_fetch(void)
+{
+    static const int32_t modes[][2] = {
+        {1920, 1080}, {2560, 1440}, {2560, 1600}, {1920, 1280}, {1280, 720}, {1919, 1080},
+        {3047, 2032} /* VIG1 nominally 1:1 still needs the global step. */
+    };
+    A740_MPO_FRAME_PLAN plan;
+    for (uint32_t i = 0; i < sizeof(modes) / sizeof(modes[0]); ++i) {
+        A740_MPO_PLANE_IN in = scaled_primary(modes[i][0], modes[i][1]);
+        CHECK(in.dst_l == 0 && in.dst_r == 3048);
+        CHECK(a740_mpo_plan_frame(&in, 1, 3048, 2032, 1, 0, 0, 0, NULL, NULL));
+        CHECK(a740_mpo_plan_frame(&in, 1, 3048, 2032, 1, 0, 0, 1, &plan, NULL));
+        CHECK(plan.pipe_count == 2);
+        check_rgb_grid(&in, &plan, i == 0);
+        if (in.surf_w == 1919) {
+            CHECK(plan.pipes[0].src_w == 959 && plan.pipes[1].src_x == 959);
+            CHECK(plan.pipes[0].pe_c0_lr == 0x06000000U && plan.pipes[1].pe_c0_lr == 0x00000500U);
+            CHECK(plan.pipes[0].qseed_preload == 0x02060206U && plan.pipes[1].qseed_preload == 0x020C020CU);
+        }
+    }
+
+    /* A crop inside a larger BO must never borrow pixels from outside the crop.
+     * The two-pixel left half also bounds the right pipe's available history. */
+    A740_MPO_PLANE_IN in = make_rgb_plane(0, A740_MPO_FMT_A8R8G8B8, 1, 0, 0, 2000, 1000, 0x40000000);
+    in.src_l = 100; in.src_r = 864; in.src_t = 10; in.src_b = 510;
+    in.dst_l = 1520; in.dst_r = 3048;
+    CHECK(a740_mpo_plan_frame(&in, 1, 3048, 2032, 1, 0, 0, 1, &plan, NULL));
+    CHECK(plan.pipe_count == 2 && plan.pipes[1].pe_c0_lr == 0x200U);
+    CHECK(plan.pipes[0].qseed_op_mode == 0xA0004511U);
+    check_rgb_grid(&in, &plan, 0);
+    in.dst_l = 1200; in.dst_r = 2400;
+    CHECK(a740_mpo_plan_frame(&in, 1, 3048, 2032, 1, 0, 0, 1, &plan, NULL));
+    CHECK(plan.pipe_count == 1 && !plan.pipes[0].pe_c0_lr);
+    check_rgb_grid(&in, &plan, 0);
+}
+
+static void test_qseed_fallback(void)
+{
+    MOCK_MDP m = {0};
+    A740_MPO_LUT_CACHE cache;
+    A740_MPO_HW_IO io = { &m, mock_rd32, mock_wr32, &cache };
+    A740_MPO_FRAME_PLAN plan, prev;
+    A740_MPO_COMMIT_RESULT res;
+    A740_MPO_PLANE_IN in = scaled_primary(1920, 1080);
+    a740_mpo_invalidate_hw(&cache, NULL);
+    CHECK(a740_mpo_plan_frame(&in, 1, 3048, 2032, 1, 0, 0, 1, &prev, NULL));
+    a740_mpo_commit_plan(&io, &prev, NULL, 0, 0, NULL);
+
+    /* Transition from DE to bilinear, including mixed up/down scaling. */
+    for (int32_t width = 3840; width >= 1920; width -= 1920) {
+        in = make_rgb_plane(0, A740_MPO_FMT_X8R8G8B8, 0, 0, 0, width, 2160, 0x40000000);
+        in.dst_r = 3048; in.dst_b = 2032;
+        CHECK(a740_mpo_plan_frame(&in, 1, 3048, 2032, 1, 0, 0, 1, &plan, NULL));
+        m.write_cnt = 0;
+        a740_mpo_commit_plan(&io, &plan, &prev, 0, 0, &res);
+        CHECK(res.full_reconfig && !res.fast_iflip);
+        for (uint32_t i = 0; i < 2; ++i) check_bilinear(&m, &plan.pipes[i], 0x80034001U);
+        CHECK(cache.index[0] == 0 && cache.index[1] == 0);
+        prev = plan;
+        --in.src_r;
+        CHECK(!a740_mpo_plan_frame(&in, 1, 3048, 2032, 1, 0, 0, 0, NULL, NULL));
+        CHECK(!a740_mpo_plan_frame(&in, 1, 3048, 2032, 1, 0, 0, 1, &plan, NULL));
+    }
+    in = scaled_primary(1920, 1080);
+    CHECK(a740_mpo_plan_frame(&in, 1, 3048, 2032, 1, 0, 0, 1, &plan, NULL));
+    m.write_cnt = 0;
+    a740_mpo_commit_plan(&io, &plan, &prev, 0, 0, &res);
+    CHECK(res.full_reconfig && !res.fast_iflip);
+    check_golden_vig(&m, 0, 0);
+    check_golden_vig(&m, 1, 0);
 }
 
 int main(void)
 {
+    test_qseed_golden_and_residency();
+    test_qseed_with_dma_background();
+    test_qseed_reconfig_fields();
+    test_qseed_phase_and_fetch();
+    test_qseed_fallback();
     test_scaled_desktop();
     test_single_plane_fullscreen();
     test_two_plane_alpha_and_iflip();
