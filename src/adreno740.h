@@ -192,6 +192,7 @@ typedef struct _A740_DEVICE {
     ULONG         LastWaitScanBoHandle; /* Previous swapchain BO rotated through WAIT_SCANOUT_IDLE */
     ULONG         LastDwmComposeSeq;    /* Last g_DwmLastFlipSubmitSeq observed by this client */
     BOOLEAN       CtxRestoreDone;
+    volatile LONG SubmitCount;
 } A740_DEVICE;
 
 typedef struct _A740_CONTEXT {
@@ -265,8 +266,21 @@ BOOLEAN   HwWaitFenceEx(ULONG Fence, ULONG TimeoutMs, BOOLEAN WedgeOnTimeout);
 BOOLEAN   HwWaitFence(ULONG Fence, ULONG TimeoutMs);
 NTSTATUS  HwSubmit(const ULONGLONG *IbIova, const ULONG *IbDwords, ULONG Count, PULONG Fence);
 NTSTATUS  HwSubmitPrio(ULONG Prio, const ULONGLONG *IbIova, const ULONG *IbDwords, ULONG Count, PULONG Fence);
+/* Sampled per-call durations in 100 ns units. */
+typedef struct {
+    ULONGLONG Inputs, BoLock, CrossLock, Peer, HwLock, Space, Hw;
+    ULONG PeerMask, QueueTag, FifoInputs, InputMiss;
+} A740_SUBMIT_TIMING;
+
+static inline ULONGLONG A740Time100ns(VOID)
+{
+    ULONGLONG qpc;
+    return KeQueryInterruptTimePrecise(&qpc);
+}
+
 NTSTATUS  HwSubmitPrioEx(ULONG Prio, A740_AS *As, const ULONGLONG *IbIova, const ULONG *IbDwords,
-                         const BOOLEAN *IbIsCtxRestore, ULONG Count, PULONG Fence, ULONG QueueTag);
+                         const BOOLEAN *IbIsCtxRestore, ULONG Count, PULONG Fence, ULONG QueueTag,
+                        A740_RING_WAIT *Space, A740_SUBMIT_TIMING *Timing);
 VOID      HwTriggerPreempt(ULONG TargetRing);
 NTSTATUS  HwSetPowerFState(UINT FState);
 UINT      HwCurrentFState(VOID);
@@ -274,6 +288,7 @@ ULONGLONG HwCurrentFreqHz(VOID);
 BOOLEAN   HwIfpcEnabled(VOID);
 BOOLEAN   HwIsr(PBOOLEAN QueueDpc);
 VOID      HwDpc(VOID);
+VOID      HwArmFenceIrq(VOID);
 ULONG     HwIrqCount(VOID);
 ULONGLONG HwReadGpuBusyCycles(VOID);
 VOID      HwAccountBusyCycles(VOID);
@@ -341,6 +356,8 @@ NTSTATUS MsmEscape(struct topazgpu_escape *Esc, PVOID Owner);
 VOID     MsmReleaseOwner(PVOID Owner);
 VOID     MsmResetLastOwner(VOID);
 VOID     MsmNotifyCompositorFlip(VOID);
+VOID     MsmNotifyScanout(VOID);
+VOID     MsmNotifyConsumerProgress(VOID);
 A740_BO *MsmBoCreate(SIZE_T Size);
 A740_BO *MsmBoCreateContiguous(SIZE_T Size);
 VOID     MsmRemapAllBos(VOID);
@@ -348,6 +365,7 @@ A740_BO *MsmBoAcquire(ULONG Name);
 VOID     MsmBoRelease(A740_BO *Bo);
 PVOID    MsmBoMapKernelVa(A740_BO *Bo);
 ULONG    MsmPresentFence(A740_ALLOCATION *Al);
+BOOLEAN  MsmTryPresentReady(A740_ALLOCATION *Al);
 VOID     MsmMarkRedirected(A740_BO *Bo);
 SIZE_T   MsmShrinkPurge(SIZE_T TargetBytes);
 VOID     MsmNotifyShrinkWake(VOID);
@@ -377,7 +395,7 @@ NTSTATUS DispStart(PDXGKRNL_INTERFACE Dxgk);
 VOID     DispStop(VOID);
 VOID     DispGetPostInfo(DXGK_DISPLAY_INFORMATION *Info);
 VOID     DispAllocDestroyed(A740_ALLOCATION *Al);
-BOOLEAN  DispScanoutBusy(const A740_BO *Bo);
+BOOLEAN  DispScanoutBusy(const A740_BO *Bo, PBOOLEAN VsyncWake);
 VOID     DispWaitBoNotScanning(A740_BO *Bo, ULONG TimeoutMs, BOOLEAN AllowNoFlipSkip);
 BOOLEAN  DispIsOwnerAsidScanning(USHORT OwnerAsid);
 VOID     DispScanoutLock(VOID);

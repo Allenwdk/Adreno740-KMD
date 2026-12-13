@@ -7,20 +7,26 @@
 
 static __u64 clock100ns, physicalUntil, consumerUntil;
 static unsigned sleeps, samples;
-static int lost, recycled;
+static int lost, recycled, vsync;
+static __u64 eventAt;
 
 static __u64 now(void) { return clock100ns; }
 
 static void delay(void *ctx, __u64 slice)
 {
     assert(ctx == &sleeps);
-    assert(slice && slice <= 10000);
+    assert(slice && slice <= (vsync ? 80000u : 10000u));
     ++sleeps;
-    clock100ns += slice;
+    if (eventAt && eventAt <= clock100ns + slice) {
+        clock100ns = eventAt;
+        eventAt = 0;
+    } else clock100ns += slice;
 }
 
-static __u32 sample(__u32 handle, __u64 *id)
+static __u32 sample(void *ctx, __u32 handle, __u64 *id, int *vsyncWake)
 {
+    assert(ctx == &sleeps);
+    *vsyncWake = vsync;
     __u64 current = recycled && samples ? 2 : 1;
     ++samples;
     int valid = handle == 42 && (!*id || *id == current);
@@ -84,6 +90,22 @@ static void test_scanout(void)
     MsmWaitScanoutV2(&w, now, sample, delay, &sleeps);
     assert(w.result == TOPAZGPU_SCANOUT_RETIRED && now() == 260000);
     assert(w.present_serial == 0x100000001ULL && !w.reason);
+    /* The event beats the watchdog. Early VSync is only a hint and
+     * cannot release a still-armed buffer or extend the original budget. */
+    vsync = 1;
+    physicalUntil = eventAt = now() + 1234;
+    sleeps = 0;
+    MsmWaitScanoutV2(&w, now, sample, delay, &sleeps);
+    assert(w.result == TOPAZGPU_SCANOUT_RETIRED && sleeps == 1 && now() == 261234);
+    eventAt = now() + 5;
+    physicalUntil = now() + 50000;
+    w.timeout_ms = 2;
+    sleeps = 0;
+    MsmWaitScanoutV2(&w, now, sample, delay, &sleeps);
+    assert(w.result == TOPAZGPU_SCANOUT_TIMEOUT && sleeps == 2 && now() == 281234);
+    assert(MsmScanoutSlice(123, 123, 1) == 0);
+    assert(MsmScanoutSlice(0, 500000, 1) == 80000);
+    assert(MsmScanoutSlice(0, 500000, 0) == 10000);
     samples = 0;
     recycled = 1;
     physicalUntil = 500000;
@@ -116,12 +138,30 @@ static void test_latches(void)
     assert(a740_scan_owns(&overlay, 2));
     a740_scan_latch(&overlay, 0);
     assert(!a740_scan_owns(&overlay, 2));
+
+    /* No wildcard for an unrelated BO after two ambiguous overwrites.
+     * Repeated overwrites of the same candidate consume just one entry. */
+    for (unsigned i = 0; i < 12; ++i) a740_scan_arm(&panel, 6 + i % 3, 3, 3);
+    for (unsigned i = 5; i <= 8; ++i) assert(a740_scan_owns(&panel, i));
+    assert(!a740_scan_owns(&panel, 99));
+    for (unsigned i = 9; i <= 12; ++i) a740_scan_arm(&panel, i, 3, 3);
+    assert(a740_scan_owns(&panel, 99)); /* conservative overflow */
+    a740_scan_latch(&panel, 2);
+    assert(a740_scan_owns(&panel, 99));
+    a740_scan_latch(&panel, 0);
+    assert(!a740_scan_owns(&panel, 99) && a740_scan_owns(&panel, 12));
 }
 
 static void test_fifo(void)
 {
     const __u32 ring = 6; /* generation 1, ring 2 */
     assert(MsmQueuedFence(10, ring, ring, 11));
+    assert(MsmInheritedTag(1, 10, ring, ring, 11) == ring);
+    assert(!MsmInheritedTag(0, 10, ring, ring, 11));
+    assert(!MsmInheritedTag(1, 10, ring, ring + 4, 11));
+    assert(!MsmInheritedTag(1, 10, 0, ring, 11));
+    assert(!MsmInheritedTag(1, 10, ring, ring, 9));
+    assert(MsmInheritedTag(1, 0xffffffffu, ring, ring, 1) == ring);
     assert(!MsmQueuedFence(12, ring, ring, 11));
     assert(!MsmQueuedFence(10, 4, ring, 11));
     assert(!MsmQueuedFence(10, 0, ring, 11));
@@ -134,6 +174,11 @@ static void test_fifo(void)
     assert(!MsmSubmitInputOrdered(&in, 0, 10, ring, NULL, 0, ring, 13)); /* foreign */
     assert(!MsmSubmitInputOrdered(&in, 1, 10, 4, NULL, 0, ring, 13));
     assert(!MsmSubmitInputOrdered(&in, 1, 0, ring, NULL, 0, ring, 13)); /* wait for submit */
+    /* A mixed array waits only on the unresolved sibling. An empty
+     * submit inheriting fence 10 cannot order a later local payload. */
+    assert(MsmSubmitInputOrdered(&in, 1, 10, ring, NULL, 0, ring, 10));
+    assert(!MsmSubmitInputOrdered(&in, 1, 11, ring, NULL, 0, ring, 10));
+    assert(!MsmSubmitInputOrdered(&in, 1, 10, 4, NULL, 0, ring, 10));
     in.flags = 0;
     in.point = 5;
     assert(MsmSubmitInputOrdered(&in, 1, 11, 0, pts, 3, ring, 13));

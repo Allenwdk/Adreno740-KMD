@@ -2045,6 +2045,7 @@ static VOID DpVsyncTimerCb(PEX_TIMER Timer, PVOID Ctx)
         (void)g_DispDxgk.DxgkCbSynchronizeExecution(
             g_DispDxgk.DeviceHandle, DpVsyncNotifyRoutine, NULL, 0, &ret);
     }
+    MsmNotifyScanout();
     if (g_MpoScanReleaseEvtInit &&
         (InterlockedExchange(&g_MpoScanReleased, 0) != 0 ||
          InterlockedCompareExchange(&g_MpoScanWaiters, 0, 0) > 0)) {
@@ -2140,6 +2141,7 @@ static VOID VsyncTimerCb(PEX_TIMER Timer, PVOID Ctx)
         (void)g_DispDxgk.DxgkCbSynchronizeExecution(
             g_DispDxgk.DeviceHandle, VsyncNotifyRoutine, NULL, 0, &ret);
     }
+    MsmNotifyScanout();
     if (g_MpoScanReleaseEvtInit &&
         (InterlockedExchange(&g_MpoScanReleased, 0) != 0 ||
          InterlockedCompareExchange(&g_MpoScanWaiters, 0, 0) > 0)) {
@@ -2639,6 +2641,7 @@ VOID DispStop(VOID)
         KeSetEvent(&g_MpoScanReleaseEvt, IO_NO_INCREMENT, FALSE);
     }
 
+    MsmNotifyScanout();
     KeFlushQueuedDpcs();
 
     if (g_MpoFlushEvtInit) {
@@ -2805,6 +2808,7 @@ VOID DispAllocDestroyed(A740_ALLOCATION *Al)
         g_DpFlipAlloc = NULL;
     }
     KeReleaseMutex(&g_ScanLock, FALSE);
+    if (mpoHit || dpBoHit) MsmNotifyScanout();
     if ((mpoHit || dpBoHit) && g_MpoScanReleaseEvtInit) {
         KeSetEvent(&g_MpoScanReleaseEvt, IO_NO_INCREMENT, FALSE);
     }
@@ -2813,10 +2817,11 @@ VOID DispAllocDestroyed(A740_ALLOCATION *Al)
 /* V2 takes a nonblocking snapshot, including the software queue before
  * the thread has programmed a flush. A contended lock is not release proof.
  * g_ScanLock protects allocation lifetimes and covers CPU/clone copies. */
-BOOLEAN DispScanoutBusy(const A740_BO *Bo)
+BOOLEAN DispScanoutBusy(const A740_BO *Bo, PBOOLEAN VsyncWake)
 {
     LARGE_INTEGER zero = {0};
     BOOLEAN busy = TRUE;
+    *VsyncWake = FALSE;
     if (!g_DispStarted || !Bo->DisplaySeen) return FALSE;
     if (KeWaitForSingleObject(&g_ScanLock, Executive, KernelMode, FALSE, &zero) != STATUS_SUCCESS)
         return TRUE;
@@ -2832,14 +2837,20 @@ BOOLEAN DispScanoutBusy(const A740_BO *Bo)
     for (ULONG l = 0; l < DPU9_MPO_MAX_PLANES; ++l) {
         a740_scan_latch(&g_PanelScan[l], flush);
         al = g_MpoLayers[l].Alloc;
-        if (a740_scan_owns(&g_PanelScan[l], Bo->ScanId) ||
-            (queued && g_MpoActive && g_MpoLayers[l].Enabled && al && al->Bo == Bo)) busy = TRUE;
+        if (a740_scan_owns(&g_PanelScan[l], Bo->ScanId)) {
+            busy = TRUE;
+            if (canRead && g_VsyncEnabled) *VsyncWake = TRUE;
+        }
+        if (queued && g_MpoActive && g_MpoLayers[l].Enabled && al && al->Bo == Bo) busy = TRUE;
     }
     if (g_DpActive) {
         if (canRead) a740_scan_latch(&g_DpScan, MmioR32(g_MdpVa, DPU9_CTL2_OFFSET + DPU9_CTL_FLUSH));
         al = g_DpFlipAlloc;
-        if (a740_scan_owns(&g_DpScan, Bo->ScanId) ||
-            (g_DpVisible && g_DpScanPending && al && al->Bo == Bo)) busy = TRUE;
+        if (a740_scan_owns(&g_DpScan, Bo->ScanId)) {
+            busy = TRUE;
+            if (canRead && g_DpVsyncEnabled) *VsyncWake = TRUE;
+        }
+        if (g_DpVisible && g_DpScanPending && al && al->Bo == Bo) busy = TRUE;
     }
     if (seq != InterlockedCompareExchange(&g_MpoLayerSeq, 0, 0)) busy = TRUE;
     InterlockedExchange(&g_DpDirectFlipBusy, 0);
@@ -3989,12 +4000,7 @@ static BOOLEAN DispTryImmediateDirectFlip(A740_ALLOCATION *Al, PHYSICAL_ADDRESS 
     if (!BoIsWc(Al->Bo) || Al->Bo->SubmitPins > 0u) {
         return FALSE;
     }
-    {
-        ULONG fastFence = MsmPresentFence(Al);
-        if (fastFence != 0u && !HwIsFenceDonePublic(fastFence)) {
-            return FALSE; /* GPU still rendering this buffer (explicit or BDA/VM_BIND): let DispScanThread wait cleanly */
-        }
-    }
+    if (!MsmTryPresentReady(Al)) return FALSE;
     srcPitch = Al->Desc.pitch ? Al->Desc.pitch : g_PostInfo.Pitch;
     if (srcPitch < 4u) {
         return FALSE;
@@ -4207,6 +4213,7 @@ VOID DispScanoutWork(VOID)
     if (InterlockedCompareExchange(&g_MpoActive, 0, 0) != 0 &&
         DispCommitMpoSnapshotPassive()) {
         KeReleaseMutex(&g_ScanLock, FALSE);
+        MsmNotifyScanout();
         return;
     }
     al = g_FlipAlloc;
@@ -5056,12 +5063,7 @@ static BOOLEAN DispTryImmediateDpDirectFlip(A740_ALLOCATION *Al, PHYSICAL_ADDRES
     if (!Al->Bo->Contiguous && dpBoIova == 0u) {
         return FALSE; /* First flip maps MDSS Stage-1 IOVA at PASSIVE_LEVEL in DispDpScanoutWork */
     }
-    {
-        ULONG fastFence = MsmPresentFence(Al);
-        if (fastFence != 0u && !HwIsFenceDonePublic(fastFence)) {
-            return FALSE; /* GPU still rendering this buffer: let DispScanThread wait cleanly */
-        }
-    }
+    if (!MsmTryPresentReady(Al)) return FALSE;
     dstW = g_DpCommitTiming.h_active;
     dstH = g_DpCommitTiming.v_active;
     if (dstW == 0u || dstH == 0u) {
@@ -8069,6 +8071,7 @@ static BOOLEAN DispTryImmediateMpoCommit(LONG SnapSeq)
 {
     A740_MPO_PLANE_IN inPlanes[DPU9_MPO_MAX_PLANES];
     A740_MPO_FRAME_PLAN plan;
+    A740_MPO_LAYER_STATE layers[DPU9_MPO_MAX_PLANES];
     ULONG inCnt = 0u;
     ULONG panelW, panelH;
 
@@ -8083,20 +8086,19 @@ static BOOLEAN DispTryImmediateMpoCommit(LONG SnapSeq)
     panelW = g_PostInfo.Width ? g_PostInfo.Width : SHENG_FB_WIDTH;
     panelH = g_PostInfo.Height ? g_PostInfo.Height : SHENG_FB_HEIGHT;
 
+    /* Use one generation for both the register addresses and DMA IDs. */
+    if (SnapSeq & 1) return FALSE;
+    RtlCopyMemory(layers, g_MpoLayers, sizeof(layers));
+    if (SnapSeq != InterlockedCompareExchange(&g_MpoLayerSeq, 0, 0)) return FALSE;
     for (ULONG l = 0u; l < DPU9_MPO_MAX_PLANES; l++) {
-        const A740_MPO_LAYER_STATE *ls = &g_MpoLayers[l];
+        const A740_MPO_LAYER_STATE *ls = &layers[l];
         ULONG iova = 0u;
         if (!ls->Enabled) continue;
         if (ls->Alloc == NULL || ls->Alloc->Bo == NULL || ls->Alloc->Bo->Mdl == NULL ||
             !BoIsWc(ls->Alloc->Bo) || ls->Alloc->Bo->SubmitPins > 0u) {
             return FALSE;
         }
-        {
-            ULONG fastFence = MsmPresentFence(ls->Alloc);
-            if (fastFence != 0u && !HwIsFenceDonePublic(fastFence)) {
-                return FALSE; /* GPU still rendering this plane: let DispScanThread wait cleanly */
-            }
-        }
+        if (!MsmTryPresentReady(ls->Alloc)) return FALSE;
         if (!DispMpoResolveAllocIova(ls->Alloc, FALSE, &iova)) {
             return FALSE; /* First flip of a scattered BO needs PASSIVE_LEVEL MDSS IOVA mapping */
         }
@@ -8133,10 +8135,25 @@ static BOOLEAN DispTryImmediateMpoCommit(LONG SnapSeq)
             }
         }
     }
-    DispMpoCommitPlanLocked(&plan, g_MpoLayers, (BOOLEAN)(KeGetCurrentIrql() == PASSIVE_LEVEL));
+    if (SnapSeq != InterlockedCompareExchange(&g_MpoLayerSeq, 0, 0)) {
+        InterlockedExchange(&g_DirectFlipBusy, 0);
+        return FALSE;
+    }
+    DispMpoCommitPlanLocked(&plan, layers, (BOOLEAN)(KeGetCurrentIrql() == PASSIVE_LEVEL));
     InterlockedExchange(&g_MpoLastCommittedSeq, SnapSeq);
     InterlockedExchange(&g_DirectFlipBusy, 0);
     return TRUE;
+}
+
+/* Only the dedicated worker loops on g_ScanPending and is joined before
+ * teardown. Republish the software queue BEFORE unlocking. From here on
+ * every old allocation pointer and IOVA is invalid, even on a timeout.
+ * Destruction and the EngThread fallback retain synchronous semantics. */
+static VOID DispYieldMpoSnapshot(VOID)
+{
+    InterlockedExchange(&g_ScanPending, 1);
+    KeReleaseMutex(&g_ScanLock, FALSE);
+    MsmNotifyScanout();
 }
 
 /* PASSIVE_LEVEL MPO3 commit from DispScanoutWork (waits GPU fences + maps MDSS SMMU IOVAs) */
@@ -8166,6 +8183,7 @@ static BOOLEAN DispCommitMpoSnapshotPassive(VOID)
     A740_MPO_LAYER_STATE readySnap[DPU9_MPO_MAX_PLANES];
     LONG readySeq = 0;
     BOOLEAN hasReady = FALSE;
+    BOOLEAN worker = (BOOLEAN)(KeGetCurrentThread() == g_ScanThread);
     for (ULONG retry = 0u; retry < 8u; retry++) {
         if (!DispMpoSnapshotLayers(snap, &snapSeq)) {
             if (hasReady) break;
@@ -8203,7 +8221,7 @@ static BOOLEAN DispCommitMpoSnapshotPassive(VOID)
             /* Newer snapshot is still rendering on GPU; commit protected readySnap now! */
             break;
         }
-        BOOLEAN allReady = TRUE;
+        BOOLEAN allReady = TRUE, resample = FALSE;
         for (ULONG l = 0u; l < DPU9_MPO_MAX_PLANES; l++) {
             if (!snap[l].Enabled || snap[l].Alloc == NULL || snap[l].Alloc->Bo == NULL) continue;
             if (!BoIsWc(snap[l].Alloc->Bo)) {
@@ -8212,12 +8230,29 @@ static BOOLEAN DispCommitMpoSnapshotPassive(VOID)
             ULONG waitFence = MsmPresentFence(snap[l].Alloc);
             if (waitFence != 0u) {
                 BOOLEAN superseded = FALSE;
+                if (worker && !retry && !HwIsFenceDonePublic(waitFence)) {
+                    /* Wait on the scalar fence only. A newer flip may replace
+                     * this image or destruction may invalidate the allocation.
+                     * Bound resampling to one pass to avoid producer starvation. */
+                    DispYieldMpoSnapshot();
+                    BOOLEAN ready = DispWaitFlipFence(NULL, NULL, waitFence, FALSE, NULL);
+                    KeWaitForSingleObject(&g_ScanLock, Executive, KernelMode, FALSE, NULL);
+                    if (!ready || !g_DispStarted || !g_MpoActive || g_DisplayBlank ||
+                        g_FreezeInFb || g_Tgt0SrcId < 0 || DispIsTarget0CloneMode() ||
+                        !g_ZeroCopyHwVerified || !g_MdpVa || !g_DispCcVa || g_LutActive)
+                        return TRUE;
+                    panelW = g_PostInfo.Width ? g_PostInfo.Width : SHENG_FB_WIDTH;
+                    panelH = g_PostInfo.Height ? g_PostInfo.Height : SHENG_FB_HEIGHT;
+                    resample = TRUE;
+                    break;
+                }
                 if (!DispWaitFlipFence(snap[l].Alloc, NULL, waitFence, FALSE, &superseded)) {
                     allReady = FALSE;
                     break;
                 }
             }
         }
+        if (resample) continue;
         if (!allReady) {
             return FALSE;
         }
@@ -8296,9 +8331,13 @@ static BOOLEAN DispCommitMpoSnapshotPassive(VOID)
                     busyFlush = TRUE;
                 }
             }
-            if (!busyFlush || waitIter + 1u == 16u ||
+            if (!busyFlush) break; /* Commit under g_DirectFlipBusy below. */
+            if (waitIter + 1u == 16u ||
                 (maxWaitTicks > 0LL && (KeQueryPerformanceCounter(NULL).QuadPart - waitT0.QuadPart) >= maxWaitTicks)) {
-                break; /* Keep g_DirectFlipBusy held and commit atomically below */
+                if (!worker) break; /* Synchronous teardown/EngThread fallback. */
+                InterlockedExchange(&g_DirectFlipBusy, 0);
+                InterlockedExchange(&g_ScanPending, 1);
+                return TRUE;
             }
             if (waitIter == 0u) {
                 InterlockedIncrement(&g_MpoBusyFlushWaits);
@@ -8307,7 +8346,7 @@ static BOOLEAN DispCommitMpoSnapshotPassive(VOID)
             if (!g_DispStarted || InterlockedCompareExchange(&g_DisplayBlank, 0, 0) != 0) {
                 return FALSE;
             }
-            if (g_MpoFlushEvtInit && g_MpoFlushTimer != NULL) {
+            if (g_MpoFlushEvtInit && (worker || g_MpoFlushTimer != NULL)) {
                 LONG hz = InterlockedCompareExchange(&g_TargetHz, 0, 0);
                 LONGLONG basePeriod = (hz >= 135) ? 69480LL : ((hz >= 100) ? 83333LL : 166667LL);
                 LONGLONG delay100ns = 3000LL; /* 300 us fallback */
@@ -8336,10 +8375,16 @@ static BOOLEAN DispCommitMpoSnapshotPassive(VOID)
                 LARGE_INTEGER cap;
                 ExInitializeSetTimerParameters(&params);
                 params.NoWakeTolerance = 0;
-                (void)ExSetTimer(g_MpoFlushTimer, -delay100ns, 0, &params);
+                if (g_MpoFlushTimer) (void)ExSetTimer(g_MpoFlushTimer, -delay100ns, 0, &params);
                 cap.QuadPart = -200000LL; /* 20 ms safety cap */
+                if (worker) DispYieldMpoSnapshot();
                 (void)KeWaitForSingleObject(&g_MpoFlushEvt, Executive, KernelMode, FALSE, &cap);
-                (void)ExCancelTimer(g_MpoFlushTimer, NULL);
+                if (worker)
+                    KeWaitForSingleObject(&g_ScanLock, Executive, KernelMode, FALSE, NULL);
+                if (g_MpoFlushTimer) (void)ExCancelTimer(g_MpoFlushTimer, NULL);
+                /* Retry from the live queue, never commit a superseded snapshot
+                 * or overwrite armed pipes just because the timer expired. */
+                if (worker) return TRUE;
             } else {
                 KeStallExecutionProcessor(250u);
             }
@@ -8729,5 +8774,7 @@ NTSTATUS DispSetVidPnSourceAddressWithMultiPlaneOverlay3(DXGKARG_SETVIDPNSOURCEA
             KeInsertQueueDpc(&g_ScanDpc, NULL, NULL);
         }
     }
+    /* Also covers a software-only replacement and DIRQL commits. */
+    MsmNotifyScanout();
     return STATUS_SUCCESS;
 }

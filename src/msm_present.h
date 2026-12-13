@@ -6,12 +6,20 @@
 typedef struct _A740_SYNC_PT {
     __u64 Point;
     __u32 Fence;
-    __u32 QueueTag; /* zero for CPU, transferred, synthetic or unknown payloads */
+    __u32 QueueTag; /* zero unless backed by a proven local FIFO */
 } A740_SYNC_PT;
 
 static inline int MsmQueuedFence(__u32 fence, __u32 tag, __u32 target, __u32 submitted)
 {
     return fence && target && tag == target && submitted && (__s32)(submitted - fence) >= 0;
+}
+
+/* An empty submit executes no packet. Its inherited fence can only order
+ * inputs at or before that exact fence, on the same queue generation. */
+static inline __u32 MsmInheritedTag(int local, __u32 fence, __u32 tag,
+                                    __u32 target, __u32 submitted)
+{
+    return local && MsmQueuedFence(fence, tag, target, submitted) ? target : 0;
 }
 
 /* A later signal covers a missing point, but cannot bypass any earlier
@@ -51,14 +59,17 @@ static inline int MsmPollOnly(const struct topazgpu_wait_scanout_idle_v2 *w)
 }
 
 /* Units are 100 ns. All phases share this absolute interrupt-time deadline. */
-static inline __u64 MsmScanoutSlice(__u64 now, __u64 deadline)
+static inline __u64 MsmScanoutSlice(__u64 now, __u64 deadline, int vsyncWake)
 {
     if (now >= deadline) return 0;
-    return deadline - now < 10000ULL ? deadline - now : 10000ULL;
+    /* A confirmed physical owner has a VSync wake source. Keep a watchdog
+     * for disabled/early VSync and shorter retries for transient lock misses. */
+    __u64 cap = vsyncWake ? 80000ULL : 10000ULL;
+    return deadline - now < cap ? deadline - now : cap;
 }
 
 typedef __u64 (*MSM_CLOCK)(void);
-typedef __u32 (*MSM_SCANOUT_SAMPLE)(__u32 handle, __u64 *id);
+typedef __u32 (*MSM_SCANOUT_SAMPLE)(void *ctx, __u32 handle, __u64 *id, int *vsyncWake);
 typedef void (*MSM_DELAY)(void *ctx, __u64 slice);
 
 /* Sample both physical and consumer state after each wake. The ID survives
@@ -70,9 +81,10 @@ static inline void MsmWaitScanoutV2(struct topazgpu_wait_scanout_idle_v2 *w,
     __u64 deadline = now() + (__u64)w->timeout_ms * 10000ULL;
     w->reason = 0; /* present_serial is an opaque caller cookie */
     for (;;) {
-        w->result = sample(w->handle, &id);
+        int vsyncWake = 0;
+        w->result = sample(ctx, w->handle, &id, &vsyncWake);
         if (w->result != TOPAZGPU_SCANOUT_BUSY || MsmPollOnly(w)) return;
-        __u64 slice = MsmScanoutSlice(now(), deadline);
+        __u64 slice = MsmScanoutSlice(now(), deadline, vsyncWake);
         if (!slice) {
             w->result = TOPAZGPU_SCANOUT_TIMEOUT;
             return;

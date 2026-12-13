@@ -665,6 +665,13 @@ static void test_mainline_hangcheck_progress_policy(void) {
     assert(A740HangcheckShouldExtend(100u, 101u, 0x10u, 0x20u, 0x1000ULL, 0x2000ULL, 64u, 32u, 5000ULL, 9000ULL, 0x00e704e7u, (1u << 4), 0u, 0u) == 0);
     assert(A740HangcheckShouldExtend(100u, 101u, 0x10u, 0x20u, 0x1000ULL, 0x2000ULL, 64u, 32u, 5000ULL, 9000ULL, 0x00e704e7u, 0u, 0x2000u, 0u) == 0);
 
+    A740_RING_WAIT space = {0};
+    assert(A740RingFull(&space, 100, 12, 5, 6) == A740_RING_RETRY);
+    assert(A740RingFull(&space, 20000099, 12, 5, 6) == A740_RING_RETRY);
+    assert(A740RingFull(&space, 20000100, 12, 5, 6) == A740_RING_STALLED);
+    assert(A740RingFull(&space, 20000100, 13, 5, 6) == A740_RING_TIMEOUT);
+    assert(A740RingFull(&space, 20000100, 12, 6, 6) == A740_RING_TIMEOUT);
+    assert(A740RingFull(&space, 20000100, 12, 5, 10) == A740_RING_TIMEOUT);
     assert(A740_CROSS_RING_SYNC_TIMEOUT_MS == 2000u);
     printf("[PASS] test_mainline_hangcheck_progress_policy\n");
 }

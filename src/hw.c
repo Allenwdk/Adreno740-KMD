@@ -3405,7 +3405,7 @@ static BOOLEAN HwArmFenceIrqSyncCb(PVOID Context)
     return TRUE;
 }
 
-static VOID HwArmFenceIrq(VOID)
+VOID HwArmFenceIrq(VOID)
 {
     if (!g_HwReady || g_HwWedged || g_Kgsl == NULL || KeGetCurrentIrql() > DISPATCH_LEVEL) {
         return;
@@ -4126,6 +4126,7 @@ VOID HwDpc(VOID)
     /* Wake ONLY satisfied waiters (eliminating thundering-herd WakeAll storms); if unsatisfied
      * waiters or another pending ring remain, HwWakeFenceWaiters re-arms BIT(20) once cleanly. */
     HwWakeFenceWaiters(FALSE);
+    MsmNotifyConsumerProgress();
     HwAccountBusyCycles();
 }
 
@@ -5627,7 +5628,8 @@ VOID HwTriggerPreempt(ULONG TargetRing)
 }
 
 NTSTATUS HwSubmitPrioEx(ULONG Prio, A740_AS *As, const ULONGLONG *IbIova, const ULONG *IbDwords,
-                        const BOOLEAN *IbIsCtxRestore, ULONG Count, PULONG Fence, ULONG QueueTag)
+                        const BOOLEAN *IbIsCtxRestore, ULONG Count, PULONG Fence, ULONG QueueTag,
+                        A740_RING_WAIT *Space, A740_SUBMIT_TIMING *Timing)
 {
     ULONG ring = (g_ActiveRings > 1u) ? A740SchedClampPrio(Prio) : 0u;
     uint32_t smmuPkt[A740_SMMU_SWITCH_MAX_DWORDS];
@@ -5638,7 +5640,6 @@ NTSTATUS HwSubmitPrioEx(ULONG Prio, A740_AS *As, const ULONGLONG *IbIova, const 
     BOOLEAN sameCtx = FALSE;
     ULONG emitCount = 0u;
     ULONG need, wptr, seq, totalDwords = 0;
-    BOOLEAN space = FALSE;
     ULONGLONG vaMemptrs = g_KernVaBase + A740_OFF_MEMPTRS;
     ULONGLONG vaFenceBr = vaMemptrs + (MEMPTRS_RING(ring) + MEMPTRS_OFF_FENCE_BR) * 4ULL;
     ULONGLONG vaFenceBv = vaMemptrs + (MEMPTRS_RING(ring) + MEMPTRS_OFF_FENCE_BV) * 4ULL;
@@ -5653,7 +5654,9 @@ NTSTATUS HwSubmitPrioEx(ULONG Prio, A740_AS *As, const ULONGLONG *IbIova, const 
     }
     HwDcvsOnSubmitFast();
 
+    ULONGLONG lockStart = Timing ? A740Time100ns() : 0;
     KeWaitForSingleObject(&g_HwLock, Executive, KernelMode, FALSE, NULL);
+    if (Timing) Timing->HwLock += A740Time100ns() - lockStart;
     if (!g_HwReady || g_HwWedged || (QueueTag && QueueTag != HwQueueTag(Prio))) {
         KeReleaseMutex(&g_HwLock, FALSE);
         return STATUS_DEVICE_HARDWARE_ERROR;
@@ -5732,18 +5735,18 @@ NTSTATUS HwSubmitPrioEx(ULONG Prio, A740_AS *As, const ULONGLONG *IbIova, const 
         KeReleaseMutex(&g_HwLock, FALSE);
         return STATUS_IO_TIMEOUT;
     }
-    for (ULONG ms = 0; ms < 2000u; ms++) {
-        ULONG rptr = (ring == g_CurRing)
-                     ? (KgslR32(0x0806u) & KGSL_RING_MASK)
-                     : (g_MemptrsVa[MEMPTRS_RING(ring) + MEMPTRS_OFF_RPTR] & KGSL_RING_MASK);
-        if (((rptr - wptr - 1u) & KGSL_RING_MASK) >= need) { space = TRUE; break; }
-        SleepMs(1u);
-    }
-    if (!space) {
+    ULONG rptr = (ring == g_CurRing)
+               ? (KgslR32(0x0806u) & KGSL_RING_MASK)
+               : (g_MemptrsVa[MEMPTRS_RING(ring) + MEMPTRS_OFF_RPTR] & KGSL_RING_MASK);
+    if (((rptr - wptr - 1u) & KGSL_RING_MASK) < need) {
+        /* Nothing published yet. Sleep outside BOTH submit locks, then
+         * recompute context, preemption state, WPTR and dependencies. */
+        int pressure = A740RingFull(Space, A740Time100ns(), g_RingSubmittedFence[ring],
+                                    rptr, HwQueueTag(Prio));
+        if (pressure == A740_RING_STALLED) g_HwWedged = TRUE;
         (void)HwKeepaliveVote(FALSE);
-        g_HwWedged = TRUE;
         KeReleaseMutex(&g_HwLock, FALSE);
-        return STATUS_IO_TIMEOUT;
+        return pressure == A740_RING_RETRY ? STATUS_RETRY : STATUS_IO_TIMEOUT;
     }
 
     seq = g_NextFence++;
@@ -5917,12 +5920,17 @@ NTSTATUS HwSubmitPrioEx(ULONG Prio, A740_AS *As, const ULONGLONG *IbIova, const 
 
 NTSTATUS HwSubmitPrio(ULONG Prio, const ULONGLONG *IbIova, const ULONG *IbDwords, ULONG Count, PULONG Fence)
 {
-    return HwSubmitPrioEx(Prio, g_DefaultAs, IbIova, IbDwords, NULL, Count, Fence, 0u);
+    A740_RING_WAIT space = {0};
+    for (;;) {
+        NTSTATUS st = HwSubmitPrioEx(Prio, g_DefaultAs, IbIova, IbDwords, NULL, Count, Fence, 0u, &space, NULL);
+        if (st != STATUS_RETRY) return st;
+        SleepMs(1u);
+    }
 }
 
 NTSTATUS HwSubmit(const ULONGLONG *IbIova, const ULONG *IbDwords, ULONG Count, PULONG Fence)
 {
-    return HwSubmitPrioEx(2u, g_DefaultAs, IbIova, IbDwords, NULL, Count, Fence, 0u);
+    return HwSubmitPrio(2u, IbIova, IbDwords, Count, Fence);
 }
 
 /* Fine-grained per-AS VA & SMMU page-table operations (take ONLY As->Lock, never g_HwLock!) */

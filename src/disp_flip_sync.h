@@ -14,15 +14,19 @@
  * Zero denotes the fixed splash/staging buffer. Never promote on a synthetic
  * VSync timeout, only on observation of the corresponding cleared flush. */
 typedef struct {
-    uint64_t active, pending, superseded;
-    uint32_t mask;
+    uint64_t active, pending;
+    /* An ambiguous register overwrite is different from replacing an
+     * unprogrammed software snapshot. Only the former can still be live. */
+    uint64_t superseded[4];
+    uint32_t count, mask;
 } A740_SCAN_SLOT;
 
 static inline void a740_scan_latch(A740_SCAN_SLOT *s, uint32_t flush)
 {
     if (s->mask && !(flush & s->mask)) {
         s->active = s->pending;
-        s->pending = s->superseded = 0;
+        s->pending = 0;
+        s->count = 0;
         s->mask = 0;
     }
 }
@@ -36,8 +40,13 @@ static inline void a740_scan_arm(A740_SCAN_SLOT *s, uint64_t id,
          * register write. Keep its BO until the replacement latches.
          * Multiple ambiguous overwrites require a conservative snapshot. */
         if (s->mask && s->pending && s->pending != id && s->pending != s->active) {
-            if (!s->superseded) s->superseded = s->pending;
-            else if (s->superseded != s->pending) s->superseded = ~(uint64_t)0;
+            uint32_t i, capacity = sizeof(s->superseded) / sizeof(s->superseded[0]);
+            for (i = 0; i < s->count && i < capacity; ++i)
+                if (s->superseded[i] == s->pending) break;
+            if (i == s->count) {
+                if (i < capacity) s->superseded[i] = s->pending;
+                ++s->count; /* capacity + 1 means unknown until latch */
+            }
         }
         s->pending = id;
         s->mask |= written;
@@ -46,8 +55,12 @@ static inline void a740_scan_arm(A740_SCAN_SLOT *s, uint64_t id,
 
 static inline int a740_scan_owns(const A740_SCAN_SLOT *s, uint64_t id)
 {
-    return id && (s->active == id || s->pending == id ||
-                  s->superseded == id || s->superseded == ~(uint64_t)0);
+    if (!id) return 0;
+    if (s->active == id || s->pending == id ||
+        s->count > sizeof(s->superseded) / sizeof(s->superseded[0])) return 1;
+    for (uint32_t i = 0; i < s->count; ++i)
+        if (s->superseded[i] == id) return 1;
+    return 0;
 }
 
 /*
