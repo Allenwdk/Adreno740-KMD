@@ -32,6 +32,18 @@
 #define TOPAZGPU_NR_GET_MEM_STATS           0x1006
 
 #define TOPAZGPU_NR_WAIT_SCANOUT_IDLE_V2    0x1007
+#define TOPAZGPU_NR_PANEL_SCALING           0x1008
+
+#define TOPAZGPU_PANEL_SCALING_GET          0u
+#define TOPAZGPU_PANEL_SCALING_SET          1u
+#define TOPAZGPU_PANEL_SCALING_F_PERSIST    0x1u
+
+struct topazgpu_panel_scaling {
+    unsigned int op;           /* 0=GET, 1=SET */
+    unsigned int stretch_fill; /* 0=aspect-preserving (default), 1=stretch full panel */
+    unsigned int flags;        /* bit 0: persist to registry */
+    unsigned int reserved;
+};
 
 #define TOPAZGPU_SCANOUT_RETIRED            0u
 #define TOPAZGPU_SCANOUT_BUSY               1u

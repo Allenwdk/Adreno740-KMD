@@ -228,8 +228,11 @@ typedef struct _A740_MPO_PLANE_IN {
 } A740_MPO_PLANE_IN;
 
 void a740_mpo_fit_primary(A740_MPO_PLANE_IN *p, uint32_t W, uint32_t H);
+void a740_mpo_fit_primary_ex(A740_MPO_PLANE_IN *p, uint32_t W, uint32_t H, uint32_t stretch_fill);
 int a740_mpo_map_to_panel(A740_MPO_PLANE_IN *p, uint32_t sw, uint32_t sh,
                           uint32_t pw, uint32_t ph);
+int a740_mpo_map_to_panel_ex(A740_MPO_PLANE_IN *p, uint32_t sw, uint32_t sh,
+                             uint32_t pw, uint32_t ph, uint32_t stretch_fill);
 
 /* Planned hardware register configuration for a single active SSPP */
 typedef struct _A740_MPO_HW_PIPE {

@@ -8,12 +8,12 @@
 #include "disp_mpo.h"
 #include "disp_rotate.h"
 
-void a740_mpo_fit_primary(A740_MPO_PLANE_IN *p, uint32_t W, uint32_t H)
+void a740_mpo_fit_primary_ex(A740_MPO_PLANE_IN *p, uint32_t W, uint32_t H, uint32_t stretch_fill)
 {
     /* A full-screen independent RGB flip may already have a panel-sized
      * destination, even though its full source is a smaller game mode.
      * Leave application video, cropped windows and multi-plane layouts alone. */
-    if (!p->alpha_blend && p->format != A740_MPO_FMT_NV12 &&
+    if (!stretch_fill && !p->alpha_blend && p->format != A740_MPO_FMT_NV12 &&
         p->src_l == 0 && p->src_t == 0 && p->src_r == (int32_t)p->surf_w && p->src_b == (int32_t)p->surf_h &&
         p->dst_l == 0 && p->dst_t == 0 && p->dst_r == (int32_t)W && p->dst_b == (int32_t)H &&
         (p->surf_w != W || p->surf_h != H)) {
@@ -25,6 +25,11 @@ void a740_mpo_fit_primary(A740_MPO_PLANE_IN *p, uint32_t W, uint32_t H)
     }
 }
 
+void a740_mpo_fit_primary(A740_MPO_PLANE_IN *p, uint32_t W, uint32_t H)
+{
+    a740_mpo_fit_primary_ex(p, W, H, 0u);
+}
+
 static int32_t mpo_edge(int32_t pos, uint32_t size, uint32_t start, uint32_t extent)
 {
     uint32_t edge = pos < 0 ? 0u : (uint32_t)pos;
@@ -34,13 +39,13 @@ static int32_t mpo_edge(int32_t pos, uint32_t size, uint32_t start, uint32_t ext
 
 /* WDDM destinations and clips are half-open rectangles in the same
  * pre-rotated desktop coordinate space as the composed pointer. */
-int a740_mpo_map_to_panel(A740_MPO_PLANE_IN *p, uint32_t sw, uint32_t sh,
-                          uint32_t pw, uint32_t ph)
+int a740_mpo_map_to_panel_ex(A740_MPO_PLANE_IN *p, uint32_t sw, uint32_t sh,
+                             uint32_t pw, uint32_t ph, uint32_t stretch_fill)
 {
     if (!p || sw < 2 || sh < 2 || pw < 2 || ph < 2 ||
         p->dst_l < 0 || p->dst_t < 0 || p->dst_r <= p->dst_l || p->dst_b <= p->dst_t ||
         (uint32_t)p->dst_r > sw || (uint32_t)p->dst_b > sh) return 0;
-    A740_VIEWPORT v = a740_viewport(sw, sh, pw, ph, A740_ROT_IDENTITY);
+    A740_VIEWPORT v = a740_viewport_ex(sw, sh, pw, ph, A740_ROT_IDENTITY, stretch_fill);
     p->dst_l = mpo_edge(p->dst_l, sw, v.x, v.w);
     p->dst_r = mpo_edge(p->dst_r, sw, v.x, v.w);
     p->dst_t = mpo_edge(p->dst_t, sh, v.y, v.h);
@@ -53,6 +58,12 @@ int a740_mpo_map_to_panel(A740_MPO_PLANE_IN *p, uint32_t sw, uint32_t sh,
         if (p->clip_l >= p->clip_r || p->clip_t >= p->clip_b) return 0;
     }
     return p->dst_l < p->dst_r && p->dst_t < p->dst_b;
+}
+
+int a740_mpo_map_to_panel(A740_MPO_PLANE_IN *p, uint32_t sw, uint32_t sh,
+                          uint32_t pw, uint32_t ph)
+{
+    return a740_mpo_map_to_panel_ex(p, sw, sh, pw, ph, 0u);
 }
 
 /* ============================================================================
@@ -337,13 +348,17 @@ static void mpo_set_rgb_upscale(A740_MPO_HW_PIPE *hp, const MPO_RGB_SCALE *scale
     hp->qseed_lut_required = 1U;
     hp->qseed_lut_idx = 0U;
 
-    /* Edge-directed 2D (filter 0), directional interpolation and RGB DE. */
+    /* Edge-directed 2D (filter 0), directional interpolation and RGB DE.
+     * Boost Detail Enhancer gently for >= 1.8x upscales (e.g. stretched 1080p
+     * vertical 1.88x or 720p) to preserve crisp UI text without ringing. */
+    uint32_t min_step = scale->step_x < scale->step_y ? scale->step_x : scale->step_y;
+    int strong_up = (min_step <= 1165084U); /* <= 2^21 / 1.80 */
     hp->qseed_de_enabled = 1U;
     hp->qseed_op_mode |= (1U << 31) | (1U << 8) | (1U << 4) | 1U;
-    hp->qseed_de_sharpen     = 0x000C000CU;
+    hp->qseed_de_sharpen     = strong_up ? 0x00100010U : 0x000C000CU;
     hp->qseed_de_sharpen_ctl = 0x00F48600U;
     hp->qseed_de_shape_ctl   = 0x03FF0000U;
-    hp->qseed_de_threshold   = 0x02000028U;
+    hp->qseed_de_threshold   = strong_up ? 0x02000020U : 0x02000028U;
     hp->qseed_de_adjust_a    = 0x3F800066U;
     hp->qseed_de_adjust_b    = 0x02004000U;
     hp->qseed_de_adjust_c    = 0x3FE00000U;

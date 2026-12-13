@@ -3611,6 +3611,20 @@ NTSTATUS MsmEscape(struct topazgpu_escape *E, PVOID Owner)
         }
         return STATUS_SUCCESS;
     }
+    if (E->nr == TOPAZGPU_NR_PANEL_SCALING) {
+        struct topazgpu_panel_scaling *ps = (struct topazgpu_panel_scaling *)d;
+        if (ps->op == TOPAZGPU_PANEL_SCALING_SET) {
+            DispSetPanelStretchFill(ps->stretch_fill, (BOOLEAN)((ps->flags & TOPAZGPU_PANEL_SCALING_F_PERSIST) != 0u));
+            ps->stretch_fill = DispGetPanelStretchFill();
+            E->ret = 0;
+        } else if (ps->op == TOPAZGPU_PANEL_SCALING_GET) {
+            ps->stretch_fill = DispGetPanelStretchFill();
+            E->ret = 0;
+        } else {
+            E->ret = -22; /* -EINVAL */
+        }
+        return STATUS_SUCCESS;
+    }
     if (!HwStart()) {
         E->ret = -19;
         return STATUS_SUCCESS;
