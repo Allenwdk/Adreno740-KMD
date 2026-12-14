@@ -148,7 +148,6 @@ static A740_ALLOCATION * volatile g_FlipAlloc = NULL;
 static PHYSICAL_ADDRESS         g_FlipAddr = {0};
 static PHYSICAL_ADDRESS         g_CommittedFlipAddr = {0};
 static PHYSICAL_ADDRESS         g_LatchedFlipAddr = {0};
-static volatile LONG            g_DirectFlipBusy = 0;
 static PEX_TIMER                g_VsyncTimer = NULL;
 static PEX_TIMER                g_DpVsyncTimer = NULL;
 static volatile LONG            g_DpVsyncEnabled = 0;
@@ -342,6 +341,7 @@ static BOOLEAN DispDpEnsureCloneBack(UINT W, UINT H);
 static VOID DispDpFreeCloneBack(VOID);
 static VOID DispDpResetCloneSwapState(VOID);
 static BOOLEAN DispPanelCanArmFlush(ULONG Mask);
+static BOOLEAN DispMpoPanelReady(VOID);
 static BOOLEAN DispDpWaitCloneFlipLatch(VOID);
 static BOOLEAN DispDpAcquireFlipForQuiesce(VOID);
 static BOOLEAN DispDpFlipStaging(ULONG Slot, UINT Width, PHYSICAL_ADDRESS Address, ULONGLONG PresentId);
@@ -415,7 +415,7 @@ static struct {
 static KEVENT                   g_MpoScanReleaseEvt;
 static BOOLEAN                  g_MpoScanReleaseEvtInit = FALSE;
 static PEX_TIMER                g_MpoScanWaitTimer = NULL;
-static A740_MPO_FRAME_PLAN      g_ActiveMpoPlan;        /* Guarded by g_DirectFlipBusy */
+static A740_MPO_FRAME_PLAN      g_ActiveMpoPlan;        /* Guarded by g_DirectFlipLock */
 static A740_MPO_LUT_CACHE       g_QseedLutCache = {{ A740_MPO_LUT_COLD, A740_MPO_LUT_COLD }};
 static volatile LONG            g_QseedResetPending = 0;
 static ULONG                    g_MpoHwCommitCount = 0u;
@@ -612,7 +612,7 @@ static VOID DispMpoMakeHwIo(A740_MPO_HW_IO *io)
     io->lut_cache = &g_QseedLutCache;
 }
 
-/* Called under g_DirectFlipBusy or during start/stop with flips quiesced. */
+/* Called under g_DirectFlipLock or during start/stop with flips quiesced. */
 static VOID DispMpoResetPlanLocked(VOID)
 {
     RtlZeroMemory(&g_ActiveMpoPlan, sizeof(g_ActiveMpoPlan));
@@ -628,14 +628,36 @@ static VOID DispMpoApplyResetLocked(VOID)
     }
 }
 
+/* Committers can run at PASSIVE_LEVEL or in a synchronized interrupt.
+ * Never leave a preemptible thread owning a lock used for scanout teardown.
+ * A higher-IRQL caller must defer instead of waiting for the interrupted owner. */
+static BOOLEAN DispTryLockPanel(KIRQL *PreviousIrql)
+{
+    KIRQL irql = KeGetCurrentIrql();
+    if (irql < DISPATCH_LEVEL) KeRaiseIrql(DISPATCH_LEVEL, &irql);
+    if (KeTryToAcquireSpinLockAtDpcLevel(&g_DirectFlipLock)) {
+        *PreviousIrql = irql;
+        return TRUE;
+    }
+    if (irql < DISPATCH_LEVEL) KeLowerIrql(irql);
+    return FALSE;
+}
+
+static VOID DispUnlockPanel(KIRQL PreviousIrql)
+{
+    KeReleaseSpinLockFromDpcLevel(&g_DirectFlipLock);
+    if (PreviousIrql < DISPATCH_LEVEL) KeLowerIrql(PreviousIrql);
+}
+
 /* Power callbacks must never spin against an interrupted flip. If busy,
  * the next flip consumes the reset before predicting its CTL flush. */
 static VOID DispInvalidateQseed(VOID)
 {
     InterlockedExchange(&g_QseedResetPending, 1);
-    if (InterlockedCompareExchange(&g_DirectFlipBusy, 1, 0) == 0) {
+    KIRQL flipIrql;
+    if (DispTryLockPanel(&flipIrql)) {
         DispMpoApplyResetLocked();
-        InterlockedExchange(&g_DirectFlipBusy, 0);
+        DispUnlockPanel(flipIrql);
     }
 }
 
@@ -665,7 +687,7 @@ static VOID DispArmPrimary(A740_BO *Bo, ULONG Before, ULONG Written)
         a740_scan_arm(&g_PanelScan[l], (!l && Bo) ? Bo->ScanId : 0, Before, Written);
 }
 
-/* Must be called with g_DirectFlipBusy held.
+/* Must be called with g_DirectFlipLock held.
  * Returns TRUE if g_ActiveMpoPlan differs from plain 2-pipe linear RGB VIG0+VIG1 scanout. */
 static VOID DispMpoRecordLayerCommit(ULONG LayerIdx, ULONGLONG PresentId, A740_BO *NewBo,
                                      BOOLEAN HwChanged, ULONG FrameBeforeFlush, ULONG FrameAfterFlush,
@@ -713,7 +735,7 @@ static BOOLEAN DispMpoNeedsSinglePlaneReconfig(VOID)
     return FALSE;
 }
 
-/* Must be called with g_DirectFlipBusy held (or at HIGH_LEVEL in BugCheck).
+/* Must be called with g_DirectFlipLock held (or at HIGH_LEVEL in BugCheck).
  * Atomically restores Target 0 to single-plane full-screen VIG0+VIG1 and unstages DMA0..5. */
 static VOID DispMpoRestoreSinglePlaneLocked(ULONG FbPa, ULONG Pitch, ULONG Format)
 {
@@ -827,45 +849,53 @@ static BOOLEAN DispCpuStageEnsure(SIZE_T Bytes)
     return TRUE;
 }
 
-static VOID DispWaitPendingVigFlushPassive(VOID)
+/* g_ScanLock serializes passive users of the panel event. An interrupt or
+ * a newer flip wakes the worker. A bounded recheck also covers notification
+ * disable, where CTL_FLUSH can still clear without an OS VBlank request. */
+static BOOLEAN DispWaitPendingVigFlushPassive(VOID)
 {
-    if (KeGetCurrentIrql() != PASSIVE_LEVEL || g_MdpVa == NULL ||
-        g_DispCcVa == NULL || !IsG116GateOpenQuiet(g_DispCcVa)) {
-        return;
-    }
-    for (ULONG wait = 0u; wait < 8u; wait++) {
-        if ((MmioR32(g_MdpVa, g_ActiveCtlOff + DPU_CTL_FLUSH) & g_ActiveFlushMask) == 0u) {
-            break;
-        }
-        LARGE_INTEGER dt;
-        dt.QuadPart = -20000LL; /* 2 ms */
-        KeDelayExecutionThread(KernelMode, FALSE, &dt);
+    if (KeGetCurrentIrql() != PASSIVE_LEVEL) return FALSE;
+    const ULONGLONG deadline = KeQueryInterruptTime() + 240000ULL;
+    for (;;) {
+        if (g_MpoFlush.Initialized) KeClearEvent(&g_MpoFlush.Event);
+        if (!g_MdpVa || !g_DispCcVa || !IsG116GateOpenQuiet(g_DispCcVa)) return FALSE;
+        ULONG flush = MmioR32(g_MdpVa, g_ActiveCtlOff + DPU_CTL_FLUSH);
+        if (flush == MAXULONG) return FALSE;
+        if ((flush & g_ActiveFlushMask) == 0u) return TRUE;
+        ULONGLONG now = KeQueryInterruptTime();
+        if (!g_MpoFlush.Initialized || now >= deadline) return FALSE;
+        LARGE_INTEGER timeout;
+        timeout.QuadPart = -(LONGLONG)min(deadline - now, 20000ULL);
+        (void)KeWaitForSingleObject(&g_MpoFlush.Event, Executive, KernelMode, FALSE, &timeout);
     }
 }
 
-static VOID DispFlipToCpuStageLocked(ULONG StageIova, ULONG Pitch, ULONG *OutFrame, ULONG *OutFlush)
+/* CPU copies run outside the commit lock. Do not overwrite a newer flip
+ * that arrived during the copy, or switch to a buffer still being fetched. */
+static BOOLEAN DispFlipCpuBuffer(A740_ALLOCATION *Expected, ULONGLONG PresentId,
+                                 ULONG StageIova, ULONG *OutFrame, ULONG *OutFlush)
 {
-    while (InterlockedCompareExchange(&g_DirectFlipBusy, 1, 0) != 0) {
-        KeStallExecutionProcessor(1u);
+    KIRQL flipIrql;
+    KeAcquireSpinLock(&g_DirectFlipLock, &flipIrql);
+    ULONG mask = DispDirectFlushMaskLocked();
+    if (g_FlipAlloc != Expected || (ULONGLONG)InterlockedCompareExchange64(
+            &g_MpoPendingPresentId, 0, 0) != PresentId ||
+        !DispMpoPanelReady() || !DispPanelCanArmFlush(mask)) {
+        DispUnlockPanel(flipIrql);
+        return FALSE;
     }
-    if (g_IntfTimingValid && g_IntfVtotal > 200u && g_MdpVa != NULL) {
-        for (ULONG w = 0u; w < 200u; w++) {
-            ULONG ln = MmioR32(g_MdpVa, DPU_INTF1_OFFSET + DPU_INTF_LINE_COUNT_REG);
-            if (ln < (g_IntfVtotal - 160u)) break;
-            KeStallExecutionProcessor(5u);
-        }
-    }
-    ULONG frameBefore = (g_IntfTimingValid && g_MdpVa != NULL)
-                      ? MmioR32(g_MdpVa, DPU_INTF1_OFFSET + DPU_INTF_FRAME_COUNT_REG)
-                      : 0u;
-    ULONG flushBefore = (g_MdpVa != NULL) ? MmioR32(g_MdpVa, g_ActiveCtlOff + DPU_CTL_FLUSH) : 0u;
-    DispMpoRestoreSinglePlaneLocked(StageIova, Pitch, D3DDDIFMT_X8R8G8B8);
-    DispArmPrimary(NULL, flushBefore, g_ActiveFlushMask);
-    g_LastDirectPa = (ULONGLONG)StageIova;
-    g_LastDirectPitch = Pitch;
-    InterlockedExchange(&g_DirectFlipBusy, 0);
-    if (OutFrame) *OutFrame = frameBefore;
-    if (OutFlush) *OutFlush = flushBefore;
+    ULONG frame = MmioR32(g_MdpVa, DPU_INTF1_OFFSET + DPU_INTF_FRAME_COUNT_REG);
+    ULONG flush = MmioR32(g_MdpVa, g_ActiveCtlOff + DPU_CTL_FLUSH);
+    ULONG pa = StageIova ? StageIova : (ULONG)g_PostInfo.PhysicAddress.QuadPart;
+    DispMpoRestoreSinglePlaneLocked(pa, g_PostInfo.Pitch, D3DDDIFMT_X8R8G8B8);
+    DispTrackPanelFlipLocked(NULL, frame, flush, mask);
+    DispArmPrimary(NULL, flush, mask);
+    g_LastDirectPa = StageIova;
+    g_LastDirectPitch = g_PostInfo.Pitch;
+    DispUnlockPanel(flipIrql);
+    *OutFrame = frame;
+    *OutFlush = flush;
+    return TRUE;
 }
 
 static VOID DispRevertToSplashFbEx(BOOLEAN WaitLatch, A740_ALLOCATION *ExpectedAlloc)
@@ -873,9 +903,8 @@ static VOID DispRevertToSplashFbEx(BOOLEAN WaitLatch, A740_ALLOCATION *ExpectedA
     BOOLEAN reverted = FALSE;
     if (g_MdpVa != NULL && g_LastDirectPa != 0ULL && g_DispCcVa != NULL && IsG116GateOpen(g_DispCcVa, FALSE)) {
         ULONG fbPa = (ULONG)g_PostInfo.PhysicAddress.QuadPart;
-        while (InterlockedCompareExchange(&g_DirectFlipBusy, 1, 0) != 0) {
-            KeStallExecutionProcessor(1u);
-        }
+        KIRQL flipIrql;
+        KeAcquireSpinLock(&g_DirectFlipLock, &flipIrql);
         if (g_LastDirectPa != 0ULL &&
             (ExpectedAlloc == NULL ||
              InterlockedCompareExchangePointer((PVOID volatile *)&g_FlipAlloc, NULL, NULL) == ExpectedAlloc)) {
@@ -892,7 +921,7 @@ static VOID DispRevertToSplashFbEx(BOOLEAN WaitLatch, A740_ALLOCATION *ExpectedA
             }
             reverted = TRUE;
         }
-        InterlockedExchange(&g_DirectFlipBusy, 0);
+        DispUnlockPanel(flipIrql);
         /* Wait until DPU9 latches splash FB CTL_FLUSH (up to 24 ms to cover 60 Hz 16.67 ms VBlank)
          * before caller frees/unmaps old BO or tears down MDSS Stage-1 SMMU. */
         if (WaitLatch && reverted && KeGetCurrentIrql() == PASSIVE_LEVEL) {
@@ -2260,9 +2289,10 @@ static BOOLEAN VsyncNotifyRoutine(PVOID Ctx)
     LARGE_INTEGER qNow = KeQueryPerformanceCounter(&qFreq);
     InterlockedExchange64(&g_LastVsyncQpc, qNow.QuadPart);
 
-    if (InterlockedCompareExchange(&g_DirectFlipBusy, 1, 0) == 0) {
+    KIRQL flipIrql;
+    if (DispTryLockPanel(&flipIrql)) {
         DispPanelUpdateLatchesLocked();
-        InterlockedExchange(&g_DirectFlipBusy, 0);
+        DispUnlockPanel(flipIrql);
     }
 
     BOOLEAN notified = FALSE;
@@ -3945,7 +3975,8 @@ BOOLEAN DispScanoutBusy(const A740_BO *Bo, PBOOLEAN VsyncWake)
     if (!g_DispStarted || !Bo->DisplaySeen) return FALSE;
     if (KeWaitForSingleObject(&g_ScanLock, Executive, KernelMode, FALSE, &zero) != STATUS_SUCCESS)
         return TRUE;
-    if (!g_DispStarted || InterlockedCompareExchange(&g_DirectFlipBusy, 1, 0)) goto done;
+    KIRQL flipIrql;
+    if (!g_DispStarted || !DispTryLockPanel(&flipIrql)) goto done;
     if (InterlockedCompareExchange(&g_DpDirectFlipBusy, 1, 0)) goto panel;
 
     LONG seq = InterlockedCompareExchange(&g_MpoLayerSeq, 0, 0);
@@ -3975,7 +4006,7 @@ BOOLEAN DispScanoutBusy(const A740_BO *Bo, PBOOLEAN VsyncWake)
     if (seq != InterlockedCompareExchange(&g_MpoLayerSeq, 0, 0)) busy = TRUE;
     InterlockedExchange(&g_DpDirectFlipBusy, 0);
 panel:
-    InterlockedExchange(&g_DirectFlipBusy, 0);
+    DispUnlockPanel(flipIrql);
 done:
     KeReleaseMutex(&g_ScanLock, FALSE);
     return busy;
@@ -5129,10 +5160,11 @@ static BOOLEAN DispTryZeroCopyDirectScanout(A740_ALLOCATION *Al, ULONG SrcPitch,
     rightPa = g_RightUsesSrcXy ? basePa : (basePa + (ULONGLONG)mdp_compute_dual_dsi_right_offset(CopyW, 4u));
     ULONG wantLeftUnpack = mdp_sspp_unpack_for_format(Al->Desc.format, g_OrigLeftUnpack);
     ULONG wantRightUnpack = mdp_sspp_unpack_for_format(Al->Desc.format, g_OrigRightUnpack);
-    DispWaitPendingVigFlushPassive();
-    if (InterlockedCompareExchange(&g_DirectFlipBusy, 1, 0) != 0) return FALSE;
-    if (!DispMpoPanelReady()) {
-        InterlockedExchange(&g_DirectFlipBusy, 0);
+    if (!DispWaitPendingVigFlushPassive()) return FALSE;
+    KIRQL flipIrql;
+    if (!DispTryLockPanel(&flipIrql)) return FALSE;
+    if (g_FlipAlloc != Al || !DispMpoPanelReady()) {
+        DispUnlockPanel(flipIrql);
         return FALSE;
     }
     BOOLEAN mpoWasMulti = DispMpoNeedsSinglePlaneReconfig();
@@ -5146,23 +5178,10 @@ static BOOLEAN DispTryZeroCopyDirectScanout(A740_ALLOCATION *Al, ULONG SrcPitch,
                          : 0u;
     ULONG mask = DispDirectFlushMaskLocked();
     if (addrChanged && !DispPanelCanArmFlush(mask)) {
-        InterlockedExchange(&g_DirectFlipBusy, 0);
+        DispUnlockPanel(flipIrql);
         return FALSE;
     }
     if (addrChanged) {
-        /* Stay clear of SM8550 DPU9's pre-VBlank PROG_FETCH window (last 160 scanlines)
-         * when changing SSPP address/stride (e.g. boot 12192->12288 pitch handover). */
-        if (g_IntfTimingValid && g_IntfVtotal > 200u && g_MdpVa != NULL) {
-            for (ULONG w = 0u; w < 200u; w++) {
-                ULONG ln = MmioR32(g_MdpVa, DPU_INTF1_OFFSET + DPU_INTF_LINE_COUNT_REG);
-                if (ln < (g_IntfVtotal - 160u)) break;
-                KeStallExecutionProcessor(5u);
-            }
-        }
-        frameBefore = (g_IntfTimingValid && g_MdpVa != NULL)
-                    ? MmioR32(g_MdpVa, DPU_INTF1_OFFSET + DPU_INTF_FRAME_COUNT_REG)
-                    : 0u;
-        ctlFlushBefore = MmioR32(g_MdpVa, g_ActiveCtlOff + DPU_CTL_FLUSH);
         if (mpoWasMulti) {
             DispMpoRestoreSinglePlaneLocked((ULONG)basePa, SrcPitch, Al->Desc.format);
         } else {
@@ -5181,19 +5200,14 @@ static BOOLEAN DispTryZeroCopyDirectScanout(A740_ALLOCATION *Al, ULONG SrcPitch,
              * instead of taking fast iFlip with stale BGRA/RGBA unpack state! */
             DispMpoResetPlanLocked();
         }
-    } else {
-        frameBefore = (g_IntfTimingValid && g_MdpVa != NULL)
-                    ? MmioR32(g_MdpVa, DPU_INTF1_OFFSET + DPU_INTF_FRAME_COUNT_REG)
-                    : 0u;
-        ctlFlushBefore = MmioR32(g_MdpVa, g_ActiveCtlOff + DPU_CTL_FLUSH);
     }
     if (addrChanged) DispTrackPanelFlipLocked(Al->Bo, frameBefore, ctlFlushBefore, mask);
     g_DirectFlipCount++;
     flipNum = g_DirectFlipCount;
-    DispArmPrimary(Al->Bo, ctlFlushBefore, addrChanged ? g_ActiveFlushMask : 0u);
+    DispArmPrimary(Al->Bo, ctlFlushBefore, addrChanged ? mask : 0u);
     g_LastDirectPa = basePa;
     g_LastDirectPitch = SrcPitch;
-    InterlockedExchange(&g_DirectFlipBusy, 0);
+    DispUnlockPanel(flipIrql);
     if (OutAddrChanged != NULL) *OutAddrChanged = addrChanged;
     if (OutFrameBeforeFlush != NULL) *OutFrameBeforeFlush = frameBefore;
     if (OutCtlFlushBefore != NULL) *OutCtlFlushBefore = ctlFlushBefore;
@@ -5298,7 +5312,8 @@ static BOOLEAN DispTryImmediateDirectFlip(A740_ALLOCATION *Al, PHYSICAL_ADDRESS 
     ULONG wantLeftUnpack = mdp_sspp_unpack_for_format(Al->Desc.format, g_OrigLeftUnpack);
     ULONG wantRightUnpack = mdp_sspp_unpack_for_format(Al->Desc.format, g_OrigRightUnpack);
     /* Non-blocking atomic try-lock: safe at DIRQL (never spins against lower-IRQL holder!) */
-    if (InterlockedCompareExchange(&g_DirectFlipBusy, 1, 0) != 0) {
+    KIRQL flipIrql;
+    if (!DispTryLockPanel(&flipIrql)) {
         return FALSE;
     }
     rightPa = g_RightUsesSrcXy ? basePa : (basePa + (ULONGLONG)mdp_compute_dual_dsi_right_offset(copyW, 4u));
@@ -5307,7 +5322,7 @@ static BOOLEAN DispTryImmediateDirectFlip(A740_ALLOCATION *Al, PHYSICAL_ADDRESS 
     addrChanged = (BOOLEAN)(basePa != g_LastDirectPa || srcPitch != g_LastDirectPitch || fmtChanged || mpoWasMulti);
     ULONG mask = DispDirectFlushMaskLocked();
     if (!DispMpoPanelReady() || (addrChanged && !DispPanelCanArmFlush(mask))) {
-        InterlockedExchange(&g_DirectFlipBusy, 0);
+        DispUnlockPanel(flipIrql);
         return FALSE;
     }
     frameBefore = g_IntfTimingValid
@@ -5315,19 +5330,6 @@ static BOOLEAN DispTryImmediateDirectFlip(A740_ALLOCATION *Al, PHYSICAL_ADDRESS 
                 : 0u;
     ctlFlushBefore = MmioR32(g_MdpVa, g_ActiveCtlOff + DPU_CTL_FLUSH);
     if (addrChanged) {
-        /* Stay clear of SM8550 DPU9's pre-VBlank PROG_FETCH window (last 160 scanlines)
-         * when changing SSPP address/stride (e.g. boot 12192->12288 pitch handover). */
-        if (g_IntfTimingValid && g_IntfVtotal > 200u && g_MdpVa != NULL) {
-            for (ULONG w = 0u; w < 200u; w++) {
-                ULONG ln = MmioR32(g_MdpVa, DPU_INTF1_OFFSET + DPU_INTF_LINE_COUNT_REG);
-                if (ln < (g_IntfVtotal - 160u)) break;
-                KeStallExecutionProcessor(5u);
-            }
-        }
-        frameBefore = g_IntfTimingValid
-                    ? MmioR32(g_MdpVa, DPU_INTF1_OFFSET + DPU_INTF_FRAME_COUNT_REG)
-                    : 0u;
-        ctlFlushBefore = MmioR32(g_MdpVa, g_ActiveCtlOff + DPU_CTL_FLUSH);
         if (mpoWasMulti) {
             DispMpoRestoreSinglePlaneLocked((ULONG)basePa, srcPitch, Al->Desc.format);
         } else {
@@ -5345,22 +5347,17 @@ static BOOLEAN DispTryImmediateDirectFlip(A740_ALLOCATION *Al, PHYSICAL_ADDRESS 
             /* Keep cached MPO3 plan strictly coherent with direct VIG0/VIG1 writes */
             DispMpoResetPlanLocked();
         }
-    } else {
-        frameBefore = g_IntfTimingValid
-                    ? MmioR32(g_MdpVa, DPU_INTF1_OFFSET + DPU_INTF_FRAME_COUNT_REG)
-                    : 0u;
-        ctlFlushBefore = MmioR32(g_MdpVa, g_ActiveCtlOff + DPU_CTL_FLUSH);
     }
     if (addrChanged) DispTrackPanelFlipLocked(Al->Bo, frameBefore, ctlFlushBefore, mask);
     g_DirectFlipCount++;
     flipNum = g_DirectFlipCount;
-    DispArmPrimary(Al->Bo, ctlFlushBefore, addrChanged ? g_ActiveFlushMask : 0u);
+    DispArmPrimary(Al->Bo, ctlFlushBefore, addrChanged ? mask : 0u);
     g_LastDirectPa = basePa;
     g_LastDirectPitch = srcPitch;
     DispRecordCommittedFlip(PrimaryAddr, PresentId, addrChanged, frameBefore, ctlFlushBefore, g_IntfTimingValid);
     g_ScanCount++;
     g_ShadowDirty = TRUE;
-    InterlockedExchange(&g_DirectFlipBusy, 0);
+    DispUnlockPanel(flipIrql);
 
     if (KeGetCurrentIrql() == PASSIVE_LEVEL && (flipNum == 1u || (flipNum % 241u) == 0u)) {
         LogPrint("disp: ZERO-COPY MDP direct flip #%u vig0=0x%llx vig1=0x%llx (%ux%u pitch=%u)\n",
@@ -5704,7 +5701,10 @@ static ULONG DispPanelScanoutLocked(VOID)
                         PUCHAR dstFb = (PUCHAR)g_FbVa;
                         if (canStage) {
                             /* Wait until prior VIG CTL_FLUSH latches so inactive buffer is 100% idle */
-                            DispWaitPendingVigFlushPassive();
+                            if (!DispWaitPendingVigFlushPassive()) {
+                                if (g_FlipAlloc == al && !g_ScanPending) DispAcknowledgePanelFlip();
+                                goto scanout_done;
+                            }
                             if (g_LastDirectPa != (ULONGLONG)g_CpuStageIova) {
                                 writeToStage = TRUE;
                                 dstFb = (PUCHAR)g_CpuStageVa;
@@ -5761,13 +5761,17 @@ static ULONG DispPanelScanoutLocked(VOID)
                                              ? MmioR32(g_MdpVa, g_ActiveCtlOff + DPU_CTL_FLUSH)
                                              : 0u;
                         BOOLEAN hwFlipped = FALSE;
-                        if (writeToStage) {
+                        if (canStage) {
                             KeMemoryBarrier();
-                            DispFlipToCpuStageLocked(g_CpuStageIova, g_PostInfo.Pitch, &revertFrame, &revertCtlFlush);
+                            if (!DispFlipCpuBuffer(al, pendingId, writeToStage ? g_CpuStageIova : 0u,
+                                                   &revertFrame, &revertCtlFlush)) {
+                                if (g_FlipAlloc == al && !g_ScanPending) DispAcknowledgePanelFlip();
+                                goto scanout_done;
+                            }
                             hwFlipped = TRUE;
                         } else if (g_LastDirectPa != 0ULL) {
                             KeMemoryBarrier();
-                            DispRevertToSplashFbEx(FALSE, NULL);
+                            DispRevertToSplashFbEx(FALSE, al);
                             hwFlipped = TRUE;
                         }
                         DispRecordCommittedFlip(addr, pendingId, hwFlipped, revertFrame, revertCtlFlush, g_IntfTimingValid);
@@ -5807,6 +5811,7 @@ static ULONG DispPanelScanoutLocked(VOID)
                     }
                 }
             }
+scanout_done:
             if (tmpMdl != NULL) {
                 GartUnmapVa(src, tmpMdl);
             }
@@ -7939,9 +7944,10 @@ NTSTATUS DispCommitVidPn(PDXGKRNL_INTERFACE Dxgk, const DXGKARG_COMMITVIDPN *A)
             if (KeGetCurrentIrql() == PASSIVE_LEVEL && g_ScanLockInit && g_FbVa != NULL && g_FbBytes > 0u) {
                 KeWaitForSingleObject(&g_ScanLock, Executive, KernelMode, FALSE, NULL);
                 if (g_CpuStageIova != 0u && g_CpuStageVa != NULL && g_LastDirectPa == (ULONGLONG)g_CpuStageIova) {
-                    DispWaitPendingVigFlushPassive();
-                    RtlCopyMemory(g_FbVa, g_CpuStageVa, g_FbBytes);
-                    KeMemoryBarrier();
+                    if (DispWaitPendingVigFlushPassive()) {
+                        RtlCopyMemory(g_FbVa, g_CpuStageVa, g_FbBytes);
+                        KeMemoryBarrier();
+                    }
                     DispRevertToSplashFb();
                 } else if (g_LastDirectPa != 0ULL) {
                     A740_ALLOCATION *al = (A740_ALLOCATION *)InterlockedCompareExchangePointer((PVOID volatile *)&g_FlipAlloc, NULL, NULL);
@@ -9891,11 +9897,12 @@ static BOOLEAN DispTryQseed4ScaledScanout(
                              (uint32_t)D3DKMDT_VPPR_IDENTITY, 0u, 0u, 1u, &plan, NULL)) {
         return FALSE;
     }
-    if (InterlockedCompareExchange(&g_DirectFlipBusy, 1, 0) != 0) return FALSE;
+    KIRQL flipIrql;
+    if (!DispTryLockPanel(&flipIrql)) return FALSE;
     DispMpoApplyResetLocked();
     ULONG needMask = a740_mpo_compute_write_flush_mask(&plan, &g_ActiveMpoPlan);
     if (!DispMpoPanelReady() || (needMask != 0u && !DispPanelCanArmFlush(needMask))) {
-        InterlockedExchange(&g_DirectFlipBusy, 0);
+        DispUnlockPanel(flipIrql);
         return FALSE;
     }
 
@@ -9919,7 +9926,7 @@ static BOOLEAN DispTryQseed4ScaledScanout(
     g_DirectFlipCount++;
     ULONG qCnt = ++s_QseedFlipCount;
     if (cRes.full_reconfig) DispLogQseedReconfig(&plan);
-    InterlockedExchange(&g_DirectFlipBusy, 0);
+    DispUnlockPanel(flipIrql);
 
     if (OutAddrChanged != NULL) *OutAddrChanged = (BOOLEAN)(cRes.flush_written != 0u);
     if (OutFrameBefore != NULL) *OutFrameBefore = frameBefore;
@@ -10013,20 +10020,21 @@ static BOOLEAN DispTryImmediateMpoCommit(LONG SnapSeq)
         return FALSE;
     }
     /* Non-blocking atomic try-lock: safe at DIRQL */
-    if (InterlockedCompareExchange(&g_DirectFlipBusy, 1, 0) != 0) {
+    KIRQL flipIrql;
+    if (!DispTryLockPanel(&flipIrql)) {
         return FALSE;
     }
     DispMpoApplyResetLocked();
     ULONG needMask = a740_mpo_compute_write_flush_mask(&plan, &g_ActiveMpoPlan);
     if (!DispMpoPanelReady() || InterlockedCompareExchange(&g_MpoLayerSeq, 0, 0) != SnapSeq ||
         (needMask != 0u && !DispPanelCanArmFlush(needMask))) {
-        InterlockedExchange(&g_DirectFlipBusy, 0);
+        DispUnlockPanel(flipIrql);
         return FALSE;
     }
     InterlockedExchange(&g_MpoFlush.RetrySeq, 0);
-    DispMpoCommitPlanLocked(&plan, snap, (BOOLEAN)(KeGetCurrentIrql() == PASSIVE_LEVEL));
+    DispMpoCommitPlanLocked(&plan, snap, (BOOLEAN)(flipIrql == PASSIVE_LEVEL));
     InterlockedExchange(&g_MpoLastCommittedSeq, SnapSeq);
-    InterlockedExchange(&g_DirectFlipBusy, 0);
+    DispUnlockPanel(flipIrql);
     return TRUE;
 }
 
@@ -10170,17 +10178,18 @@ static BOOLEAN DispCommitMpoSnapshotPassive(ULONG *OutWaitFence)
      * after every wake. TRUE consumes this work item without letting the
      * single-plane fallback overwrite an outstanding MPO configuration. */
     const ULONGLONG deadline = KeQueryInterruptTime() + 200000ULL; /* 20 ms */
+    KIRQL flipIrql;
     for (ULONG attempt = 1u; ; ++attempt) {
         KeClearEvent(&g_MpoFlush.Event);
-        if (InterlockedCompareExchange(&g_DirectFlipBusy, 1, 0) == 0) {
+        if (DispTryLockPanel(&flipIrql)) {
             if (InterlockedCompareExchange(&g_MpoLayerSeq, 0, 0) != snapSeq ||
                 (snapSeq != 0 && InterlockedCompareExchange(&g_MpoLastCommittedSeq, 0, 0) == snapSeq)) {
-                InterlockedExchange(&g_DirectFlipBusy, 0);
+                DispUnlockPanel(flipIrql);
                 return TRUE;
             }
             if (!DispMpoPanelReady()) {
                 InterlockedExchange(&g_MpoFlush.RetrySeq, snapSeq);
-                InterlockedExchange(&g_DirectFlipBusy, 0);
+                DispUnlockPanel(flipIrql);
                 return TRUE;
             }
             DispMpoApplyResetLocked();
@@ -10189,7 +10198,7 @@ static BOOLEAN DispCommitMpoSnapshotPassive(ULONG *OutWaitFence)
                 InterlockedExchange(&g_MpoFlush.RetrySeq, 0);
                 break;
             }
-            InterlockedExchange(&g_DirectFlipBusy, 0);
+            DispUnlockPanel(flipIrql);
         }
         if (attempt == 1u) InterlockedIncrement(&g_MpoFlush.BusyWaits);
         ULONGLONG now = KeQueryInterruptTime();
@@ -10213,7 +10222,7 @@ static BOOLEAN DispCommitMpoSnapshotPassive(ULONG *OutWaitFence)
     BOOLEAN firstHwCommit = (BOOLEAN)(g_MpoHwCommitCount == 0u && g_DirectFlipCount == 0u);
     DispMpoCommitPlanLocked(&plan, snap, TRUE);
     InterlockedExchange(&g_MpoLastCommittedSeq, snapSeq);
-    InterlockedExchange(&g_DirectFlipBusy, 0);
+    DispUnlockPanel(flipIrql);
     if (InterlockedCompareExchange(&g_MpoLayerSeq, 0, 0) != snapSeq) {
         /* A newer flip arrived while we committed readySnap; re-kick to process it next. */
         DispKickScanout();
