@@ -957,12 +957,98 @@ static ULONG DispWaitVBlankWindow(VOID)
     return ln;
 }
 
+/* Quiesce Target 0 SSPP pixel fetches to a 1-frame solid-black border fill (~8.3 ms) before
+ * performing a live ARM SMMU-500 S2CR stream-context swap + global TLBIALLNSNH.
+ * Previously, switching S2CR at line=2173 collided with DPU9 PROG_FETCH_START=2173 while VIG0/VIG1
+ * were actively fetching the boot splash FB, causing a 1-frame underrun/glitch at boot handover.
+ * With CTL_LAYER=BORDER_OUT and CTL_FETCH_PIPE_ACT=0 latched for 1 frame, MDSS issues ZERO DDR/SMMU
+ * reads during S2CR+TLBI without touching DSI clocks, PHY, PLL, or backlight. */
+typedef struct _A740_SMMU_QUIESCE_STATE {
+    BOOLEAN Quiesced;
+    ULONG   OrigLm0;
+    ULONG   OrigLm1;
+    ULONG   OrigFetch;
+    ULONG   FlushBits;
+    ULONG   UdrBefore;
+    ULONG   SwapLine;
+} A740_SMMU_QUIESCE_STATE;
+
+static VOID DispWaitActiveMidFrame(VOID)
+{
+    if (g_MdpVa == NULL || !g_IntfTimingValid || g_DispCcVa == NULL || !IsG116GateOpenQuiet(g_DispCcVa)) {
+        return;
+    }
+    for (ULONG w = 0u; w < 5000u; w++) {
+        ULONG ln = MmioR32(g_MdpVa, DPU_INTF1_OFFSET + DPU_INTF_LINE_COUNT_REG);
+        if (ln >= 200u && ln <= 1500u) {
+            break;
+        }
+        KeStallExecutionProcessor(5u);
+    }
+}
+
+static VOID DispWaitNextFrameActive(ULONG PrevFrame)
+{
+    if (g_MdpVa == NULL || !g_IntfTimingValid || g_DispCcVa == NULL || !IsG116GateOpenQuiet(g_DispCcVa)) {
+        return;
+    }
+    for (ULONG w = 0u; w < 6000u; w++) {
+        ULONG fc = MmioR32(g_MdpVa, DPU_INTF1_OFFSET + DPU_INTF_FRAME_COUNT_REG);
+        ULONG ln = MmioR32(g_MdpVa, DPU_INTF1_OFFSET + DPU_INTF_LINE_COUNT_REG);
+        if (fc != PrevFrame && ln >= 200u && ln <= 1500u) {
+            break;
+        }
+        KeStallExecutionProcessor(5u);
+    }
+}
+
+static VOID DispQuiescePipesForSmmuSwap(A740_SMMU_QUIESCE_STATE *Qs)
+{
+    RtlZeroMemory(Qs, sizeof(*Qs));
+    if (g_MdpVa == NULL || g_ActiveCtlOff == 0u || !g_IntfTimingValid ||
+        g_DispCcVa == NULL || !IsG116GateOpenQuiet(g_DispCcVa)) {
+        Qs->SwapLine = DispWaitVBlankWindow();
+        return;
+    }
+    Qs->UdrBefore = MmioR32(g_MdpVa, DPU_INTF1_OFFSET + DPU_INTF_FRAME_UNDERRUN_CNT);
+    DispWaitActiveMidFrame();
+    Qs->OrigLm0   = MmioR32(g_MdpVa, g_ActiveCtlOff + DPU9_MPO_CTL_LAYER_LM0);
+    Qs->OrigLm1   = MmioR32(g_MdpVa, g_ActiveCtlOff + DPU9_MPO_CTL_LAYER_LM1);
+    Qs->OrigFetch = MmioR32(g_MdpVa, g_ActiveCtlOff + DPU9_MPO_CTL_FETCH_PIPE_ACT);
+    Qs->FlushBits = g_ActiveFlushMask | DPU9_MPO_FLUSH_LM0 | DPU9_MPO_FLUSH_LM1 | DPU9_MPO_FLUSH_CTL;
+
+    ULONG f0 = MmioR32(g_MdpVa, DPU_INTF1_OFFSET + DPU_INTF_FRAME_COUNT_REG);
+    MmioW32(g_MdpVa, g_ActiveCtlOff + DPU9_MPO_CTL_LAYER_LM0, DPU9_MPO_CTL_BORDER_OUT);
+    MmioW32(g_MdpVa, g_ActiveCtlOff + DPU9_MPO_CTL_LAYER_LM1, DPU9_MPO_CTL_BORDER_OUT);
+    MmioW32(g_MdpVa, g_ActiveCtlOff + DPU9_MPO_CTL_FETCH_PIPE_ACT, 0u);
+    MmioW32(g_MdpVa, g_ActiveCtlOff + DPU_CTL_FLUSH, Qs->FlushBits);
+    DispWaitNextFrameActive(f0);
+    Qs->SwapLine = MmioR32(g_MdpVa, DPU_INTF1_OFFSET + DPU_INTF_LINE_COUNT_REG);
+    Qs->Quiesced = TRUE;
+}
+
+static VOID DispResumePipesAfterSmmuSwap(const A740_SMMU_QUIESCE_STATE *Qs, BOOLEAN WaitLatched)
+{
+    if (!Qs->Quiesced || g_MdpVa == NULL || g_ActiveCtlOff == 0u) {
+        return;
+    }
+    ULONG f1 = MmioR32(g_MdpVa, DPU_INTF1_OFFSET + DPU_INTF_FRAME_COUNT_REG);
+    MmioW32(g_MdpVa, g_ActiveCtlOff + DPU9_MPO_CTL_LAYER_LM0, Qs->OrigLm0);
+    MmioW32(g_MdpVa, g_ActiveCtlOff + DPU9_MPO_CTL_LAYER_LM1, Qs->OrigLm1);
+    MmioW32(g_MdpVa, g_ActiveCtlOff + DPU9_MPO_CTL_FETCH_PIPE_ACT, Qs->OrigFetch);
+    MmioW32(g_MdpVa, g_ActiveCtlOff + DPU_CTL_FLUSH, Qs->FlushBits);
+    if (WaitLatched) {
+        DispWaitNextFrameActive(f1);
+    }
+}
+
 static VOID DispRestoreMdssSmmu(VOID)
 {
     DispRevertToSplashFb();
     InterlockedExchange(&g_MdssSmmuStage1, 0);
     if (g_AppsSmmuVa != NULL && g_MdssSmmuSlotCnt > 0u) {
-        (void)DispWaitVBlankWindow();
+        A740_SMMU_QUIESCE_STATE qs;
+        DispQuiescePipesForSmmuSwap(&qs);
         for (ULONG i = 0u; i < g_MdssSmmuSlotCnt; i++) {
             ULONG slot = g_MdssSmmuSlots[i];
             if (g_MdssSmmuAllocatedSmr[i]) {
@@ -978,6 +1064,7 @@ static VOID DispRestoreMdssSmmu(VOID)
         for (ULONG n = 0u; n < 100000u; n++) {
             if ((MmioR32(g_AppsSmmuVa, 0x0074u) & 1u) == 0u) break;
         }
+        DispResumePipesAfterSmmuSwap(&qs, FALSE);
         g_MdssSmmuSlotCnt = 0u;
         g_MdssSmmuCbOff = 0u;
     }
@@ -1160,9 +1247,10 @@ static BOOLEAN DispSetupMdssSmmuBypass(VOID)
     }
     KeMemoryBarrier();
 
-    ULONG smmuSwitchLine = DispWaitVBlankWindow();
+    A740_SMMU_QUIESCE_STATE qs;
+    DispQuiescePipesForSmmuSwap(&qs);
     if (g_MdssSmmuSlotCnt > 0u) {
-        /* Atomically switch existing ABL MDSS S2CRs to our CB (SMR stays VALID!) inside VBlank */
+        /* Atomically switch existing ABL MDSS S2CRs to our CB while SSPP fetch is quiesced (zero DMA) */
         for (ULONG i = 0u; i < g_MdssSmmuSlotCnt; i++) {
             MmioW32(g_AppsSmmuVa, 0x0C00u + 4u * g_MdssSmmuSlots[i], cbIdx);
         }
@@ -1177,15 +1265,22 @@ static BOOLEAN DispSetupMdssSmmuBypass(VOID)
     }
     KeMemoryBarrier();
 
-    /* Global TLB invalidate + sync */
+    /* Global TLB invalidate + sync while ZERO MDSS AXI reads are in flight */
     MmioW32(g_AppsSmmuVa, 0x007Cu, 0u); /* TLBIALLNSNH */
     MmioW32(g_AppsSmmuVa, 0x0070u, 0u); /* TLBGSYNC */
     for (ULONG n = 0u; n < 100000u; n++) {
         if ((MmioR32(g_AppsSmmuVa, 0x0074u) & 1u) == 0u) break;
     }
-    LogPrint("disp: MDSS SMMU S2CR switched inside VBlank line=%u (vtot=%u)\n", smmuSwitchLine, g_IntfVtotal);
+    DispResumePipesAfterSmmuSwap(&qs, wantStage1);
+    {
+        ULONG udrAfter = (g_MdpVa != NULL && g_IntfTimingValid)
+                       ? MmioR32(g_MdpVa, DPU_INTF1_OFFSET + DPU_INTF_FRAME_UNDERRUN_CNT)
+                       : qs.UdrBefore;
+        LogPrint("disp: MDSS SMMU S2CR switched quiesced=%u line=%u (vtot=%u udrDelta=%u)\n",
+                 qs.Quiesced ? 1u : 0u, qs.SwapLine, g_IntfVtotal, udrAfter - qs.UdrBefore);
+    }
 
-    if (wantStage1) {
+    if (wantStage1 && !qs.Quiesced) {
         KeStallExecutionProcessor(500u); /* let live DPU9 fetch splash FB through L1[2] Stage-1! */
     }
     {
