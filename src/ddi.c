@@ -1549,7 +1549,8 @@ static VOID AllocRelease(A740_ALLOCATION *Al)
     if (Al == NULL || InterlockedDecrement(&Al->Refs) != 0) {
         return;
     }
-    A740_PROCESS *owner = Al->VidMmOwnerProcess;
+    A740_PROCESS *owner = (A740_PROCESS *)InterlockedExchangePointer(
+        (PVOID volatile *)&Al->VidMmOwnerProcess, NULL);
     if (owner != NULL) {
         KIRQL oldIrql;
         KeAcquireSpinLock(&owner->VmLock, &oldIrql);
@@ -1557,10 +1558,10 @@ static VOID AllocRelease(A740_ALLOCATION *Al)
         KeReleaseSpinLock(&owner->VmLock, oldIrql);
         TgProcessRelease(owner);
     }
-    if (Al->Bo != NULL && Al->Bo->VidMmBacked) {
-        /* TgDestroyAllocation detached the last MDL before dropping its ref. */
-        NT_ASSERT(Al->Bo->Mdl == NULL);
-    }
+    /* Destroy quiesces the MDL. Failed multi-allocation creation also
+     * reaches here, before the shell has ever received any pages. */
+    if (Al->Desc.kind == TOPAZGPU_ALLOC_VIDMM_BO && Al->Bo != NULL)
+        MsmBoDetachVidMmShell(Al->Bo, Al);
     AllocUnmapAperture(Al);
     AllocUnmapPt(Al);
     if (Al->Bo != NULL) {
@@ -1632,7 +1633,7 @@ static NTSTATUS APIENTRY TgCreateAllocation(const HANDLE hAdapter, DXGKARG_CREAT
         if (al->Desc.kind == TOPAZGPU_ALLOC_VIDMM_BO) {
             KeInitializeMutex(&al->VidMmLock, 0);
             if (al->Desc.bo && al->Desc.size && !al->Desc.bo_offset)
-                al->Bo = MsmBoAcquireVidMmShell(al->Desc.bo, al->Size);
+                al->Bo = MsmBoAcquireVidMmShell(al->Desc.bo, al->Size, al);
             if (al->Bo == NULL) {
                 ExFreePoolWithTag(al, A740_POOL_TAG);
                 for (ULONG j = 0; j < i; j++) {
@@ -1738,9 +1739,9 @@ static NTSTATUS APIENTRY TgDestroyAllocation(const HANDLE hAdapter, const DXGKAR
      * freed entries. Quiesce the entire batch before dropping any reference. */
     for (i = 0; i < A->NumAllocations; i++) {
         A740_ALLOCATION *al = (A740_ALLOCATION *)A->pAllocationList[i];
-        if (al->Bo && al->Bo->VidMmBacked) {
+        if (al->Desc.kind == TOPAZGPU_ALLOC_VIDMM_BO && al->Bo) {
             KeWaitForSingleObject(&al->VidMmLock, Executive, KernelMode, FALSE, NULL);
-            NTSTATUS st = MsmBoVidMmEvictPages(al->Bo);
+            NTSTATUS st = MsmBoVidMmEvictPages(al->Bo, al);
             if (NT_SUCCESS(st)) al->VidMmDestroyed = TRUE;
             KeReleaseMutex(&al->VidMmLock, FALSE);
             if (!NT_SUCCESS(st)) {
@@ -1748,7 +1749,7 @@ static NTSTATUS APIENTRY TgDestroyAllocation(const HANDLE hAdapter, const DXGKAR
                  * subsequent paging requests recommit them or retry teardown. */
                 for (ULONG j = 0; j < i; ++j) {
                     A740_ALLOCATION *prev = (A740_ALLOCATION *)A->pAllocationList[j];
-                    if (!prev->Bo || !prev->Bo->VidMmBacked) continue;
+                    if (prev->Desc.kind != TOPAZGPU_ALLOC_VIDMM_BO || !prev->Bo) continue;
                     KeWaitForSingleObject(&prev->VidMmLock, Executive, KernelMode, FALSE, NULL);
                     prev->VidMmDestroyed = FALSE;
                     KeReleaseMutex(&prev->VidMmLock, FALSE);
@@ -1925,14 +1926,18 @@ static NTSTATUS APIENTRY TgOpenAllocation(const HANDLE hDevice, const DXGKARG_OP
             }
             return STATUS_INVALID_HANDLE;
         }
-        if (al->Desc.kind == TOPAZGPU_ALLOC_VIDMM_BO && A->Flags.Create && al->Bo != NULL &&
-            d->Process != NULL && InterlockedCompareExchangePointer(
-                (PVOID volatile *)&al->VidMmOwnerProcess, d->Process, NULL) == NULL) {
+        if (al->Desc.kind == TOPAZGPU_ALLOC_VIDMM_BO && A->Flags.Create && d->Process != NULL) {
+            A740_PROCESS *proc = d->Process;
             KIRQL oldIrql;
-            InterlockedIncrement(&d->Process->Refs);
-            KeAcquireSpinLock(&d->Process->VmLock, &oldIrql);
-            InsertTailList(&d->Process->VidMmAllocs, &al->VidMmProcLink);
-            KeReleaseSpinLock(&d->Process->VmLock, oldIrql);
+            KeAcquireSpinLock(&proc->VmLock, &oldIrql);
+            if (InterlockedCompareExchangePointer(
+                    (PVOID volatile *)&al->VidMmOwnerProcess, proc, NULL) == NULL) {
+                /* The open handle keeps al alive. Its list entry in turn
+                 * keeps VmLock alive even after TgDestroyProcess. */
+                InterlockedIncrement(&proc->Refs);
+                InsertTailList(&proc->VidMmAllocs, &al->VidMmProcLink);
+            }
+            KeReleaseSpinLock(&proc->VmLock, oldIrql);
         }
         A->pOpenAllocation[i].hDeviceSpecificAllocation = al;
     }
@@ -2202,7 +2207,7 @@ static NTSTATUS VidMmInvalidateRange(A740_PROCESS *Proc, ULONG64 Va, UINT Count)
         ULONG64 base = ReadULong64Acquire(&held->VidMmGpuVa);
         UINT pages = MsmVidMmOverlap(base, held->Size, Va, Count, &first);
         if (pages && !held->VidMmDestroyed && held->PtMdl && held->PtMappedPages) {
-            st = MsmBoVidMmEvictPages(held->Bo);
+            st = MsmBoVidMmEvictPages(held->Bo, held);
             if (NT_SUCCESS(st)) {
                 PPFN_NUMBER pfns = MmGetMdlPfnArray(held->PtMdl);
                 for (UINT i = 0; i < pages; ++i)
@@ -2244,7 +2249,7 @@ static NTSTATUS VidMmUpdatePages(A740_ALLOCATION *Al, const DXGK_BUILDPAGINGBUFF
             pfns = MmGetMdlPfnArray(Al->PtMdl);
             RtlZeroMemory(pfns, pages * sizeof(*pfns));
         } else if (Al->PtMappedPages == pages) {
-            NTSTATUS st = MsmBoVidMmEvictPages(Al->Bo);
+            NTSTATUS st = MsmBoVidMmEvictPages(Al->Bo, Al);
             if (!NT_SUCCESS(st)) return st;
         }
         for (UINT i = 0; i < count; ++i) {
@@ -2255,7 +2260,7 @@ static NTSTATUS VidMmUpdatePages(A740_ALLOCATION *Al, const DXGK_BUILDPAGINGBUFF
     }
     if (base) WriteULong64Release(&Al->VidMmGpuVa, base);
     if (Al->PtMappedPages == pages)
-        return MsmBoVidMmCommitPages(Al->Bo, Al->PtMdl);
+        return MsmBoVidMmCommitPages(Al->Bo, Al, Al->PtMdl);
     return STATUS_SUCCESS;
 }
 
@@ -2353,7 +2358,9 @@ static NTSTATUS APIENTRY TgBuildPagingBuffer(const HANDLE hAdapter, DXGKARG_BUIL
             }
             /* Resolve backing first. No CPU page-table entry may be
              * published if validation, eviction or SMMU mapping fails. */
-            if (vidMmAl && (!vidMmAl->VidMmOwnerProcess || proc == vidMmAl->VidMmOwnerProcess || !proc)) {
+            A740_PROCESS *owner = vidMmAl ? (A740_PROCESS *)ReadPointerAcquire(
+                (PVOID volatile *)&vidMmAl->VidMmOwnerProcess) : NULL;
+            if (vidMmAl && (!owner || proc == owner || !proc)) {
                 KeWaitForSingleObject(&vidMmAl->VidMmLock, Executive, KernelMode, FALSE, NULL);
                 NTSTATUS st = VidMmUpdatePages(vidMmAl, u);
                 KeReleaseMutex(&vidMmAl->VidMmLock, FALSE);
@@ -2478,7 +2485,7 @@ static NTSTATUS APIENTRY TgBuildPagingBuffer(const HANDLE hAdapter, DXGKARG_BUIL
             nrAl->Bo != NULL && nrAl->Bo->VidMmBacked &&
             !A->NotifyResidency.Resident) {
             KeWaitForSingleObject(&nrAl->VidMmLock, Executive, KernelMode, FALSE, NULL);
-            NTSTATUS st = MsmBoVidMmEvictPages(nrAl->Bo);
+            NTSTATUS st = MsmBoVidMmEvictPages(nrAl->Bo, nrAl);
             if (NT_SUCCESS(st) && nrAl->PtMdl) {
                 RtlZeroMemory(MmGetMdlPfnArray(nrAl->PtMdl), (nrAl->Size >> PAGE_SHIFT) * sizeof(PFN_NUMBER));
                 nrAl->PtMappedPages = 0;
@@ -3253,7 +3260,7 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
         g_IoctlSlots[i].PendingRequest = NULL;
         g_IoctlSlots[i].Stopping = 0;
     }
-    LogPrint("==== Adreno 732 (SM7675 / uke) WDDM 2.7 KMD v2.19.0.11 (VidMm BO) ====\n");
+    LogPrint("==== Adreno 732 (SM7675 / uke) WDDM 2.7 KMD v2.19.1.0 (VidMm BO) ====\n");
     if (RegistryPath != NULL && RegistryPath->Buffer != NULL) {
         UNICODE_STRING subName;
         OBJECT_ATTRIBUTES oaSvc, oaParam;
@@ -3292,7 +3299,7 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
         }
     }
 #else
-    LogPrint("==== Adreno 740 WDDM 2.7 KMD v2.19.0.0 (VidMm BO) ====\n");
+    LogPrint("==== Adreno 740 WDDM 2.7 KMD v2.19.1.0 (VidMm BO) ====\n");
 #endif
     LogFlush();
     MsmInit();

@@ -140,7 +140,7 @@ typedef struct _A740_BO {
     BOOLEAN    IsCompositorBo; /* Allocated by DWM / critical compositor process */
     BOOLEAN    HasVmBind;      /* Mapped via DRM_MSM_VM_BIND sparse op (never evict) */
     BOOLEAN    VidMmBacked;    /* Physical pages owned/paged by Windows dxgmms2 (never TgFreePhysicalMdl) */
-    BOOLEAN    VidMmAttached;  /* Exactly one allocation owns this shell's MDL. */
+    struct _A740_ALLOCATION *VidMmBackingAlloc; /* Owner of the borrowed MDL, under g_BoLock. */
     BOOLEAN    VidMmResident;  /* TRUE while dxgmms2 has committed all PFNs via UPDATE_PAGE_TABLE */
     BOOLEAN    VidMmPaging;
     BOOLEAN    WakeOnUnpin;    /* g_BoLock protects registration and final unpin. */
@@ -240,6 +240,7 @@ typedef struct _A740_DEVICE {
     A740_ADAPTER *Adapter;
     A740_PROCESS *Process;
     A740_AS      *MsmAs;    /* Per-device (drm_file) isolated TTBR0 SMMU address space (lazy) */
+    ULONG         GemOpenFailures; /* Rate limit under g_BoLock. */
     LIST_ENTRY    OwnedBos; /* Per-device BO_OWN list (O(K) MsmReleaseOwner, guarded by g_BoLock) */
     HANDLE        hRtDevice;
     ULONG         Pasid;
@@ -428,9 +429,10 @@ VOID     MsmNotifyConsumerProgress(VOID);
 A740_BO *MsmBoCreate(SIZE_T Size);
 A740_BO *MsmBoCreateContiguous(SIZE_T Size);
 BOOLEAN  MsmWantWcForVidMm(SIZE_T AlignedSize, ULONG GemFlags, BOOLEAN IsCritical);
-A740_BO *MsmBoAcquireVidMmShell(ULONG Handle, SIZE_T ExpectedSize);
-NTSTATUS MsmBoVidMmCommitPages(A740_BO *Bo, PMDL Mdl);
-NTSTATUS MsmBoVidMmEvictPages(A740_BO *Bo);
+A740_BO *MsmBoAcquireVidMmShell(ULONG Handle, SIZE_T ExpectedSize, A740_ALLOCATION *Backing);
+VOID     MsmBoDetachVidMmShell(A740_BO *Bo, A740_ALLOCATION *Backing);
+NTSTATUS MsmBoVidMmCommitPages(A740_BO *Bo, A740_ALLOCATION *Backing, PMDL Mdl);
+NTSTATUS MsmBoVidMmEvictPages(A740_BO *Bo, A740_ALLOCATION *Backing);
 VOID     MsmResetSubmissionState(VOID);
 VOID     MsmClearAllMdssIovas(VOID);
 A740_BO *MsmBoAcquire(ULONG Name);

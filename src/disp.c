@@ -6399,15 +6399,18 @@ static ULONG DispDpScanoutLocked(VOID)
                 if (g_DpZeroCopyCount <= 10u || (g_DpZeroCopyCount % 300u) == 0u) {
                     ULONG fcnt = (g_MdpVa != NULL) ? MmioR32(g_MdpVa, DPU9_INTF0_OFFSET + DPU9_INTF_FRAME_COUNT) : 0u;
                     ULONG intr = (g_MdpVa != NULL) ? MmioR32(g_MdpVa, DPU9_INTF0_OFFSET + 0x2C4u) : 0u;
-                    ULONG p0 = 0u, pMid = 0u;
                     if (al->Bo->KernelVa != NULL) {
                         const volatile ULONG *pix = (const volatile ULONG *)((const UCHAR *)al->Bo->KernelVa + al->Desc.bo_offset);
-                        p0 = pix[0];
-                        pMid = pix[(SIZE_T)(srcH / 2u) * (srcPitch / 4u) + (srcW / 2u)];
+                        ULONG p0 = pix[0];
+                        ULONG pMid = pix[(SIZE_T)(srcH / 2u) * (srcPitch / 4u) + (srcW / 2u)];
+                        LogPrint("disp: DP ZERO-COPY scanout #%u pa=0x%llx (%ux%u pitch=%u fmt=%u) pid=%llu px=%08x/%08x intf0Frame=%u intr=0x%x\n",
+                                 g_DpZeroCopyCount, basePa, srcW, srcH, srcPitch, al->Desc.format,
+                                 (ULONGLONG)dpPendingId, p0, pMid, fcnt, intr);
+                    } else {
+                        LogPrint("disp: DP ZERO-COPY scanout #%u pa=0x%llx (%ux%u pitch=%u fmt=%u) pid=%llu px=unmapped intf0Frame=%u intr=0x%x\n",
+                                 g_DpZeroCopyCount, basePa, srcW, srcH, srcPitch, al->Desc.format,
+                                 (ULONGLONG)dpPendingId, fcnt, intr);
                     }
-                    LogPrint("disp: DP ZERO-COPY scanout #%u pa=0x%llx (%ux%u pitch=%u fmt=%u) pid=%llu px=%08x/%08x intf0Frame=%u intr=0x%x\n",
-                             g_DpZeroCopyCount, basePa, srcW, srcH, srcPitch, al->Desc.format,
-                             (ULONGLONG)dpPendingId, p0, pMid, fcnt, intr);
                 }
                 return 0u;
             }
