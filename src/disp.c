@@ -3667,6 +3667,13 @@ VOID DispAllocDestroyed(A740_ALLOCATION *Al)
     if (!g_DispStarted || Al == NULL) {
         return;
     }
+    /* All target publication paths call DispNoteTarget first. A private
+     * VidMm allocation that was never presented cannot own a plane or a
+     * pending scan. Avoid serializing its destruction with the scan worker
+     * and invalidating an unrelated MPO commit under VidMm teardown. */
+    if (Al->Bo && Al->Bo->VidMmBacked && !ReadAcquire(&Al->Bo->DisplaySeen)) {
+        return;
+    }
     KeWaitForSingleObject(&g_ScanLock, Executive, KernelMode, FALSE, NULL);
     InterlockedIncrement(&g_MpoLayerSeq);
     KeMemoryBarrier();

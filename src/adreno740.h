@@ -145,6 +145,7 @@ typedef struct _A740_BO {
     BOOLEAN    VidMmPaging;
     BOOLEAN    WakeOnUnpin;    /* g_BoLock protects registration and final unpin. */
     KEVENT     PinsIdle;
+    KEVENT     EvictIdle;     /* Signaled after the PTE and backing transition. */
     ULONG      VidMmMisses;
     BOOLEAN    Evicted;        /* Physical pages evicted to pageable section (or all-zero) */
     BOOLEAN    EvictBusy;      /* Eviction or restore currently in progress outside g_BoLock */

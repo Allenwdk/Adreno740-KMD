@@ -3,7 +3,7 @@
 > [!CAUTION]
 > **分发声明：请勿将本项目及其发布文件发布或转载至酷安，严禁使用任何中国的网盘进行分发。**
 
-Native WDDM 2.7 Kernel-Mode Display and 3D Driver (`Adreno732.sys`, `v2.19.0.9`) for Qualcomm Adreno 732 (`SM7675` / Cliffs) on Windows 11 ARM64 (Xiaomi Pad 7 `uke`).
+Native WDDM 2.7 Kernel-Mode Display and 3D Driver (`Adreno732.sys`, `v2.19.0.10`) for Qualcomm Adreno 732 (`SM7675` / Cliffs) on Windows 11 ARM64 (Xiaomi Pad 7 `uke`).
 
 This repository is the dedicated **`AGPL-3.0-or-later`** companion GPU repository for [`MuxYang/uke-woa-repository`](https://github.com/MuxYang/uke-woa-repository) (MIT) and [`MuxYang/Mu-Silicium-uke`](https://github.com/MuxYang/Mu-Silicium-uke) (`BSD-2-Clause-Patent`). Keeping it in a separate fork preserves upstream git history for rebasing against [`SharkyWoA/Adreno740-KMD`](https://github.com/SharkyWoA/Adreno740-KMD) and [`Allenwdk/Adreno740-KMD`](https://github.com/Allenwdk/Adreno740-KMD) without introducing AGPL code into the MIT platform driver tree.
 
@@ -18,6 +18,7 @@ This repository is the dedicated **`AGPL-3.0-or-later`** companion GPU repositor
   - GMU / SQE / ZAP (`gen71100_gmu.bin`, `gen71100_sqe.fw`, `gen71100_zap.mbn`) bring-up, 4-ring hardware preemption with serialized ownership, per-process TTBR0/TTBR1 KGSL-SMMU page tables, and event-driven DCVS/shrinker/logger.
   - Waves 1–5 bring clone and flip timing updates, preemption stabilization, telemetry and log rotation, DCVS hysteresis, and teardown synchronization.
   - Private VidMm shell BOs use per-ring fence tracking. Shared GEM handles and contiguous scanout buffers retain their existing backing. During S4 the kernel rebuilds the display SMMU and restarts the GPU with retained page tables. The driver clears old fence stamps before reopening submission.
+  - Idle GEM eviction and restore use a per-buffer event and a two-second wait budget. Teardown waits for all page table changes before returning an IOVA to its address space. Private buffers that never reached a display target leave the current plane commit intact.
   - Node 0 `TELM` reports per-process GPU runtime to Windows Task Manager from the GMU busy counter when paired with a telemetry-capable UMD.
   - Uke uses OPP2 (500 MHz) for both DCVS wake boost and the active floor. `EX_RUNDOWN_REF` protects in-flight Dxgk synchronization during teardown.
 
@@ -33,7 +34,7 @@ With local test-signing:
 powershell -ExecutionPolicy Bypass -File scripts/build_kmd_arm64.ps1 -OutDir out -Sign -CertThumbprint <SHA1>
 ```
 
-The script preprocesses its embedded ARMASM template with the SDK's `kxarm64.h` unwind macros and assembles it with `armasm64`. The template and the LLVM implementation in `src/smc_arm64.S` execute `SMC #0` and provide Windows ARM64 unwind records for `A740SmcCall`. The script compiles `src/adreno732.rc` and links the `2.19.0.9` version resource into the driver. Linux LLVM cross-builds use `src/smc_arm64.S` via [`Allenwdk/SharkyWoA-uke`](https://github.com/Allenwdk/SharkyWoA-uke).
+The script preprocesses its embedded ARMASM template with the SDK's `kxarm64.h` unwind macros and assembles it with `armasm64`. The template and the LLVM implementation in `src/smc_arm64.S` execute `SMC #0` and provide Windows ARM64 unwind records for `A740SmcCall`. The script compiles `src/adreno732.rc` and links the `2.19.0.10` version resource into the driver. Linux LLVM cross-builds use `src/smc_arm64.S` via [`Allenwdk/SharkyWoA-uke`](https://github.com/Allenwdk/SharkyWoA-uke).
 
 ## Runtime Prerequisites (Not Distributed Here)
 
