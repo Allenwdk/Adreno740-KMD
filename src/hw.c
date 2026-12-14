@@ -152,6 +152,7 @@
 #define GMU_SYS_BUS_CONFIG         0x1303CU
 #define GMU_CM3_SYSRESET           0x14000U
 #define GMU_CM3_BOOT_CONFIG        0x14004U
+#define GMU_GPU_BUSY_XO_LO          ((0x1F844u - 0x1A800u) * 4u)
 #define GMU_CM3_FW_BUSY            0x14068U
 #define GMU_CM3_FW_INIT_RESULT     0x14070U
 #define GMU_CM3_CFG                0x140B4U
@@ -3355,6 +3356,7 @@ static VOID HwQuiesceRuntimeLocked(A740_IRQ_SHUTDOWN *Snapshot)
             LogPrint("hw: RBBM synchronized close st=0x%08x (drained mask writers)\n", status);
         }
     }
+    EngInterruptTelemetry();
     HwWaitRuntimeUsersLocked();
     g_KeepaliveRef = 0;
 }
@@ -3934,6 +3936,7 @@ static VOID HwDcvsWake(VOID)
 VOID HwBeginStop(VOID)
 {
     InterlockedExchange(&g_HwStopping, 1);
+    EngInterruptTelemetry();
     HwDcvsWake();
     KeWaitForSingleObject(&g_HwLock, Executive, KernelMode, FALSE, NULL);
     KeReleaseMutex(&g_HwLock, FALSE);
@@ -4021,10 +4024,10 @@ typedef struct _A740_PID_BUSY {
     LONG     PendingBusyUs;
     LONGLONG FirstSubmitQpc;
     LONGLONG LastSubmitQpc;
-    LONGLONG LastDrainQpc;
     ULONG    LastFence;
 } A740_PID_BUSY;
 
+#define A740_PID_BUSY_SLOTS 32u
 #define A740_FENCE_ACCT_SLOTS 128u
 
 static KSPIN_LOCK       g_BusyAcctLock;
@@ -4985,6 +4988,32 @@ static BOOLEAN HwIsFenceDone(ULONG Fence)
     return done;
 }
 
+/* Publish before arming the one-shot interrupt. Both kinds of waiters
+ * recheck the fence after arming to cover an already-retired packet. */
+static BOOLEAN HwRegisterFenceWaiter(A740_FENCE_WAITER *Waiter, ULONG Fence)
+{
+    KLOCK_QUEUE_HANDLE lq;
+    KeInitializeEvent(&Waiter->Event, NotificationEvent, FALSE);
+    Waiter->TargetFence = Fence;
+    KeAcquireInStackQueuedSpinLock(&g_FenceWaiterLock, &lq);
+    BOOLEAN pending = !HwIsFenceDone(Fence);
+    if (pending) {
+        InsertTailList(&g_FenceWaiterList, &Waiter->Link);
+        InterlockedIncrement(&g_FenceWaiters);
+    }
+    KeReleaseInStackQueuedSpinLock(&lq);
+    return pending;
+}
+
+static VOID HwUnregisterFenceWaiter(A740_FENCE_WAITER *Waiter)
+{
+    KLOCK_QUEUE_HANDLE lq;
+    KeAcquireInStackQueuedSpinLock(&g_FenceWaiterLock, &lq);
+    RemoveEntryList(&Waiter->Link);
+    InterlockedDecrement(&g_FenceWaiters);
+    KeReleaseInStackQueuedSpinLock(&lq);
+}
+
 static VOID HwWakeFenceWaiters(BOOLEAN WakeAll)
 {
     KLOCK_QUEUE_HANDLE lq;
@@ -5069,7 +5098,7 @@ static BOOLEAN HwTryReadGpuBusyCycles(PULONGLONG Value)
     if (g_HwReady && HwAcquireMemRef()) {
         volatile UCHAR *gmu = g_Gmu;
         if (g_HwReady && gmu != NULL && InterlockedCompareExchange(&g_CurrentFState, 0, 0) == 0) {
-            valid = HwReadCounter64(gmu, (0x1F844u - 0x1A800u) * 4u, Value);
+            valid = HwReadCounter64(gmu, GMU_GPU_BUSY_XO_LO, Value);
         }
         HwReleaseMemRef();
     }
@@ -5098,8 +5127,7 @@ static A740_PID_BUSY *HwFindOrAllocPidSlotLocked(ULONG Pid, LONGLONG NowQpc)
         if (g_PidBusy[i].Pid == 0u && freeSlot == NULL) {
             freeSlot = &g_PidBusy[i];
         }
-        LONGLONG ts = (g_PidBusy[i].LastSubmitQpc > g_PidBusy[i].LastDrainQpc)
-            ? g_PidBusy[i].LastSubmitQpc : g_PidBusy[i].LastDrainQpc;
+        LONGLONG ts = g_PidBusy[i].LastSubmitQpc;
         if (ts < lruTs) {
             lruTs = ts;
             lruSlot = &g_PidBusy[i];
@@ -5118,27 +5146,32 @@ static VOID HwAddPidBusyLocked(ULONG Pid, LONG AddUs, LONGLONG NowQpc)
     if (Pid == 0u || AddUs <= 0) return;
     A740_PID_BUSY *s = HwFindOrAllocPidSlotLocked(Pid, NowQpc);
     if (s == NULL) return;
-    s->PendingBusyUs = (LONG)A740BusyAccumulateDebt((ULONG)s->PendingBusyUs, (ULONG)AddUs);
+    s->PendingBusyUs = A740BusyAccumulateDebt(s->PendingBusyUs, AddUs);
+}
+
+static VOID HwResetBusyLocked(ULONG Epoch)
+{
+    RtlZeroMemory(g_PidBusy, sizeof(g_PidBusy));
+    RtlZeroMemory(g_FenceAcct, sizeof(g_FenceAcct));
+    g_FenceAcctIdx = 0u;
+    g_AcctLastSubmitPid = 0u;
+    g_AcctSampleValid = FALSE;
+    g_AcctEpoch = Epoch;
 }
 
 /* Attribute global GMU busy deltas using the current hardware fence mix. */
 static BOOLEAN HwAccountBusyCyclesLocked(LONGLONG NowQpc, LONGLONG Freq)
 {
-    if (!HwEnterRuntime()) return FALSE;
+    if (HwIsAdapterInD3() || g_HwStopping || !HwEnterRuntime()) return FALSE;
     ULONG epoch = g_HwEpoch;
     ULONGLONG curBusy;
-    if (!HwReadCounter64(g_Gmu, (0x1F844u - 0x1A800u) * 4u, &curBusy)) {
+    if (!HwReadCounter64(g_Gmu, GMU_GPU_BUSY_XO_LO, &curBusy)) {
         g_AcctSampleValid = FALSE;
         HwLeaveRuntime();
         return FALSE;
     }
     if (g_AcctEpoch != epoch || (g_AcctSampleValid && curBusy < g_AcctLastBusy)) {
-        RtlZeroMemory(g_PidBusy, sizeof(g_PidBusy));
-        RtlZeroMemory(g_FenceAcct, sizeof(g_FenceAcct));
-        g_FenceAcctIdx = 0u;
-        g_AcctLastSubmitPid = 0u;
-        g_AcctSampleValid = FALSE;
-        g_AcctEpoch = epoch;
+        HwResetBusyLocked(epoch);
     }
     ULONGLONG dUs = 0;
     if (g_AcctSampleValid && Freq > 0 && NowQpc > g_AcctLastQpc) {
@@ -5227,8 +5260,8 @@ VOID HwAccountBusyCycles(VOID)
     KIRQL irql;
     LARGE_INTEGER freq = { 0 }, now;
     if (!g_BusyAcctInit || !g_HwReady) return;
-    now = KeQueryPerformanceCounter(&freq);
     KeAcquireSpinLock(&g_BusyAcctLock, &irql);
+    now = KeQueryPerformanceCounter(&freq);
     HwAccountBusyCyclesLocked(now.QuadPart, freq.QuadPart);
     KeReleaseSpinLock(&g_BusyAcctLock, irql);
 }
@@ -5238,8 +5271,8 @@ static VOID HwRecordFenceSubmit(ULONG Fence, ULONG Pid, ULONG TotalDwords)
     KIRQL irql;
     LARGE_INTEGER freq = { 0 }, now;
     if (!g_BusyAcctInit || Pid == 0u || Fence == 0u) return;
-    now = KeQueryPerformanceCounter(&freq);
     KeAcquireSpinLock(&g_BusyAcctLock, &irql);
+    now = KeQueryPerformanceCounter(&freq);
     if (!HwAccountBusyCyclesLocked(now.QuadPart, freq.QuadPart)) {
         KeReleaseSpinLock(&g_BusyAcctLock, irql);
         return;
@@ -5258,103 +5291,92 @@ static VOID HwRecordFenceSubmit(ULONG Fence, ULONG Pid, ULONG TotalDwords)
     KeReleaseSpinLock(&g_BusyAcctLock, irql);
 }
 
-ULONG HwLastSubmittedFenceForPid(ULONG Pid)
+/* Capture at Render, before the WDDM queue can fall behind the escape
+ * stream. Never chase later submissions or trust a user-supplied PID. */
+A740_TELEMETRY HwCaptureTelemetry(ULONG Pid)
 {
     KIRQL irql;
-    ULONG fence = 0u;
-    if (!g_BusyAcctInit || Pid == 0u) return 0u;
+    A740_TELEMETRY sample = { 0 };
     KeAcquireSpinLock(&g_BusyAcctLock, &irql);
-    if (g_AcctEpoch == g_HwEpoch) {
+    if (g_AcctEpoch == g_HwEpoch && !HwIsAdapterInD3() && g_HwReady) {
         for (ULONG i = 0u; i < A740_PID_BUSY_SLOTS; i++) {
-            if (g_PidBusy[i].Pid == Pid) {
-                fence = g_PidBusy[i].LastFence;
+            const A740_PID_BUSY *s = &g_PidBusy[i];
+            if (s->Pid == Pid && s->LastFence != 0u) {
+                sample.Pid = Pid;
+                sample.Fence = s->LastFence;
+                sample.FirstSubmitQpc = s->FirstSubmitQpc;
                 break;
             }
         }
     }
     KeReleaseSpinLock(&g_BusyAcctLock, irql);
-    return fence;
+    return sample;
 }
 
-ULONG HwTakePidBusyUs(ULONG Pid, BOOLEAN SweepOrphans, ULONG MaxUs)
+/* A counter restart, D3 or LRU eviction invalidates outstanding claims.
+ * Stale completions must never recreate a slot or charge a different PID. */
+static A740_PID_BUSY *HwTelemetrySlotLocked(A740_TELEMETRY Sample)
 {
-    KIRQL irql;
-    LARGE_INTEGER freq = { 0 }, now;
-    ULONG take = 0u;
-    if (!g_BusyAcctInit || !g_HwReady || MaxUs == 0u) return 0u;
-    now = KeQueryPerformanceCounter(&freq);
-    KeAcquireSpinLock(&g_BusyAcctLock, &irql);
-    (void)HwAccountBusyCyclesLocked(now.QuadPart, freq.QuadPart);
-    if (Pid != 0u) {
-        A740_PID_BUSY *s = HwFindOrAllocPidSlotLocked(Pid, now.QuadPart);
-        if (s != NULL) {
-            s->LastDrainQpc = now.QuadPart;
-            if (s->PendingBusyUs > 0) {
-                ULONG avail = (ULONG)s->PendingBusyUs;
-                take = (avail > MaxUs) ? MaxUs : avail;
-                s->PendingBusyUs -= (LONG)take;
-            }
-        }
+    if (g_AcctEpoch != g_HwEpoch || !g_HwReady || g_HwStopping ||
+        g_HwWedged || HwIsAdapterInD3()) return NULL;
+    for (ULONG i = 0u; i < A740_PID_BUSY_SLOTS; i++) {
+        A740_PID_BUSY *s = &g_PidBusy[i];
+        if (s->Pid == Sample.Pid && s->FirstSubmitQpc == Sample.FirstSubmitQpc)
+            return s;
     }
-    /* Sweep orphan busy cycles from non-D3D11 processes (native Vulkan / OpenGL / D3D12)
-     * that do not emit their own Node 0 telemetry pings so Task Manager's 3D graph still
-     * reflects full hardware GPU utilization. */
-    if (take < MaxUs && freq.QuadPart > 0) {
-        LONGLONG staleD3dTicks = (freq.QuadPart * 800LL) / 1000LL;
-        LONGLONG orphanAgeTicks = (Pid == 0u)
-            ? 0LL
-            : (SweepOrphans ? ((freq.QuadPart * 100LL) / 1000LL) : ((freq.QuadPart * 250LL) / 1000LL));
-        for (ULONG i = 0u; i < A740_PID_BUSY_SLOTS && take < MaxUs; i++) {
-            A740_PID_BUSY *o = &g_PidBusy[i];
-            if (o->Pid == 0u || o->Pid == Pid || o->PendingBusyUs <= 0) continue;
-            BOOLEAN isOrphan = FALSE;
-            if (Pid == 0u) {
-                isOrphan = TRUE;
-            } else if (o->LastDrainQpc == 0LL) {
-                isOrphan = (BOOLEAN)((now.QuadPart - o->FirstSubmitQpc) >= orphanAgeTicks);
-            } else if ((now.QuadPart - o->LastDrainQpc) >= staleD3dTicks) {
-                isOrphan = TRUE;
-            }
-            if (isOrphan) {
-                ULONG need = MaxUs - take;
-                ULONG avail = (ULONG)o->PendingBusyUs;
-                ULONG grab = (avail > need) ? need : avail;
-                o->PendingBusyUs -= (LONG)grab;
-                take += grab;
-            }
+    return NULL;
+}
+
+/* The escape has already submitted the work. Follow its fence on the
+ * existing IRQ waiter list, without spinning, recovering or blocking a
+ * display, paging, power or preemption request behind a long shader. */
+ULONG HwClaimTelemetryUs(A740_TELEMETRY Sample, PKEVENT Interrupt)
+{
+    A740_FENCE_WAITER waiter;
+    KIRQL irql;
+    ULONG take = 0u;
+    NT_ASSERT(KeGetCurrentIrql() == PASSIVE_LEVEL && Sample.Pid && Sample.Fence);
+    KeAcquireSpinLock(&g_BusyAcctLock, &irql);
+    BOOLEAN valid = HwTelemetrySlotLocked(Sample) != NULL;
+    KeReleaseSpinLock(&g_BusyAcctLock, irql);
+    if (!valid) return 0u;
+
+    if (!KeReadStateEvent(Interrupt) && HwRegisterFenceWaiter(&waiter, Sample.Fence)) {
+        if (!KeReadStateEvent(Interrupt) && NT_SUCCESS(HwArmFenceIrq(TRUE)) &&
+            !HwIsFenceDone(Sample.Fence)) {
+            PVOID objects[] = { Interrupt, &waiter.Event };
+            LARGE_INTEGER timeout;
+            /* Bound a lost interrupt to one accounting window. A timeout
+             * here is never cause for GPU recovery. */
+            timeout.QuadPart = -((LONGLONG)A740_PID_MAX_DEBT_US * 10LL);
+            (void)KeWaitForMultipleObjects(RTL_NUMBER_OF(objects), objects, WaitAny,
+                                           Executive, KernelMode, FALSE, &timeout, NULL);
+        }
+        HwUnregisterFenceWaiter(&waiter);
+    }
+
+    /* Include time up to the IRQ (or early wake). A long frame can span
+     * many UMD ping periods. The worker subtracts time already observed
+     * by VidSch before using any remaining GMU budget. */
+    KeAcquireSpinLock(&g_BusyAcctLock, &irql);
+    LARGE_INTEGER now = KeQueryPerformanceCounter(NULL);
+    if (HwAccountBusyCyclesLocked(now.QuadPart, g_QpcFrequency)) {
+        A740_PID_BUSY *s = HwTelemetrySlotLocked(Sample);
+        if (s != NULL && s->PendingBusyUs > 0) {
+            take = (ULONG)s->PendingBusyUs;
+            s->PendingBusyUs = 0;
         }
     }
     KeReleaseSpinLock(&g_BusyAcctLock, irql);
     return take;
 }
 
-VOID HwRefundPidBusyUs(ULONG Pid, ULONG UnspentUs)
+VOID HwAdjustTelemetryUs(A740_TELEMETRY Sample, LONG DeltaUs)
 {
     KIRQL irql;
-    LARGE_INTEGER now;
-    if (!g_BusyAcctInit || UnspentUs == 0u) return;
-    now = KeQueryPerformanceCounter(NULL);
     KeAcquireSpinLock(&g_BusyAcctLock, &irql);
-    ULONG targetPid = (Pid != 0u) ? Pid : g_AcctLastSubmitPid;
-    HwAddPidBusyLocked(targetPid, (LONG)UnspentUs, now.QuadPart);
-    KeReleaseSpinLock(&g_BusyAcctLock, irql);
-}
-
-VOID HwDebitPidBusyUs(ULONG Pid, ULONG OvershootUs)
-{
-    KIRQL irql;
-    LARGE_INTEGER now;
-    if (!g_BusyAcctInit || OvershootUs == 0u) return;
-    if (OvershootUs > 60000u) OvershootUs = 60000u;
-    now = KeQueryPerformanceCounter(NULL);
-    KeAcquireSpinLock(&g_BusyAcctLock, &irql);
-    ULONG targetPid = (Pid != 0u) ? Pid : g_AcctLastSubmitPid;
-    A740_PID_BUSY *s = HwFindOrAllocPidSlotLocked(targetPid, now.QuadPart);
-    if (s != NULL) {
-        LONG v = s->PendingBusyUs - (LONG)OvershootUs;
-        if (v < -30000) v = -30000;
-        s->PendingBusyUs = v;
-    }
+    A740_PID_BUSY *s = HwTelemetrySlotLocked(Sample);
+    if (s != NULL) s->PendingBusyUs = A740BusyAccumulateDebt(s->PendingBusyUs, DeltaUs);
     KeReleaseSpinLock(&g_BusyAcctLock, irql);
 }
 
@@ -5416,7 +5438,12 @@ VOID HwAdapterSuspend(BOOLEAN Hibernate)
 {
     /* Block new submissions, recoveries, DCVS ticks, and async F-state work first. */
     LONG prevD3 = InterlockedExchange(&g_AdapterD3, 1);
+    EngInterruptTelemetry();
     EngCancelPendingFState();
+    KIRQL irql;
+    KeAcquireSpinLock(&g_BusyAcctLock, &irql);
+    HwResetBusyLocked(g_HwEpoch);
+    KeReleaseSpinLock(&g_BusyAcctLock, irql);
     if (Hibernate) {
         /* Stop HwDcvsThread outside g_HwLock/g_DcvsLock to prevent lock-order deadlocks. */
         HwDcvsThreadStop();
@@ -6097,25 +6124,9 @@ BOOLEAN HwWaitFenceEx(ULONG Fence, ULONG TimeoutMs, BOOLEAN WedgeOnTimeout)
 
     if (g_FenceEventInit && KeGetCurrentIrql() == PASSIVE_LEVEL) {
         A740_FENCE_WAITER waiter;
-        KLOCK_QUEUE_HANDLE lq;
         BOOLEAN done = FALSE;
 
-        KeInitializeEvent(&waiter.Event, NotificationEvent, FALSE);
-        waiter.TargetFence = Fence;
-
-        KeAcquireInStackQueuedSpinLock(&g_FenceWaiterLock, &lq);
-        InsertTailList(&g_FenceWaiterList, &waiter.Link);
-        InterlockedIncrement(&g_FenceWaiters);
-        if (HwIsFenceDone(Fence)) {
-            RemoveEntryList(&waiter.Link);
-            InterlockedDecrement(&g_FenceWaiters);
-            done = TRUE;
-        }
-        KeReleaseInStackQueuedSpinLock(&lq);
-
-        if (done) {
-            return TRUE;
-        }
+        if (!HwRegisterFenceWaiter(&waiter, Fence)) return TRUE;
 
         while (InterlockedCompareExchange(&g_HwStopping, 0, 0) == 0) {
             if (HwIsFenceDone(Fence)) {
@@ -6159,10 +6170,7 @@ BOOLEAN HwWaitFenceEx(ULONG Fence, ULONG TimeoutMs, BOOLEAN WedgeOnTimeout)
             (void)KeWaitForSingleObject(&waiter.Event, Executive, KernelMode, FALSE, &waitTo);
         }
 
-        KeAcquireInStackQueuedSpinLock(&g_FenceWaiterLock, &lq);
-        RemoveEntryList(&waiter.Link);
-        InterlockedDecrement(&g_FenceWaiters);
-        KeReleaseInStackQueuedSpinLock(&lq);
+        HwUnregisterFenceWaiter(&waiter);
 
         if (done || HwIsFenceDone(Fence)) {
             HwAccountBusyCycles();

@@ -272,6 +272,12 @@ typedef struct _A740_CONTEXT {
 #define A740_TELEM_MAGIC   0x54454C4Du /* 'TELM' */
 #define A740_CMD_MAX_RECTS 8
 
+typedef struct _A740_TELEMETRY {
+    ULONG Pid;
+    ULONG Fence;
+    LONGLONG FirstSubmitQpc;
+} A740_TELEMETRY;
+
 typedef struct _A740_CMD {
     ULONG            Op;
     ULONG            NumRects;
@@ -279,7 +285,10 @@ typedef struct _A740_CMD {
     A740_ALLOCATION *Dst;
     RECT             SrcRect;
     RECT             DstRect;
-    RECT             Rects[A740_CMD_MAX_RECTS];
+    union {
+        RECT             Rects[A740_CMD_MAX_RECTS];
+        A740_TELEMETRY   Telemetry;
+    } Payload;
     SIZE_T           Bytes;
     ULONG            Color;
     ULONG            SrcSeg;
@@ -360,11 +369,9 @@ NTSTATUS  HwArmFenceIrq(BOOLEAN ForWaiter);
 ULONG     HwIrqCount(VOID);
 ULONGLONG HwReadGpuBusyCycles(VOID);
 VOID      HwAccountBusyCycles(VOID);
-ULONG     HwTakePidBusyUs(ULONG Pid, BOOLEAN SweepOrphans, ULONG MaxUs);
-VOID      HwRefundPidBusyUs(ULONG Pid, ULONG UnspentUs);
-VOID      HwDebitPidBusyUs(ULONG Pid, ULONG OvershootUs);
-#define A740_PID_BUSY_SLOTS 32u
-ULONG     HwLastSubmittedFenceForPid(ULONG Pid);
+A740_TELEMETRY HwCaptureTelemetry(ULONG Pid);
+ULONG     HwClaimTelemetryUs(A740_TELEMETRY Sample, PKEVENT Interrupt);
+VOID      HwAdjustTelemetryUs(A740_TELEMETRY Sample, LONG DeltaUs);
 ULONG     HwReadTsens(VOID);
 
 /* Per-device / per-process TTBR0 SMMU address spaces (fine-grained per-AS lock, targeted TLBIASID) */
@@ -460,10 +467,11 @@ NTSTATUS EngStart(A740_FENCE_DONE Done, PVOID Ctx);
 VOID     EngStop(VOID);
 NTSTATUS EngSubmit(const VOID *Cmds, ULONG Bytes, ULONG Fence, BOOLEAN IsPaging);
 NTSTATUS EngSubmitNodePrio(ULONG NodeOrdinal, const VOID *Cmds, ULONG Bytes, ULONG Fence, BOOLEAN IsPaging, ULONG Prio);
-NTSTATUS EngSubmitNodePrioEx(ULONG NodeOrdinal, const VOID *Cmds, ULONG Bytes, ULONG Fence, BOOLEAN IsPaging, ULONG Prio, ULONG OwnerPid, BOOLEAN IsCritical);
+NTSTATUS EngSubmitNodePrioEx(ULONG NodeOrdinal, const VOID *Cmds, ULONG Bytes, ULONG Fence, BOOLEAN IsPaging, ULONG Prio, A740_TELEMETRY Sample);
 NTSTATUS EngPreemptNode(ULONG NodeOrdinal, ULONG PreemptFence);
 VOID     EngPurgeNode(ULONG NodeOrdinal);
 VOID     EngKickScanout(VOID);
+VOID     EngInterruptTelemetry(VOID);
 VOID     EngNotifyFState(UINT FState);
 VOID     EngCancelPendingFState(VOID);
 

@@ -1981,8 +1981,7 @@ static NTSTATUS APIENTRY TgRender(const HANDLE hContext, DXGKARG_RENDER *A)
             A740_CMD *tc = (A740_CMD *)A->pDmaBufferPrivateData;
             RtlZeroMemory(tc, sizeof(*tc));
             tc->Op = A740_CMD_TELEM;
-            tc->Color = ctx->OwnerPid;
-            tc->NumRects = (ctx->Process != NULL && ctx->Process->IsCritical) ? 1u : 0u;
+            tc->Payload.Telemetry = HwCaptureTelemetry(ctx->OwnerPid);
             A->pDmaBufferPrivateData = tc + 1;
         }
     }
@@ -2046,7 +2045,7 @@ static NTSTATUS APIENTRY TgPresent(const HANDLE hContext, DXGKARG_PRESENT *A)
         if (A->SubRectCnt > 0u && A->SubRectCnt <= A740_CMD_MAX_RECTS && A->pDstSubRects != NULL) {
             c->NumRects = A->SubRectCnt;
             for (i = 0; i < A->SubRectCnt; i++) {
-                c->Rects[i] = A->pDstSubRects[i];
+                c->Payload.Rects[i] = A->pDstSubRects[i];
             }
         } else if (A->SubRectCnt > A740_CMD_MAX_RECTS && A->pDstSubRects != NULL) {
             ULONG maxSub = (A->SubRectCnt > 65536u) ? 65536u : A->SubRectCnt;
@@ -2058,7 +2057,7 @@ static NTSTATUS APIENTRY TgPresent(const HANDLE hContext, DXGKARG_PRESENT *A)
                 if (A->pDstSubRects[i].bottom > b.bottom) b.bottom = A->pDstSubRects[i].bottom;
             }
             c->NumRects = 1u;
-            c->Rects[0] = b;
+            c->Payload.Rects[0] = b;
         }
         if (c->Op == A740_CMD_BLT && c->Src == NULL) {
             c->Op = A740_CMD_NOP;
@@ -2130,8 +2129,7 @@ static NTSTATUS APIENTRY TgSubmitCommand(const HANDLE hAdapter, const DXGKARG_SU
     A740_ADAPTER *a = (A740_ADAPTER *)hAdapter;
     const UCHAR *cmds = NULL;
     ULONG bytes = 0;
-    ULONG ownerPid = 0u;
-    BOOLEAN isCrit = FALSE;
+    A740_TELEMETRY sample = { 0 };
     BOOLEAN isPaging = (BOOLEAN)(A->Flags.Paging || A->Flags.ContextSwitch ||
                                  A->Flags.NullRendering || A->Flags.Flip);
 
@@ -2144,9 +2142,8 @@ static NTSTATUS APIENTRY TgSubmitCommand(const HANDLE hAdapter, const DXGKARG_SU
         if (!isPaging && A->NodeOrdinal == A740_NODE_3D && bytes == sizeof(A740_CMD)) {
             A740_CMD tc;
             RtlCopyMemory(&tc, cmds, sizeof(tc));
-            if (tc.Op == A740_CMD_TELEM && tc.Color != 0u) {
-                ownerPid = tc.Color;
-                isCrit = tc.NumRects != 0u;
+            if (tc.Op == A740_CMD_TELEM) {
+                sample = tc.Payload.Telemetry;
                 cmds = NULL;
                 bytes = 0u;
             }
@@ -2157,7 +2154,7 @@ static NTSTATUS APIENTRY TgSubmitCommand(const HANDLE hAdapter, const DXGKARG_SU
     if (A->SubmissionFenceId != 0u) {
         a->LastSubmittedFence[node] = A->SubmissionFenceId;
     }
-    if (!NT_SUCCESS(EngSubmitNodePrioEx(node, cmds, bytes, A->SubmissionFenceId, isPaging, prio, ownerPid, isCrit))) {
+    if (!NT_SUCCESS(EngSubmitNodePrioEx(node, cmds, bytes, A->SubmissionFenceId, isPaging, prio, sample))) {
         CompleteFence(a, node, A->SubmissionFenceId);
     }
     return STATUS_SUCCESS;
@@ -3260,7 +3257,7 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
         g_IoctlSlots[i].PendingRequest = NULL;
         g_IoctlSlots[i].Stopping = 0;
     }
-    LogPrint("==== Adreno 732 (SM7675 / uke) WDDM 2.7 KMD v2.19.4.1 (VidMm BO) ====\n");
+    LogPrint("==== Adreno 732 (SM7675 / uke) WDDM 2.7 KMD v2.19.4.2 (TELM fence accounting) ====\n");
     if (RegistryPath != NULL && RegistryPath->Buffer != NULL) {
         UNICODE_STRING subName;
         OBJECT_ATTRIBUTES oaSvc, oaParam;

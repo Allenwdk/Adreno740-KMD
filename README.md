@@ -3,7 +3,7 @@
 > [!CAUTION]
 > **分发声明：请勿将本项目及其发布文件发布或转载至酷安，严禁使用任何中国的网盘进行分发。**
 
-Native WDDM 2.7 Kernel-Mode Display and 3D Driver (`Adreno732.sys`, `v2.19.4.1`) for Qualcomm Adreno 732 (`SM7675` / Cliffs) on Windows 11 ARM64 (Xiaomi Pad 7 `uke`).
+Native WDDM 2.7 Kernel-Mode Display and 3D Driver (`Adreno732.sys`, `v2.19.4.2`) for Qualcomm Adreno 732 (`SM7675` / Cliffs) on Windows 11 ARM64 (Xiaomi Pad 7 `uke`).
 
 This repository is the dedicated **`AGPL-3.0-or-later`** companion GPU repository for [`MuxYang/uke-woa-repository`](https://github.com/MuxYang/uke-woa-repository) (MIT) and [`MuxYang/Mu-Silicium-uke`](https://github.com/MuxYang/Mu-Silicium-uke) (`BSD-2-Clause-Patent`). Keeping it in a separate fork preserves upstream git history for rebasing against [`SharkyWoA/Adreno740-KMD`](https://github.com/SharkyWoA/Adreno740-KMD) and [`Allenwdk/Adreno740-KMD`](https://github.com/Allenwdk/Adreno740-KMD) without introducing AGPL code into the MIT platform driver tree.
 
@@ -20,7 +20,7 @@ This repository is the dedicated **`AGPL-3.0-or-later`** companion GPU repositor
   - Private VidMm shell BOs use per-ring fence tracking. Shared GEM handles and contiguous scanout buffers retain their existing backing. During S4 the kernel rebuilds the display SMMU and restarts the GPU with retained page tables. The driver clears old fence stamps before reopening submission.
   - Idle GEM eviction and restore use a per-buffer event and a two-second wait budget. Teardown waits for all page table changes before returning an IOVA to its address space. Private buffers that never reached a display target leave the current plane commit intact.
   - KGSL tracks each interrupt stall from a fresh controller snapshot. Only sources pending throughout the observation window without an intervening ISR qualify for recovery. The first diagnostic report stays intact until the next runtime start.
-  - Node 0 `TELM` reports per-process GPU runtime to Windows Task Manager from the GMU busy counter when paired with a telemetry-capable UMD.
+  - Node 0 `TELM` tracks work submitted through the Mesa escape path. The driver captures the process's hardware fence at render time and uses the GMU busy counter to account for work completed between markers. A flip, paging request, preemption or power change can interrupt the wait. Each marker covers at most 60 ms, so sparse submissions and competing workloads can still affect the Task Manager estimate.
   - Uke uses OPP2 (500 MHz) for both DCVS wake boost and the active floor. `EX_RUNDOWN_REF` protects in-flight Dxgk synchronization during teardown.
 
 ## Building on Windows (MSVC ARM64 + WDK 10.0.26100)
@@ -35,7 +35,13 @@ With local test-signing:
 powershell -ExecutionPolicy Bypass -File scripts/build_kmd_arm64.ps1 -OutDir out -Sign -CertThumbprint <SHA1>
 ```
 
-The script preprocesses its embedded ARMASM template with the SDK's `kxarm64.h` unwind macros and assembles it with `armasm64`. The template and the LLVM implementation in `src/smc_arm64.S` execute `SMC #0` and provide Windows ARM64 unwind records for `A740SmcCall`. The script compiles `src/adreno732.rc` and links the `2.19.4.1` version resource into the driver. Linux LLVM cross-builds use `src/smc_arm64.S` via [`Allenwdk/SharkyWoA-uke`](https://github.com/Allenwdk/SharkyWoA-uke).
+The script preprocesses its embedded ARMASM template with the SDK's `kxarm64.h` unwind macros and assembles it with `armasm64`. The template and the LLVM implementation in `src/smc_arm64.S` execute `SMC #0` and provide Windows ARM64 unwind records for `A740SmcCall`. The script compiles `src/adreno732.rc` and links the `2.19.4.2` version resource into the driver. Linux LLVM cross-builds use `src/smc_arm64.S` via [`Allenwdk/SharkyWoA-uke`](https://github.com/Allenwdk/SharkyWoA-uke).
+
+### GPU runtime verification
+
+Run `python3 tests/test_telemetry.py` on the build host to exercise the driver routines with simulated GPU interrupts, timers, concurrent submissions and power transitions. Run `clang -std=c11 -Wall -Wextra -Werror -Isrc tests/test_telemetry_host.c -o /tmp/uke-telemetry && /tmp/uke-telemetry` for the counter arithmetic.
+
+On the device, compare the Adreno 3D engine's running-time deltas with the `devfreq simple_ondemand busy=` entries in `C:\Users\Public\adreno732.log` during the same workload. The log samples selected frequency changes. Check the idle desktop, a sustained 3D load and the return to idle. Verify smooth desktop flips and repeat after S4.
 
 ## Runtime Prerequisites (Not Distributed Here)
 
