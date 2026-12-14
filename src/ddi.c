@@ -1072,17 +1072,22 @@ static VOID AllocRelease(A740_ALLOCATION *Al)
         return;
     }
     if (Al->OnVidMmProcList && Al->VidMmOwnerProcess != NULL) {
-        KIRQL oldIrql;
-        KeAcquireSpinLock(&Al->VidMmOwnerProcess->VmLock, &oldIrql);
-        if (Al->OnVidMmProcList) {
-            RemoveEntryList(&Al->VidMmProcLink);
-            Al->OnVidMmProcList = FALSE;
+        A740_PROCESS *ownerProc = (A740_PROCESS *)InterlockedExchangePointer(
+            (PVOID volatile *)&Al->VidMmOwnerProcess, NULL);
+        if (ownerProc != NULL) {
+            KIRQL oldIrql;
+            KeAcquireSpinLock(&ownerProc->VmLock, &oldIrql);
+            if (Al->OnVidMmProcList) {
+                RemoveEntryList(&Al->VidMmProcLink);
+                Al->OnVidMmProcList = FALSE;
+            }
+            KeReleaseSpinLock(&ownerProc->VmLock, oldIrql);
         }
-        KeReleaseSpinLock(&Al->VidMmOwnerProcess->VmLock, oldIrql);
     }
-    if (Al->Bo != NULL && Al->Bo->VidMmBacked) {
-        /* Detach dxgmms2 pages & unmap SMMU PTEs BEFORE freeing Al->PtMdl and releasing pages */
-        MsmBoVidMmEvictPages(Al->Bo);
+    if (Al->Desc.kind == TOPAZGPU_ALLOC_VIDMM_BO && Al->Bo != NULL && Al->Bo->VidMmBacked) {
+        /* Only the genuine VidMm backing allocation may detach dxgmms2 pages; never let
+         * a TOPAZGPU_ALLOC_UMD shared/present wrapper rip backing out from under a live BO! */
+        MsmBoVidMmEvictPages(Al->Bo, Al, TRUE);
     }
     AllocUnmapAperture(Al);
     AllocUnmapPt(Al);
@@ -1153,7 +1158,7 @@ static NTSTATUS APIENTRY TgCreateAllocation(const HANDLE hAdapter, DXGKARG_CREAT
          * Never fabricate a private BO for bo==0 standard PRIMARY allocations created by win32k/dxgkrnl:
          * dxgmms2 owns their backing pages, so a private zero-filled BO would scan out pure black. */
         if (al->Desc.kind == TOPAZGPU_ALLOC_VIDMM_BO && al->Desc.bo != 0) {
-            al->Bo = MsmBoAcquireVidMmShell(al->Desc.bo, al->Size);
+            al->Bo = MsmBoAcquireVidMmShell(al->Desc.bo, al->Size, al);
             if (al->Bo == NULL) {
                 ExFreePoolWithTag(al, A740_POOL_TAG);
                 for (ULONG j = 0; j < i; j++) {
@@ -1750,6 +1755,7 @@ static NTSTATUS APIENTRY TgBuildPagingBuffer(const HANDLE hAdapter, DXGKARG_BUIL
             u->pPageTableEntries != NULL) {
             volatile ULONGLONG *pt = (volatile ULONGLONG *)u->PageTableAddress.CpuVirtual;
             A740_ALLOCATION *vidMmAl = NULL;
+            BOOLEAN vidMmAlAddedRef = FALSE;
             if (u->PageTableLevel == 0u && u->hAllocation != NULL) {
                 A740_ALLOCATION *cand = (A740_ALLOCATION *)u->hAllocation;
                 if (cand->Desc.kind == TOPAZGPU_ALLOC_VIDMM_BO && cand->Bo != NULL && cand->Bo->VidMmBacked) {
@@ -1765,8 +1771,19 @@ static NTSTATUS APIENTRY TgBuildPagingBuffer(const HANDLE hAdapter, DXGKARG_BUIL
                     if (cand->VidMmGpuVa != 0ULL &&
                         u->FirstPteVirtualAddress >= cand->VidMmGpuVa &&
                         u->FirstPteVirtualAddress < cand->VidMmGpuVa + (ULONGLONG)cand->Size) {
-                        vidMmAl = cand;
-                        break;
+                        LONG prevRefs = InterlockedCompareExchange(&cand->Refs, 0, 0);
+                        while (prevRefs > 0) {
+                            LONG cur = InterlockedCompareExchange(&cand->Refs, prevRefs + 1, prevRefs);
+                            if (cur == prevRefs) {
+                                vidMmAl = cand;
+                                vidMmAlAddedRef = TRUE;
+                                break;
+                            }
+                            prevRefs = cur;
+                        }
+                        if (vidMmAl != NULL) {
+                            break;
+                        }
                     }
                 }
                 KeReleaseSpinLock(&proc->VmLock, oldIrql);
@@ -1776,7 +1793,7 @@ static NTSTATUS APIENTRY TgBuildPagingBuffer(const HANDLE hAdapter, DXGKARG_BUIL
                     break;
                 }
                 const DXGK_PTE *pte = &u->pPageTableEntries[u->Flags.Repeat ? 0u : idx];
-                ULONGLONG pfn = pte->PageAddress + (u->Flags.Repeat ? (ULONGLONG)idx : 0ULL);
+                ULONGLONG pfn = pte->PageAddress;
                 ULONGLONG pa = pfn << PAGE_SHIFT;
                 ULONGLONG desc = A740BuildArm64Pte(pa, u->PageTableLevel,
                                                   (int)pte->Valid, (int)pte->Zero,
@@ -1832,7 +1849,7 @@ static NTSTATUS APIENTRY TgBuildPagingBuffer(const HANDLE hAdapter, DXGKARG_BUIL
                                     break;
                                 }
                                 const DXGK_PTE *pte = &u->pPageTableEntries[u->Flags.Repeat ? 0u : idx];
-                                PFN_NUMBER pfn = (PFN_NUMBER)(pte->PageAddress + (u->Flags.Repeat ? (ULONGLONG)idx : 0ULL));
+                                PFN_NUMBER pfn = (PFN_NUMBER)pte->PageAddress;
                                 if (pte->Valid && pfn != 0) {
                                     if ((ULONGLONG)pfn >= (1ULL << 24)) {
                                         pfnOk = FALSE;
@@ -1845,16 +1862,19 @@ static NTSTATUS APIENTRY TgBuildPagingBuffer(const HANDLE hAdapter, DXGKARG_BUIL
                                 }
                             }
                             if (pfnOk && ptAl->PtMappedPages >= totalPages) {
-                                MsmBoVidMmCommitPages(ptAl->Bo, ptAl->PtMdl);
+                                MsmBoVidMmCommitPages(ptAl->Bo, ptAl, ptAl->PtMdl);
                             }
                         }
                     } else if (ptAl->PtMappedPages > 0 || ptAl->Bo->VidMmResident) {
-                        MsmBoVidMmEvictPages(ptAl->Bo);
+                        MsmBoVidMmEvictPages(ptAl->Bo, ptAl, FALSE);
                         if (ptAl->PtMdl != NULL) {
                             RtlZeroMemory(MmGetMdlPfnArray(ptAl->PtMdl), totalPages * sizeof(PFN_NUMBER));
                         }
                         ptAl->PtMappedPages = 0;
                     }
+                }
+                if (vidMmAlAddedRef) {
+                    AllocRelease(vidMmAl);
                 }
             } else if (u->PageTableLevel == 0u && u->hAllocation != NULL) {
                 A740_ALLOCATION *ptAl = (A740_ALLOCATION *)u->hAllocation;
@@ -1886,7 +1906,7 @@ static NTSTATUS APIENTRY TgBuildPagingBuffer(const HANDLE hAdapter, DXGKARG_BUIL
                                     break;
                                 }
                                 const DXGK_PTE *pte = &u->pPageTableEntries[u->Flags.Repeat ? 0u : idx];
-                                PFN_NUMBER pfn = (PFN_NUMBER)(pte->PageAddress + (u->Flags.Repeat ? (ULONGLONG)idx : 0ULL));
+                                PFN_NUMBER pfn = (PFN_NUMBER)pte->PageAddress;
                                 if (pte->Valid && pfn != 0) {
                                     if (pfns[pg] == 0) {
                                         ptAl->PtMappedPages++;
@@ -1931,7 +1951,7 @@ static NTSTATUS APIENTRY TgBuildPagingBuffer(const HANDLE hAdapter, DXGKARG_BUIL
         if (nrAl != NULL && nrAl->Desc.kind == TOPAZGPU_ALLOC_VIDMM_BO &&
             nrAl->Bo != NULL && nrAl->Bo->VidMmBacked &&
             !A->NotifyResidency.Resident) {
-            MsmBoVidMmEvictPages(nrAl->Bo);
+            MsmBoVidMmEvictPages(nrAl->Bo, nrAl, FALSE);
             if (nrAl->PtMdl != NULL) {
                 RtlZeroMemory(MmGetMdlPfnArray(nrAl->PtMdl), (nrAl->Size >> PAGE_SHIFT) * sizeof(PFN_NUMBER));
             }
@@ -1995,6 +2015,19 @@ static NTSTATUS APIENTRY TgDestroyProcess(const HANDLE hAdapter, const HANDLE hK
     A740_PROCESS *p = (A740_PROCESS *)hKmdProcess;
     UNREFERENCED_PARAMETER(hAdapter);
     if (p != NULL) {
+        /* Detach any surviving VidMm allocations from this process list before freeing p
+         * so later AllocRelease() never touches a freed A740_PROCESS::VmLock. */
+        {
+            KIRQL oldIrql;
+            KeAcquireSpinLock(&p->VmLock, &oldIrql);
+            while (!IsListEmpty(&p->VidMmAllocs)) {
+                PLIST_ENTRY e = RemoveHeadList(&p->VidMmAllocs);
+                A740_ALLOCATION *al = CONTAINING_RECORD(e, A740_ALLOCATION, VidMmProcLink);
+                al->OnVidMmProcList = FALSE;
+                InterlockedExchangePointer((PVOID volatile *)&al->VidMmOwnerProcess, NULL);
+            }
+            KeReleaseSpinLock(&p->VmLock, oldIrql);
+        }
         if (p->As != NULL) {
             HwAsRelease(p->As);
             p->As = NULL;
