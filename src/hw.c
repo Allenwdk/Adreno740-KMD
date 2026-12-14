@@ -204,6 +204,10 @@
 #define MEMPTRS_OFF_FENCE_BR       4U  /* (+0x10) */
 #define MEMPTRS_OFF_FENCE_BV       6U  /* (+0x18) */
 #define MEMPTRS_OFF_TTBR0_LO       8U  /* (+0x20) [8]=TTBR0_LO [9]=TTBR0_HI [10]=CTX_SEQNO */
+#define MEMPTRS_OFF_ACTIVE_IB      11U /* BR submission sequence between prologue and epilogue */
+C_ASSERT(MEMPTRS_OFF_ACTIVE_IB < MEMPTRS_RING_DW);
+C_ASSERT(A740_PREEMPT_RECORD_SIZE <= A740_PREEMPT_REC_STRIDE);
+C_ASSERT(A740_PREEMPT_RECORD_SIZE % PAGE_SIZE == 0u);
 #define MEMPTRS_RING(r)            ((r) * MEMPTRS_RING_DW)
 
 /* Hardware globals guarded by g_HwLock (lock order: g_HwLock -> g_DcvsLock -> g_TlbLock) */
@@ -243,7 +247,13 @@ static BOOLEAN g_Cb0SafeFree = TRUE;
 static BOOLEAN g_SplitPagetables = TRUE;
 static volatile LONG g_QueueGeneration;
 static ULONG g_ActiveRings = 1u; /* 4 when split TTBR1 + preempt records active, else 1 */
-static BOOLEAN g_PreemptSelfTestFailed = FALSE;
+/* Changed only while CP and its IRQ source are offline. Preserve a
+ * downgrade through TDR and sleep for the lifetime of this driver. */
+#ifdef ADRENO_TARGET_UKE
+static A740_SWITCH_MODE g_SwitchMode = A740_SWITCH_BIN;
+#else
+static A740_SWITCH_MODE g_SwitchMode = A740_SWITCH_RING;
+#endif
 static BOOLEAN g_DisableHw3D = FALSE;
 
 VOID HwSetDisableHw3D(BOOLEAN Disable) { g_DisableHw3D = Disable; }
@@ -274,6 +284,8 @@ static struct {
     ULONG Src;
     ULONG Dst;
     ULONG RecWptr;
+    ULONG EntryIb;
+    ULONG EntryRemaining;
     BOOLEAN StopRepairTried;
     ULONG IdleRing;
     ULONG IdleWptr;
@@ -2703,6 +2715,8 @@ static BOOLEAN ProgramA740AndStartCpLocked(PUCHAR fwBuf)
     g_Preempt.Src = A740_NO_RING;
     g_Preempt.Dst = A740_NO_RING;
     g_Preempt.RecWptr = 0u;
+    g_Preempt.EntryIb = 0u;
+    g_Preempt.EntryRemaining = 0u;
     g_Preempt.Ring0Queued = 0;
     RtlZeroMemory(&g_Preempt.Ring0Waits, sizeof(g_Preempt.Ring0Waits));
     InterlockedExchange64(&g_PreemptDeadlineQpc, 0);
@@ -2967,9 +2981,9 @@ zap_done:
             StallUs(100u);
         }
         if ((KgslR32(0x0806u) & KGSL_RING_MASK) != r0Wptr) {
-            LogPrint("hw: a7xx_preempt_start timeout rptr=%x want=%x status=%x cpInt=%x prot=%x -> single-ring fallback\n",
+            LogPrint("hw: a7xx_preempt_start timeout rptr=%x want=%x status=%x cpInt=%x prot=%x\n",
                      KgslR32(0x0806u), r0Wptr, KgslR32(0x0210u), KgslR32(0x0823u), KgslR32(0x0824u));
-            g_PreemptSelfTestFailed = TRUE;
+            g_SwitchMode = A740SwitchFallback(g_SwitchMode);
             return FALSE;
         }
         g_RingWptr[0] = r0Wptr;
@@ -2978,8 +2992,8 @@ zap_done:
         g_PreemptRecVa[0]->wptr = r0Wptr;
 
         /* 20ms live hardware preemption self-test (RING[0] -> RING[2] -> RING[1] with real NOP IB1 -> RING[2]):
-         * Verifies ring-level CP_CONTEXT_SWITCH_CNTL + RING[1] protected IB1 execution on this silicon before
-         * handing GPU to Windows; falls back cleanly to single-ring if anything stalls or faults! */
+         * Verifies the selected CP_CONTEXT_SWITCH_CNTL + RING[1] protected IB1 execution on this silicon before
+         * handing GPU to Windows; retry a coarser mode after reset on a failed switch. */
         volatile ULONG *r2va = g_RingVa[2];
         ULONG r2Wptr = 0u;
         ULONGLONG vaBrFence2 = vaMemptrs + (MEMPTRS_RING(2u) + MEMPTRS_OFF_FENCE_BR) * 4ULL;
@@ -3015,7 +3029,7 @@ zap_done:
         KgslW32(REG_A7XX_CP_CONTEXT_SWITCH_PRIV_NON_SECURE_RESTORE_LO, (ULONG)rec2Iova);
         KgslW32(REG_A7XX_CP_CONTEXT_SWITCH_PRIV_NON_SECURE_RESTORE_HI, (ULONG)(rec2Iova >> 32));
         DmbSy();
-        ULONG testCntl = A7XX_CP_CTX_SW_CNTL_LEVEL_RING | A7XX_CP_CTX_SW_CNTL_STOP;
+        ULONG testCntl = A740SwitchControl(g_SwitchMode);
         KgslW32(REG_A7XX_CP_CONTEXT_SWITCH_CNTL, testCntl);
         DmbSy();
 
@@ -3034,12 +3048,12 @@ zap_done:
             StallUs(100u);
         }
         if (!swOk || KgslR32(0x0823u) != 0u || KgslR32(0x0824u) != 0u) {
-            LogPrint("hw: 4-ring HW preemption SELF-TEST(0->2) FAILED (cntl=0x%x int0=0x%x rbbm=0x%x cpInt=0x%x hwFault=0x%x prot=0x%x rptr=0x%x f2=%u) -> single-ring fallback!\n",
+            LogPrint("hw: 4-ring HW preemption SELF-TEST(0->2) FAILED (cntl=0x%x int0=0x%x rbbm=0x%x cpInt=0x%x hwFault=0x%x prot=0x%x rptr=0x%x f2=%u)\n",
                      KgslR32(REG_A7XX_CP_CONTEXT_SWITCH_CNTL), KgslR32(0x0201u), KgslR32(0x0210u),
                      KgslR32(0x0823u), KgslR32(0x0821u), KgslR32(0x0824u), KgslR32(0x0806u),
                      g_MemptrsVa[MEMPTRS_RING(2u) + MEMPTRS_OFF_FENCE_BR]);
             KgslW32(REG_A7XX_CP_CONTEXT_SWITCH_CNTL, 0u);
-            g_PreemptSelfTestFailed = TRUE;
+            g_SwitchMode = A740SwitchFallback(g_SwitchMode);
             return FALSE;
         }
         g_RingWptr[2] = r2Wptr;
@@ -3113,12 +3127,12 @@ zap_done:
             StallUs(100u);
         }
         if (!sw1Ok || KgslR32(0x0823u) != 0u || KgslR32(0x0824u) != 0u) {
-            LogPrint("hw: 4-ring HW preemption SELF-TEST(2->1+IB1) FAILED (cntl=0x%x int0=0x%x rbbm=0x%x cpInt=0x%x prot=0x%x rptr=0x%x want=0x%x f1=%u) -> single-ring fallback!\n",
+            LogPrint("hw: 4-ring HW preemption SELF-TEST(2->1+IB1) FAILED (cntl=0x%x int0=0x%x rbbm=0x%x cpInt=0x%x prot=0x%x rptr=0x%x want=0x%x f1=%u)\n",
                      KgslR32(REG_A7XX_CP_CONTEXT_SWITCH_CNTL), KgslR32(0x0201u), KgslR32(0x0210u),
                      KgslR32(0x0823u), KgslR32(0x0824u), KgslR32(0x0806u), r1Wptr,
                      g_MemptrsVa[MEMPTRS_RING(1u) + MEMPTRS_OFF_FENCE_BR]);
             KgslW32(REG_A7XX_CP_CONTEXT_SWITCH_CNTL, 0u);
-            g_PreemptSelfTestFailed = TRUE;
+            g_SwitchMode = A740SwitchFallback(g_SwitchMode);
             return FALSE;
         }
         g_RingWptr[1] = r1Wptr;
@@ -3159,10 +3173,10 @@ zap_done:
             StallUs(100u);
         }
         if (!swBackOk || KgslR32(0x0823u) != 0u) {
-            LogPrint("hw: 4-ring HW preemption SELF-TEST(1->2) FAILED (cntl=0x%x cpInt=0x%x rptr=0x%x) -> single-ring fallback!\n",
+            LogPrint("hw: 4-ring HW preemption SELF-TEST(1->2) FAILED (cntl=0x%x cpInt=0x%x rptr=0x%x)\n",
                      KgslR32(REG_A7XX_CP_CONTEXT_SWITCH_CNTL), KgslR32(0x0823u), KgslR32(0x0806u));
             KgslW32(REG_A7XX_CP_CONTEXT_SWITCH_CNTL, 0u);
-            g_PreemptSelfTestFailed = TRUE;
+            g_SwitchMode = A740SwitchFallback(g_SwitchMode);
             return FALSE;
         }
         g_RingWptr[2] = r2Wptr;
@@ -3206,10 +3220,10 @@ zap_done:
             StallUs(100u);
         }
         if (!sw0Ok || KgslR32(0x0823u) != 0u) {
-            LogPrint("hw: 4-ring HW preemption SELF-TEST(2->0) FAILED (cntl=0x%x cpInt=0x%x rptr=0x%x) -> single-ring fallback!\n",
+            LogPrint("hw: 4-ring HW preemption SELF-TEST(2->0) FAILED (cntl=0x%x cpInt=0x%x rptr=0x%x)\n",
                      KgslR32(REG_A7XX_CP_CONTEXT_SWITCH_CNTL), KgslR32(0x0823u), KgslR32(0x0806u));
             KgslW32(REG_A7XX_CP_CONTEXT_SWITCH_CNTL, 0u);
-            g_PreemptSelfTestFailed = TRUE;
+            g_SwitchMode = A740SwitchFallback(g_SwitchMode);
             return FALSE;
         }
         g_RingWptr[0] = r0Wptr;
@@ -3221,12 +3235,12 @@ zap_done:
             !Cb0TlbInvalidateAsid(A740_ASID_PREEMPT_TEST)) {
             LogPrint("hw: preemption TTBR0 verification failed (test=%u restore=%u)\n",
                      testReadback == testTtbr0 ? 1u : 0u, restored == initDefTtbr0 ? 1u : 0u);
-            g_PreemptSelfTestFailed = TRUE;
+            g_SwitchMode = A740SwitchFallback(g_SwitchMode);
             return FALSE;
         }
-        LogPrint("hw: 4-ring HW preemption SELF-TEST PASSED (0->2->1+IB1->2->0 in %uus, cntl=0x%x, int0=0x%x, r0=%u r1=%u r2=%u smmuSwAsid=%u)\n",
+        LogPrint("hw: 4-ring HW preemption SELF-TEST PASSED (0->2->1+IB1->2->0 in %uus, cntl=0x%x, int0=0x%x, r0=%u r1=%u r2=%u smmuSwAsid=%u request=0x%x)\n",
                  waitUs, KgslR32(REG_A7XX_CP_CONTEXT_SWITCH_CNTL), KgslR32(0x0201u),
-                 r0Wptr, r1Wptr, r2Wptr, (ULONG)(testReadback >> 48));
+                 r0Wptr, r1Wptr, r2Wptr, (ULONG)(testReadback >> 48), testCntl);
         baseFence = 4u;
     } else {
         /* Single-ring mode: disable ringbuffer protected mode ONCE at boot (mainline a7xx_preempt_start
@@ -3683,7 +3697,7 @@ static BOOLEAN HwOpenRuntimeIrqsSyncCb(PVOID Context);
 static ULONG g_GicGpuSavedPrio = 0x50u;
 #endif
 
-static BOOLEAN HwStartLocked(VOID)
+static BOOLEAN HwStartAttemptLocked(VOID)
 {
     PUCHAR fwBuf = NULL;
     ULONG sqeLen = 0, sqePayload;
@@ -3746,7 +3760,7 @@ static BOOLEAN HwStartLocked(VOID)
     g_PwrupVa     = g_SysPoolVa + (33u * PAGE_SIZE) / 4u;
     g_PostambleVa = g_SysPoolVa + (35u * PAGE_SIZE) / 4u;
 
-    /* Allocate 4 real hardware preemption records (non-contiguous MDLs: 4192 KiB A740 / 2196 KiB A732) */
+    /* The firmware saves per-ring state, including GMEM, in these MDLs. */
     BOOLEAN preemptAllocOk = TRUE;
     for (ULONG r = 0; r < A740_NR_RINGS; r++) {
         PHYSICAL_ADDRESS lo = { 0 }, hi, skip = { 0 };
@@ -3789,7 +3803,7 @@ static BOOLEAN HwStartLocked(VOID)
 
     /* Hardware-verify TTBR1 translation via QTB ECATS; gracefully fall back to legacy TTBR0 if needed */
     if (QtbEcatsVerifyLocked(A740_TTBR1_BASE + A740_OFF_SQE, g_SqePoolPa, &ecatsPa)) {
-        g_ActiveRings = (preemptAllocOk && !g_PreemptSelfTestFailed) ? A740_NR_RINGS : 1u;
+        g_ActiveRings = (preemptAllocOk && g_SwitchMode != A740_SWITCH_SINGLE) ? A740_NR_RINGS : 1u;
         LogPrint("hw: QTB ECATS TTBR1 SPLIT MATCH PA=%llx (TCR=0x%08x, per-process TTBR0 active, hw_rings=%u)\n",
                  g_SqePoolPa, A740_SMMU_TCR_SPLIT_39B, g_ActiveRings);
     } else {
@@ -3832,18 +3846,7 @@ static BOOLEAN HwStartLocked(VOID)
     }
     DmbSy();
 
-    {
-        BOOLEAN wasPreemptDisabled = g_PreemptSelfTestFailed;
-        if (!ProgramA740AndStartCpLocked(fwBuf)) {
-            if (!wasPreemptDisabled && g_PreemptSelfTestFailed) {
-                /* Preemption self-test failed: cleanly reset GMU+CP preserving user AS and retry in single-ring mode */
-                HwStopLockedEx(TRUE);
-                ExFreePoolWithTag(fwBuf, A740_POOL_TAG);
-                return HwStartLocked();
-            }
-            goto fail;
-        }
-    }
+    if (!ProgramA740AndStartCpLocked(fwBuf)) goto fail;
 
     /* The old rings are quiesced. Reset the software stamps before
      * publishing readiness. A submit completing on the new rings must
@@ -3888,6 +3891,20 @@ fail:
     if (!ok) HwStopLockedEx(retained);
     ExFreePoolWithTag(fwBuf, A740_POOL_TAG);
     return ok;
+}
+
+static BOOLEAN HwStartLocked(VOID)
+{
+    /* A failed CP switch test downgrades exactly once per attempt. Never
+     * retry other failures or restart with a live translation context. */
+    for (;;) {
+        A740_SWITCH_MODE attempted = g_SwitchMode;
+        if (HwStartAttemptLocked()) return TRUE;
+        if (attempted == g_SwitchMode || !g_Cb0SafeFree) return FALSE;
+        NT_ASSERT(g_SwitchMode == A740SwitchFallback(attempted));
+        LogPrint("hw: preemption self-test fallback 0x%x -> 0x%x after reset\n",
+                 A740SwitchControl(attempted), A740SwitchControl(g_SwitchMode));
+    }
 }
 
 static DXGKRNL_INTERFACE g_DxgkSync;
@@ -4424,10 +4441,13 @@ static VOID HwSetRingEntryDirql(ULONG Ring, ULONG Rptr)
 {
     g_RingEntryRptr = Rptr & KGSL_RING_MASK;
     g_RingEntryDone = g_MemptrsVa[MEMPTRS_RING(Ring) + MEMPTRS_OFF_FENCE_BR];
+    g_Preempt.EntryIb = g_MemptrsVa[MEMPTRS_RING(Ring) + MEMPTRS_OFF_ACTIVE_IB];
+    g_Preempt.EntryRemaining = g_Preempt.EntryIb ? KgslR32(A740_CP_IB1_REM_SIZE) : 0u;
     /* SYNC|BR (2) + optional SMMU update (33) + pseudo/amble (17)
      * plus one dword to ensure SQE moved past the complete prologue. */
     g_RingEntryDwords = g_RingVa[Ring][(Rptr + 2u) & KGSL_RING_MASK] ==
-                        Pm4Type7(A740_CP_SET_PSEUDO_REG, 12u) ? 20u : 54u;
+                        Pm4Type7(A740_CP_SET_PSEUDO_REG, 12u) ?
+                        A740_PREEMPT_MIN_DW_PLAIN : A740_PREEMPT_MIN_DW_SMMU;
 }
 
 static BOOLEAN HwSafeYieldBoundaryDirql(ULONG Ring, BOOLEAN WaitBriefly)
@@ -4453,7 +4473,8 @@ static ULONG HwPickNextRingDirql(VOID)
         ULONG rptr = (r == g_CurRing)
                      ? (KgslR32(A740_CP_RB_RPTR) & KGSL_RING_MASK)
                      : (g_MemptrsVa[MEMPTRS_RING(r) + MEMPTRS_OFF_RPTR] & KGSL_RING_MASK);
-        BOOLEAN empty = (g_RingWptr[r] == rptr);
+        BOOLEAN empty = (g_RingWptr[r] == rptr &&
+                         !g_MemptrsVa[MEMPTRS_RING(r) + MEMPTRS_OFF_ACTIVE_IB]);
         if (!empty && r == g_CurRing) {
             ULONG done = g_MemptrsVa[MEMPTRS_RING(r) + MEMPTRS_OFF_FENCE_BR];
             empty = ((LONG)(done - g_RingSubmittedFence[r]) >= 0);
@@ -4496,7 +4517,8 @@ static BOOLEAN HwCheckPreemptDirql(ULONG Generation, A740_TRACE_SOURCE Source)
     if (result == A740_SWITCH_COMPLETE) {
         if (dst == 0u && g_Preempt.Ring0Queued)
             A740RingWaitEnd(&g_Preempt.Ring0Waits, &g_Preempt.Ring0Queued,
-                            KeQueryPerformanceCounter(NULL).QuadPart, g_QpcFrequency);
+                            KeQueryPerformanceCounter(NULL).QuadPart, g_QpcFrequency,
+                            g_MemptrsVa[MEMPTRS_RING(g_Preempt.Src) + MEMPTRS_OFF_ACTIVE_IB]);
         HwSetRingEntryDirql(dst, g_PreemptRecVa[dst]->rptr);
         g_CurRing = dst;
         InterlockedExchange64(&g_PreemptDeadlineQpc, 0);
@@ -4556,7 +4578,7 @@ static BOOLEAN HwClearSourceStopDirql(ULONG Src)
 static BOOLEAN HwSetStopAgainDirql(ULONG Src)
 {
     if (!A740CanRearmStop(A740ReadRingSample(HwReadKgslReg, NULL), g_RingIova[Src])) return FALSE;
-    if (HwFencedWriteDirql(A740_SWITCH_CNTL, A7XX_CP_CTX_SW_CNTL_LEVEL_RING | A740_SWITCH_STOP, 2u)) {
+    if (HwFencedWriteDirql(A740_SWITCH_CNTL, A740SwitchControl(g_SwitchMode), 2u)) {
         return TRUE;
     }
     HwFaultPreemptDirql();
@@ -4706,10 +4728,17 @@ static VOID HwPreemptTriggerDirql(VOID)
     ULONG rp = KgslR32(A740_CP_RB_RPTR);
     ULONG wp = KgslR32(A740_CP_RB_WPTR);
     ULONG done = g_MemptrsVa[MEMPTRS_RING(g_CurRing) + MEMPTRS_OFF_FENCE_BR];
-    if ((g_RingEntryDwords != 0u && rp == wp && wp != g_RingWptr[g_CurRing] &&
-         rp == g_RingEntryRptr && done == g_RingEntryDone) ||
-        !A740PreemptCanSwitchCurRing(g_RingEntryDwords != 0u, g_RingEntryRptr, g_RingEntryDone,
-                                   rp, wp, done, g_RingEntryDwords, KGSL_RING_MASK)) {
+    BOOLEAN unpublished = g_RingEntryDwords != 0u && rp == wp && wp != g_RingWptr[g_CurRing] &&
+                          rp == g_RingEntryRptr && done == g_RingEntryDone;
+    int progressed = A740PreemptCanSwitchCurRing(g_RingEntryDwords != 0u, g_RingEntryRptr,
+                                                g_RingEntryDone, rp, wp, done,
+                                                g_RingEntryDwords, KGSL_RING_MASK);
+    if (!progressed && g_Preempt.EntryIb && rp == g_RingEntryRptr) {
+        ULONG live = g_MemptrsVa[MEMPTRS_RING(g_CurRing) + MEMPTRS_OFF_ACTIVE_IB];
+        progressed = A740ResumedIbAdvanced(g_Preempt.EntryIb, g_Preempt.EntryRemaining,
+                                           live, KgslR32(A740_CP_IB1_REM_SIZE));
+    }
+    if (unpublished || !progressed) {
         HwRepairCurWptrDirql();
         HwArmFenceIrqDirql();
         return;
@@ -4764,7 +4793,7 @@ static VOID HwPreemptTriggerDirql(VOID)
         return;
     }
     /* A trigger is an edge. Verify a single write even if the transaction finishes before readback. */
-    KgslW32(REG_A7XX_CP_CONTEXT_SWITCH_CNTL, A7XX_CP_CTX_SW_CNTL_LEVEL_RING | A7XX_CP_CTX_SW_CNTL_STOP);
+    KgslW32(REG_A7XX_CP_CONTEXT_SWITCH_CNTL, A740SwitchControl(g_SwitchMode));
     DsbSy();
     (void)HwCheckPreemptDirql(gen, A740_TRACE_READBACK);
 }
@@ -4797,7 +4826,7 @@ static BOOLEAN HwAnyOtherRingPendingDirql(VOID)
             continue;
         }
         ULONG rptr = memptrs[MEMPTRS_RING(r) + MEMPTRS_OFF_RPTR] & KGSL_RING_MASK;
-        if (g_RingWptr[r] != rptr) {
+        if (g_RingWptr[r] != rptr || memptrs[MEMPTRS_RING(r) + MEMPTRS_OFF_ACTIVE_IB]) {
             return TRUE;
         }
     }
@@ -5710,7 +5739,7 @@ static VOID HwDumpFaultStateLocked(PCSTR Reason, ULONG ErrStatus, const A740_IRQ
     ULONG cpCtxCntl = KgslR32(REG_A7XX_CP_CONTEXT_SWITCH_CNTL);
     ULONG cpCtxLvl = KgslR32(REG_A7XX_CP_CONTEXT_SWITCH_LEVEL_STATUS);
     ULONGLONG ib1Base = ((ULONGLONG)KgslR32(0x0929u) << 32) | KgslR32(0x0928u);
-    ULONG ib1Rem = KgslR32(0x092Au);
+    ULONG ib1Rem = KgslR32(A740_CP_IB1_REM_SIZE);
     ULONGLONG ib2Base = ((ULONGLONG)KgslR32(0x092Cu) << 32) | KgslR32(0x092Bu);
     ULONG ib2Rem = KgslR32(0x092Du);
     /* A740 BV pipe diagnostics (exact offsets from mainline a6xx.xml) */
@@ -5966,6 +5995,12 @@ static BOOLEAN HwRecoverInternal(BOOLEAN PreemptOnly, ULONG TimeoutFence, ULONG 
     }
     InterlockedExchange64(&g_PreemptDeadlineQpc, 0);
     InterlockedExchange(&g_PreemptRecoveryPending, 0);
+    if (g_SwitchMode == A740_SWITCH_BIN && g_ActiveRings > 1u) {
+        /* Recovery discards all suspended records. Never reinterpret a live
+         * bin record as a ring-level save or loop on a failing bin restore. */
+        g_SwitchMode = A740SwitchFallback(g_SwitchMode);
+        LogPrint("hw: GPU recovery reverting to ring-level preemption\n");
+    }
     /* Keep the GX vote through the dump. The following reset drops it. */
     HwStopLockedEx(TRUE);
     ok = InterlockedCompareExchange(&g_HwStopping, 0, 0) == 0 &&
@@ -6076,7 +6111,7 @@ static BOOLEAN HwSampleGpuProgress(A740_GPU_PROGRESS *Progress)
         Progress->Done = HwCompletedFence();
         Progress->Rptr = KgslR32(0x0806u);
         Progress->Ib1Base = ((ULONGLONG)KgslR32(0x0929u) << 32) | KgslR32(0x0928u);
-        Progress->Ib1Rem = KgslR32(0x092Au);
+        Progress->Ib1Rem = KgslR32(A740_CP_IB1_REM_SIZE);
         Progress->BusyCycles = HwReadGpuBusyCycles();
         Progress->RbbmStatus = KgslR32(0x0210u);
         Progress->RbbmInt = KgslR32(0x0201u);
@@ -7193,7 +7228,10 @@ retry_context:
         pseudoDw = A740EmitSetPseudoReg(pseudoPkt, 24u, recIova, postIova, g_PostambleLen);
     }
 
-    need = 64u + smmuDw + pseudoDw + 4u * emitCount;
+    ULONGLONG ibMarker = 0;
+    if (g_ActiveRings > 1u && g_SwitchMode == A740_SWITCH_BIN)
+        ibMarker = vaMemptrs + (MEMPTRS_RING(ring) + MEMPTRS_OFF_ACTIVE_IB) * 4ULL;
+    need = 64u + smmuDw + pseudoDw + 4u * emitCount + (ibMarker ? 2u * A740_IB_MARKER_DWORDS : 0u);
     if (need >= KGSL_RING_DWORDS) {
         status = STATUS_INVALID_PARAMETER;
         goto submit_failed;
@@ -7224,6 +7262,10 @@ retry_context:
             RW(pseudoPkt[k]);
         }
     }
+    if (ibMarker) {
+        A740WriteIbMarker((volatile uint32_t *)rva, KGSL_RING_MASK, wptr + n, ibMarker, seq);
+        n += A740_IB_MARKER_DWORDS;
+    }
     /* Sync BR+BV before entering user IB1 so BV never races BR's CACHE_INVALIDATE/WFI/pseudoReg! */
     RW(Pm4Type7(0x17u, 1u)); RW(A740_CP_THREAD_SYNC | A740_CP_THREAD_BOTH);
     if (g_IfpcEnabled) {
@@ -7249,6 +7291,10 @@ retry_context:
         RW(Pm4Type7(0x65u, 1u)); RW(0x0000000Eu); /* IB1LIST end */
     }
     RW(Pm4Type7(0x17u, 1u)); RW(A740_CP_THREAD_BR);
+    if (ibMarker) {
+        A740WriteIbMarker((volatile uint32_t *)rva, KGSL_RING_MASK, wptr + n, ibMarker, 0u);
+        n += A740_IB_MARKER_DWORDS;
+    }
     RW(Pm4Type4(0x0885u, 1u)); RW(seq);
     RW(Pm4Type7(0x46u, 1u)); RW(24u);         /* CCU_INVALIDATE_DEPTH */
     RW(Pm4Type7(0x46u, 1u)); RW(25u);         /* CCU_INVALIDATE_COLOR */
@@ -7273,6 +7319,7 @@ retry_context:
     }
 #undef RW
 
+    NT_ASSERT(n <= need);
     fc.NewWptr = (wptr + n) & KGSL_RING_MASK;
     DsbSy();
     status = HwSynchronizeRuntime(HwSubmitFlushSyncCb, &fc);
@@ -7307,10 +7354,10 @@ retry_context:
 
     if (fc.Ring0Waits.count && g_QpcFrequency > 0) {
         const A740_RING_WAITS *w = &fc.Ring0Waits;
-        LogPrint("hw: ring0-wait-us n=%u mean=%llu max=%llu missed120=%u missed60=%u missed30=%u\n",
+        LogPrint("hw: ring0-wait-us n=%u mean=%llu max=%llu missed120=%u missed60=%u missed30=%u inFlight=%u\n",
                  w->count, w->total * 1000000ULL / (ULONGLONG)g_QpcFrequency / w->count,
                  w->peak * 1000000ULL / (ULONGLONG)g_QpcFrequency,
-                 w->over8ms, w->over16ms, w->over33ms);
+                 w->over8ms, w->over16ms, w->over33ms, w->inFlight);
     }
     if (fc.IrqStall) {
         LogPrint("hw: pending SPI 300 seq=%u status=%x mask=%x gic=%u/%u/%u samples=%u\n",
