@@ -351,6 +351,9 @@ static volatile LONG            g_MpoScanWaiters = 0;
 static volatile LONG            g_MpoScanWaitSkipped = 0;
 static volatile LONG            g_MpoScanWaitTimeouts = 0;
 static volatile LONG            g_MpoBusyFlushWaits = 0;
+static volatile LONG            g_MpoFlushConflictWaits = 0;
+static volatile LONG            g_MpoLateLineWaits = 0;
+static volatile LONG            g_MpoLatchFallbackHits = 0;
 static KEVENT                   g_MpoScanReleaseEvt;
 static BOOLEAN                  g_MpoScanReleaseEvtInit = FALSE;
 static PEX_TIMER                g_MpoScanWaitTimer = NULL;
@@ -704,33 +707,34 @@ static VOID DispCpuStageFree(VOID)
 
 static BOOLEAN DispCpuStageEnsure(SIZE_T Bytes)
 {
-    if (Bytes == 0u || !DispMdssSmmuStage1Active() || KeGetCurrentIrql() != PASSIVE_LEVEL) {
+    SIZE_T alignedBytes = ROUND_TO_PAGES(Bytes);
+    if (alignedBytes == 0u || !DispMdssSmmuStage1Active() || KeGetCurrentIrql() != PASSIVE_LEVEL) {
         return FALSE;
     }
-    if (g_CpuStageMdl != NULL && g_CpuStageVa != NULL && g_CpuStageIova != 0u && g_CpuStageBytes >= Bytes) {
+    if (g_CpuStageMdl != NULL && g_CpuStageVa != NULL && g_CpuStageIova != 0u && g_CpuStageBytes >= alignedBytes) {
         return TRUE;
     }
     DispCpuStageFree();
-    PMDL mdl = TgAllocScatteredWcMdl(Bytes);
+    PMDL mdl = TgAllocScatteredWcMdl(alignedBytes);
     if (mdl == NULL) {
         return FALSE;
     }
     PVOID va = MmMapLockedPagesSpecifyCache(mdl, KernelMode, MmWriteCombined, NULL, FALSE,
                                             NormalPagePriority | MdlMappingNoExecute);
-    ULONG iova = (va != NULL) ? DispMdssMapMdl(mdl, Bytes, FALSE) : 0u;
+    ULONG iova = (va != NULL) ? DispMdssMapMdl(mdl, alignedBytes, FALSE) : 0u;
     if (va == NULL || iova == 0u) {
         if (iova != 0u) DispMdssUnmapIova(iova);
         TgFreePhysicalMdl(mdl, va);
         return FALSE;
     }
-    RtlZeroMemory(va, Bytes);
+    RtlZeroMemory(va, alignedBytes);
     KeMemoryBarrier();
     g_CpuStageMdl = mdl;
     g_CpuStageVa = va;
     g_CpuStageIova = iova;
-    g_CpuStageBytes = Bytes;
+    g_CpuStageBytes = alignedBytes;
     LogPrint("disp: tear-free CPU staging buffer mapped (%llu KB -> MDSS IOVA=0x%x)\n",
-             (ULONGLONG)Bytes / 1024ULL, iova);
+             (ULONGLONG)alignedBytes / 1024ULL, iova);
     return TRUE;
 }
 
@@ -2051,6 +2055,9 @@ static BOOLEAN VsyncNotifyRoutine(PVOID Ctx)
             if (InterlockedCompareExchange(&st->NeedsHwCheck, 0, 0) != 0 && hwCanCheck) {
                 ULONG flipFrame = (ULONG)InterlockedCompareExchange(&st->FlushFrameCount, 0, 0);
                 ULONG fMask = (ULONG)InterlockedCompareExchange(&st->FlushMask, 0, 0);
+                if (ticks >= 4) {
+                    InterlockedIncrement(&g_MpoLatchFallbackHits);
+                }
                 latched = a740_dpu_is_flip_latched(hwCtlFlush, fMask ? fMask : g_ActiveFlushMask,
                                                    hwCurFrame, flipFrame, ticks) ? TRUE : FALSE;
             }
@@ -2791,6 +2798,9 @@ NTSTATUS DispStart(PDXGKRNL_INTERFACE Dxgk)
     InterlockedExchange(&g_MpoScanWaitSkipped, 0);
     InterlockedExchange(&g_MpoScanWaitTimeouts, 0);
     InterlockedExchange(&g_MpoBusyFlushWaits, 0);
+    InterlockedExchange(&g_MpoFlushConflictWaits, 0);
+    InterlockedExchange(&g_MpoLateLineWaits, 0);
+    InterlockedExchange(&g_MpoLatchFallbackHits, 0);
     for (ULONG l = 0u; l < DPU9_MPO_MAX_PLANES; l++) {
         InterlockedExchangePointer((PVOID volatile *)&g_MpoActiveScanBo[l], NULL);
         InterlockedExchangePointer((PVOID volatile *)&g_MpoPendingScanBo[l], NULL);
@@ -8393,14 +8403,17 @@ static VOID DispMpoCommitPlanLocked(
         }
         ULONG udrCnt = DispReadTop0UdrStatus();
         ULONG scEn = (Plan->pipe_count > 0u && Plan->pipes[0].scaler_en) ? 1u : 0u;
-        LogPrint("disp: MPO3 HW commit #%u stages=%u pipes=%u sc=%u iflip=%u(tot=%u) reconfig=%u multiTot=%u fetch=0x%x flush=0x%x top0Udr=0x%x sw=%ld(sk=%ld to=%ld) bf=%ld\n",
+        LogPrint("disp: MPO3 HW commit #%u stages=%u pipes=%u sc=%u iflip=%u(tot=%u) reconfig=%u multiTot=%u fetch=0x%x flush=0x%x top0Udr=0x%x sw=%ld(sk=%ld to=%ld) bf=%ld(fc=%ld ll=%ld lf=%ld)\n",
                  g_MpoHwCommitCount, Plan->stage_count, Plan->pipe_count, scEn,
                  cRes.fast_iflip, g_MpoFastIflipCount, cRes.full_reconfig,
                  g_MpoMultiPlaneCommitCount, Plan->fetch_pipe_active, cRes.flush_written,
                  udrCnt, InterlockedCompareExchange(&g_MpoScanWaitHits, 0, 0),
                  InterlockedCompareExchange(&g_MpoScanWaitSkipped, 0, 0),
                  InterlockedCompareExchange(&g_MpoScanWaitTimeouts, 0, 0),
-                 InterlockedCompareExchange(&g_MpoBusyFlushWaits, 0, 0));
+                 InterlockedCompareExchange(&g_MpoBusyFlushWaits, 0, 0),
+                 InterlockedCompareExchange(&g_MpoFlushConflictWaits, 0, 0),
+                 InterlockedCompareExchange(&g_MpoLateLineWaits, 0, 0),
+                 InterlockedCompareExchange(&g_MpoLatchFallbackHits, 0, 0));
     }
 }
 
@@ -8803,6 +8816,11 @@ static BOOLEAN DispCommitMpoSnapshotPassive(ULONG *OutWaitFence)
             }
             if (waitIter == 0u) {
                 InterlockedIncrement(&g_MpoBusyFlushWaits);
+                if ((curFlush & needMask) != 0u) {
+                    InterlockedIncrement(&g_MpoFlushConflictWaits);
+                } else {
+                    InterlockedIncrement(&g_MpoLateLineWaits);
+                }
             }
             InterlockedExchange(&g_DirectFlipBusy, 0);
             if (!g_DispStarted || InterlockedCompareExchange(&g_DisplayBlank, 0, 0) != 0) {
