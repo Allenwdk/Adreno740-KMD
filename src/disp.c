@@ -327,7 +327,6 @@ static volatile LONG            g_MpoActive = 0;
 
 #ifndef ADRENO_TARGET_UKE
 static ULONG g_IntfBootHtotal = 752u;
-static ULONG g_IntfBootVtotal = 2198u;
 #endif
 
 static BOOLEAN DispHwSetRefreshHz(UINT Hz);
@@ -3230,7 +3229,6 @@ NTSTATUS DispStart(PDXGKRNL_INTERFACE Dxgk, BOOLEAN DpuLine)
                     g_IntfVtotal = vtotal;
 #ifndef ADRENO_TARGET_UKE
                     g_IntfBootHtotal = htotal;
-                    g_IntfBootVtotal = vtotal;
 #endif
                     g_IntfTimingValid = TRUE;
                     LogPrint("disp: DPU9 INTF1 LIVE en=%u htotal=%u vtotal=%u line=%u frame=%u (PLL active)\n",
@@ -3399,7 +3397,7 @@ NTSTATUS DispStart(PDXGKRNL_INTERFACE Dxgk, BOOLEAN DpuLine)
         g_HwPanelHz = 120u;
     }
 #else
-    /* Use live g_IntfVtotal (not stale g_IntfBootVtotal) because DispStart() above already
+    /* Use the live vertical total because DispStart() above already
      * switched a 60 Hz boot panel to 120 Hz; leaving g_HwPanelHz=60 caused DispCommitVidPn(60)
      * to skip DispHwSetRefreshHz(60), desyncing 60 Hz software VSync against 120 Hz hardware! */
     if (g_IntfTimingValid && g_IntfBootHtotal >= 600u && g_IntfBootHtotal <= 660u && g_IntfVtotal < 4250u) {
