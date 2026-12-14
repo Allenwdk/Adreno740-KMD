@@ -12,7 +12,14 @@
  * An older UMD lacking NO_SHARE must receive a normal KMD allocation. */
 static __inline int MsmCanUseVidMm(__u32 flags)
 {
-    return (flags & (MSM_BO_NO_SHARE | MSM_BO_SCANOUT)) == MSM_BO_NO_SHARE;
+    return (flags & (MSM_BO_NO_SHARE | MSM_BO_SCANOUT | TOPAZGPU_GEM_F_EXTERNAL_WC)) == MSM_BO_NO_SHARE;
+}
+
+/* A dedicated external buffer must have stable, shareable WC pages. Never
+ * route it through the display heuristics or VidMm's pageable backing. */
+static __inline int MsmValidExternalWc(__u32 flags)
+{
+    return (flags & ~MSM_BO_GPU_READONLY) == (MSM_BO_WC | TOPAZGPU_GEM_F_EXTERNAL_WC);
 }
 
 /* Protected GPU memory headroom tiers so heavy 3D apps can never starve dwm.exe ringbuffers:

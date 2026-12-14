@@ -1378,7 +1378,7 @@ SIZE_T MsmShrinkPurge(SIZE_T TargetBytes)
                 !cand->VidMmBacked &&
                 cand->Mdl != NULL &&
                 cand->Refs == 1 &&
-                cand->SubmitPins == 0u &&
+                cand->SubmitPins == 0u && cand->DmaBufPins == 0u &&
                 IsListEmpty(&cand->Maps)) {
                 if (BoFencesIdleLocked(cand)) {
                     victim = cand;
@@ -1492,7 +1492,7 @@ static BOOLEAN BoCanEvictLocked(A740_BO *Bo, ULONGLONG Now100ns, ULONGLONG MinId
     if ((Bo->Flags & MSM_BO_SCANOUT) != 0u || Bo->MdssIova != 0u) return FALSE;
     if (InterlockedCompareExchange(&Bo->DisplaySeen, 0, 0) != 0) return FALSE;
     if (InterlockedCompareExchange(&Bo->UntrackedAccess, 0, 0) != 0) return FALSE;
-    if (Bo->Refs != 1 || Bo->SubmitPins != 0u) return FALSE;
+    if (Bo->Refs != 1 || Bo->SubmitPins != 0u || Bo->DmaBufPins != 0u) return FALSE;
     if (!IsListEmpty(&Bo->Maps)) return FALSE;
     if (Bo->Size < (256ULL * 1024ULL) || Bo->Size > (64ULL * 1024ULL * 1024ULL)) return FALSE;
     if (MinIdle100ns > 0ULL && Now100ns >= Bo->LastUsed100ns &&
@@ -1615,11 +1615,11 @@ static NTSTATUS BoEnsureResidentLocked(A740_BO *Bo)
     ULONG boHandle = Bo->Handle;
     KeReleaseMutex(&g_BoLock, FALSE);
 
-    PMDL newMdl = TgAllocPhysicalMdl(sz);
+    PMDL newMdl = TgAllocPhysicalMdl(sz, MmCached);
     if (newMdl == NULL) {
         SIZE_T target = (sz * 2 > (64ULL * 1024ULL * 1024ULL)) ? (sz * 2) : (64ULL * 1024ULL * 1024ULL);
         if (MsmShrinkPurge(target) > 0) {
-            newMdl = TgAllocPhysicalMdl(sz);
+            newMdl = TgAllocPhysicalMdl(sz, MmCached);
         }
     }
 
@@ -2209,7 +2209,9 @@ static NTSTATUS GemNew(struct drm_msm_gem_new *A, PVOID Owner)
     ULONGLONG procLiveBytes = 0ULL;
     BOOLEAN reserved = FALSE;
 
-    if (A->size == 0 || A->size > 0x20000000ULL) {
+    BOOLEAN externalWc = (A->flags & TOPAZGPU_GEM_F_EXTERNAL_WC) != 0u;
+    if (A->size == 0 || A->size > 0x20000000ULL ||
+        (externalWc && !MsmValidExternalWc(A->flags))) {
         return STATUS_INVALID_PARAMETER;
     }
     alignedSize = ROUND_TO_PAGES((SIZE_T)A->size);
@@ -2345,7 +2347,7 @@ static NTSTATUS GemNew(struct drm_msm_gem_new *A, PVOID Owner)
     BOOLEAN scatteredWc = FALSE;
     BOOLEAN wantWc = ((A->flags & MSM_BO_SCANOUT) != 0u) ||
                      DispNeedsWcScanout(alignedSize, scanoutHint, seenHint, isCritical);
-    if (wantWc) {
+    if (wantWc && !externalWc) {
         if (DispMdssSmmuStage1Active()) {
             /* MDSS SMMU Stage-1 active: allocate scattered 4KB MmWriteCombined pages anywhere in
              * 8..16 GB RAM for ALL displayable/MPO planes (DWM 3048x2032, Edge 3048x1936, video
@@ -2381,7 +2383,11 @@ static NTSTATUS GemNew(struct drm_msm_gem_new *A, PVOID Owner)
         }
     }
     if (mdl == NULL) {
-        mdl = TgAllocPhysicalMdl(alignedSize);
+        /* Iris writes these pages through a non-coherent SMMU. Match the
+         * GPU PTE and CPU cache type even on the allocation retry. */
+        MEMORY_CACHING_TYPE cacheType = externalWc ? MmWriteCombined : MmCached;
+        scatteredWc = externalWc;
+        mdl = TgAllocPhysicalMdl(alignedSize, cacheType);
         if (mdl == NULL) {
             /* OS memory pressure: purge idle DONTNEED BOs + evict idle WILLNEED BOs and retry once! */
             SIZE_T target = (alignedSize * 4 > (128ULL * 1024ULL * 1024ULL))
@@ -2389,7 +2395,7 @@ static NTSTATUS GemNew(struct drm_msm_gem_new *A, PVOID Owner)
             SIZE_T freed = MsmShrinkPurge(target);
             if (freed < target) freed += MsmShrinkEvict(target - freed, 10000000ULL);
             if (freed > 0) {
-                mdl = TgAllocPhysicalMdl(alignedSize);
+                mdl = TgAllocPhysicalMdl(alignedSize, cacheType);
             }
         }
     }
@@ -4993,34 +4999,32 @@ static VOID MsmDmaBufCallback(PVOID CallbackContext, PVOID Argument1, PVOID Argu
 
         KeWaitForSingleObject(&g_BoLock, Executive, KernelMode, FALSE, NULL);
         A740_BO *bo = BoGet(req->GemHandle);
-        if (bo == NULL || !NT_SUCCESS(BoEnsureResidentLocked(bo)) || bo->Mdl == NULL || bo->Size == 0) {
+        NTSTATUS status = STATUS_NOT_FOUND;
+        if (bo != NULL) {
+            /* A VidMm shell borrows its MDL from dxgmms2. A GEM reference
+             * alone cannot pin that mapping across a paging transition. */
+            status = bo->VidMmBacked ? STATUS_NOT_SUPPORTED : BoEnsureResidentLocked(bo);
+            if (NT_SUCCESS(status) && req->OwnerProcess != NULL &&
+                !OwnProcessStillHoldsLocked((PEPROCESS)req->OwnerProcess, bo)) {
+                status = STATUS_ACCESS_DENIED;
+            }
+        }
+        if (!NT_SUCCESS(status)) {
             KeReleaseMutex(&g_BoLock, FALSE);
-            req->OutStatus = (int)STATUS_NOT_FOUND;
+            req->OutStatus = status;
             return;
         }
-        /* Strict process isolation: verify calling process owns this GEM handle */
-        if (req->OwnerProcess != NULL) {
-            BOOLEAN owned = FALSE;
-            for (PLIST_ENTRY oe = bo->Owners.Flink; oe != &bo->Owners; oe = oe->Flink) {
-                BO_OWN *own = CONTAINING_RECORD(oe, BO_OWN, BoLink);
-                if (own->Process == (PEPROCESS)req->OwnerProcess) {
-                    owned = TRUE;
-                    break;
-                }
-            }
-            if (!owned) {
-                KeReleaseMutex(&g_BoLock, FALSE);
-                req->OutStatus = (int)STATUS_ACCESS_DENIED;
-                return;
-            }
-        }
+        NT_ASSERT(bo != NULL && bo->Mdl != NULL && bo->Size != 0);
         /* Pin against shrinker purge & lifetime free while external engine holds SMMU mapping */
         BoRemoveFromPurgeLruLocked(bo);
         bo->Madv = MSM_MADV_WILLNEED;
         bo->Refs++;
+        bo->DmaBufPins++;
         req->OutMdl    = bo->Mdl;
         req->OutSize   = (unsigned long long)bo->Size;
-        req->OutFlags  = bo->Flags;
+        /* The original GEM hint can differ from the actual backing, e.g.
+         * cached Clone images. Export exactly the attribute used by the GPU. */
+        req->OutFlags  = BoIsWc(bo) ? A740_DMABUF_FLAG_WC : A740_DMABUF_FLAG_CACHED;
         req->Cookie    = bo;
         req->OutStatus = (int)STATUS_SUCCESS;
         KeReleaseMutex(&g_BoLock, FALSE);
@@ -5030,15 +5034,15 @@ static VOID MsmDmaBufCallback(PVOID CallbackContext, PVOID Argument1, PVOID Argu
     if (req->Op == A740_DMABUF_OP_UNPIN) {
         KeWaitForSingleObject(&g_BoLock, Executive, KernelMode, FALSE, NULL);
         A740_BO *bo = BoGet(req->GemHandle);
-        if (bo == NULL || (req->Cookie != NULL && (PVOID)bo != req->Cookie)) {
+        if (bo == NULL || (PVOID)bo != req->Cookie || bo->DmaBufPins == 0u) {
             KeReleaseMutex(&g_BoLock, FALSE);
             req->OutStatus = (int)STATUS_NOT_FOUND;
             return;
         }
-        if (bo->Refs > 0) {
-            if (--bo->Refs == 0) {
-                BoFreeLockedEx(bo, FALSE, TRUE);
-            }
+        NT_ASSERT(bo->Refs > 0);
+        bo->DmaBufPins--;
+        if (--bo->Refs == 0) {
+            BoFreeLockedEx(bo, FALSE, TRUE);
         }
         KeReleaseMutex(&g_BoLock, FALSE);
         req->OutStatus = (int)STATUS_SUCCESS;

@@ -125,6 +125,7 @@ typedef struct _A740_BO {
     LIST_ENTRY SharedLink;
     ULONG      Handle;
     LONG       Refs;
+    ULONG      DmaBufPins; /* External SMMU mappings, protected by g_BoLock */
     SIZE_T     Size;
     ULONG      Flags;
     ULONG      Madv;       /* MSM_MADV_WILLNEED / MSM_MADV_DONTNEED / __MSM_MADV_PURGED */
@@ -405,7 +406,7 @@ static __inline BOOLEAN BoIsWc(const A740_BO *Bo)
     return (BOOLEAN)(Bo != NULL && (Bo->Contiguous || Bo->ScatteredWc));
 }
 
-PMDL      TgAllocPhysicalMdl(SIZE_T Size);
+PMDL      TgAllocPhysicalMdl(SIZE_T Size, MEMORY_CACHING_TYPE CacheType);
 PMDL      TgAllocScatteredWcMdl(SIZE_T Size);
 VOID      TgFreePhysicalMdl(PMDL Mdl, PVOID KernelVa);
 VOID      TgContigPoolCleanup(VOID);

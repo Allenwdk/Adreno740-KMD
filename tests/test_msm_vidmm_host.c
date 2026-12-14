@@ -57,6 +57,15 @@ int main(void)
 {
     test_out_of_order_retirement();
     test_leaf_updates();
+    const unsigned external = TOPAZGPU_GEM_F_EXTERNAL_WC | MSM_BO_WC;
+    assert(MsmValidExternalWc(external));
+    assert(MsmValidExternalWc(external | MSM_BO_GPU_READONLY));
+    assert(!MsmValidExternalWc(TOPAZGPU_GEM_F_EXTERNAL_WC));
+    assert(!MsmValidExternalWc(external | MSM_BO_CACHED));
+    assert(!MsmValidExternalWc(external | MSM_BO_NO_SHARE));
+    assert(!MsmValidExternalWc(external | MSM_BO_SCANOUT));
+    assert(!MsmValidExternalWc(external | TOPAZGPU_GEM_F_VIDMM_SHELL));
+    assert(!MsmCanUseVidMm(external | MSM_BO_NO_SHARE));
     const unsigned modes[] = {MSM_BO_WC, MSM_BO_CACHED, MSM_BO_CACHED_COHERENT};
     for (size_t i = 0; i < sizeof(modes) / sizeof(modes[0]); ++i) {
         unsigned f = modes[i] | MSM_BO_GPU_READONLY;

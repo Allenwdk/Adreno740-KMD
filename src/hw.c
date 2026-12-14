@@ -7509,7 +7509,7 @@ NTSTATUS  MmuMap(ULONGLONG Va, PMDL Mdl, SIZE_T Size, BOOLEAN ReadOnly)
 VOID MmuUnmap(ULONGLONG Va, SIZE_T Size)        { HwAsUnmap(g_DefaultAs, Va, Size); }
 
 /* Lock-free physical page allocators (called OUTSIDE g_BoLock and g_HwLock for fine-grained locking!) */
-PMDL TgAllocPhysicalMdl(SIZE_T Size)
+PMDL TgAllocPhysicalMdl(SIZE_T Size, MEMORY_CACHING_TYPE CacheType)
 {
     PHYSICAL_ADDRESS lo, hi, skip;
     PMDL mdl;
@@ -7523,7 +7523,7 @@ PMDL TgAllocPhysicalMdl(SIZE_T Size)
     lo.QuadPart = 0;
     hi.QuadPart = A740_SMMU_PA_LIMIT;
     skip.QuadPart = 0;
-    mdl = MmAllocatePagesForMdlEx(lo, hi, skip, Size, MmCached, MM_ALLOCATE_FULLY_REQUIRED);
+    mdl = MmAllocatePagesForMdlEx(lo, hi, skip, Size, CacheType, MM_ALLOCATE_FULLY_REQUIRED);
     if (mdl == NULL) return NULL;
 
     pfns = MmGetMdlPfnArray(mdl);
@@ -7539,30 +7539,10 @@ PMDL TgAllocPhysicalMdl(SIZE_T Size)
 
 PMDL TgAllocScatteredWcMdl(SIZE_T Size)
 {
-    PHYSICAL_ADDRESS lo, hi, skip;
-    PMDL mdl;
-    PPFN_NUMBER pfns;
-    SIZE_T pages = Size / PAGE_SIZE;
-
     if (Size == 0 || (Size & (PAGE_SIZE - 1u)) != 0 || Size > (64ULL * 1024ULL * 1024ULL)) {
         return NULL;
     }
-    /* Allocate scattered 4KB MmWriteCombined pages anywhere in 36-bit RAM with LowAddress == 0
-     * so ntoskrnl uses the fast page-list path (ZERO <4 GiB contiguous requirement under MDSS Stage-1). */
-    lo.QuadPart = 0;
-    hi.QuadPart = A740_SMMU_PA_LIMIT;
-    skip.QuadPart = 0;
-    mdl = MmAllocatePagesForMdlEx(lo, hi, skip, Size, MmWriteCombined, MM_ALLOCATE_FULLY_REQUIRED);
-    if (mdl == NULL) return NULL;
-    pfns = MmGetMdlPfnArray(mdl);
-    for (SIZE_T i = 0; i < pages; i++) {
-        if ((ULONGLONG)pfns[i] >= (1ULL << 24)) {
-            MmFreePagesFromMdl(mdl);
-            ExFreePool(mdl);
-            return NULL;
-        }
-    }
-    return mdl;
+    return TgAllocPhysicalMdl(Size, MmWriteCombined);
 }
 
 VOID TgFreePhysicalMdl(PMDL Mdl, PVOID KernelVa)
@@ -7620,7 +7600,7 @@ VOID TgFreeContiguousMdl(PMDL Mdl, PVOID KernelVa, SIZE_T Size)
 
 PMDL TgAllocPages(SIZE_T Size, ULONG Flags, PULONGLONG Iova, PVOID *KernelVa)
 {
-    PMDL mdl = TgAllocPhysicalMdl(Size);
+    PMDL mdl = TgAllocPhysicalMdl(Size, MmCached);
     ULONGLONG va;
     if (mdl == NULL) return NULL;
     va = HwAsVaAlloc(g_DefaultAs, Size);

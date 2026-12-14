@@ -114,6 +114,7 @@ struct topazgpu_escape {
 #define TOPAZGPU_ALLOC_F_PRESENT     0x4
 #define TOPAZGPU_ALLOC_F_VIDMM_BO    0x8
 #define TOPAZGPU_GEM_F_VIDMM_SHELL   0x40000000u
+#define TOPAZGPU_GEM_F_EXTERNAL_WC   0x20000000u /* Dedicated, noncoherent DMA buffer */
 /* Primary display-mode rotation (D3DDDI_ROTATION 1..4) carried in unused flags bits [10:8]
  * and DXGI_DDI_PRIMARY_NONPREROTATED in bit 11, preserving the 64-byte topazgpu_alloc ABI. */
 #define TOPAZGPU_ALLOC_ROT_SHIFT     8u

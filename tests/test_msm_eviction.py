@@ -38,7 +38,7 @@ typedef struct { LIST_ENTRY Link; A740_AS *As; ULONGLONG Iova; } A740_BO_VMA;
 typedef struct {
     int PinsIdle, EvictIdle, EvictBusy, EvictAbort, Evicted;
     int VidMmBacked, Contiguous, ScatteredWc, IsCompositorBo, HasVmBind;
-    ULONG Flags, MdssIova, DisplaySeen, UntrackedAccess, Refs, SubmitPins, Madv;
+    ULONG Flags, MdssIova, DisplaySeen, UntrackedAccess, Refs, SubmitPins, DmaBufPins, Madv;
     ULONGLONG LastUsed100ns, Size;
     void *Mdl, *KernelVa;
     LIST_ENTRY Vmas, Maps;
@@ -134,6 +134,9 @@ int main(void)
     setup(COMPLETE);
     assert(BoCanEvictLocked(&bo, 31, 30));
     assert(!BoCanEvictLocked(&bo, 30, 30));
+    bo.DmaBufPins = 1;
+    assert(!BoCanEvictLocked(&bo, 31, 30));
+    bo.DmaBufPins = 0;
     bo.VidMmBacked = 1;
     assert(!BoCanEvictLocked(&bo, 31, 30));
     bo.VidMmBacked = 0;
