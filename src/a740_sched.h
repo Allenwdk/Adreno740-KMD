@@ -23,6 +23,30 @@
 #define A740_SMMU_INFO_MAGIC     0x241350D5u /* Exact Linux GEN7_CP_SMMU_INFO_MAGIC */
 #define A740_RB_CNTL_DEFAULT     0x0000020Cu /* 32 KiB ring (8192 dwords), RPTR_WR_EN=1, BUFSZ=12 */
 
+/* Per-call ring pressure budget, sampled only on a failed space probe.
+ * Other submitters can now advance the ring between probes. A starved
+ * caller times out, but only an unchanged ring warrants GPU recovery. */
+typedef struct {
+    uint64_t deadline;
+    uint32_t submitted, rptr, tag;
+} A740_RING_WAIT;
+
+enum { A740_RING_RETRY, A740_RING_TIMEOUT, A740_RING_STALLED };
+
+static inline int A740RingFull(A740_RING_WAIT *w, uint64_t now100ns,
+                               uint32_t submitted, uint32_t rptr, uint32_t tag)
+{
+    if (!w->deadline) {
+        w->deadline = now100ns + 20000000ULL;
+        w->submitted = submitted;
+        w->rptr = rptr;
+        w->tag = tag;
+    }
+    if (now100ns < w->deadline) return A740_RING_RETRY;
+    return w->submitted == submitted && w->rptr == rptr && w->tag == tag
+         ? A740_RING_STALLED : A740_RING_TIMEOUT;
+}
+
 /* Adreno 740 KGSL-SMMU 39-bit IAS / 36-bit OAS / 4 KiB 3-level ARMv8 page tables */
 #define A740_VA_BITS             39u
 #define A740_OAS_BITS            36u

@@ -103,11 +103,66 @@ static void test_probe_and_storm(void)
     assert(A740VblankFallbackDelivered(&v, 5121));
 }
 
+static void test_transient_irq_gap(void)
+{
+    A740_VBLANK v = { 0 };
+    A740VblankStart(&v, 1, 0, 150);
+    assert(!A740VblankPulse(&v, 30, 8, 100));
+    assert(A740VblankPulse(&v, 31, 16, 100));
+    A740VblankDelivered(&v, 17, 100);
+    assert(A740VblankExpire(&v, 117));
+    assert(!A740VblankReprobe(&v, 1, 44, 117, 150)); /* no software delivery */
+    assert(A740VblankFallbackDelivered(&v, 118));
+    assert(!A740VblankReprobe(&v, 0, 44, 118, 150)); /* sticky IRQ */
+    assert(!A740VblankReprobe(&v, 1, UINT32_MAX, 118, 150));
+    assert(!A740VblankReprobe(&v, 1, 31, 118, 150)); /* stalled counter */
+    assert(!A740VblankReprobe(&v, 1, 44, 117, 150)); /* stale wake */
+    assert(A740VblankReprobe(&v, 1, 44, 119, 150));
+    assert(v.mode == A740_VBLANK_PROBE && v.deadline == 269 && v.count == 2);
+    assert(!A740VblankPulse(&v, 45, 127, 100));
+    assert(A740VblankUsesSoftware(v.mode));
+    assert(A740VblankPulse(&v, 46, 135, 100));
+    assert(!A740VblankUsesSoftware(v.mode) && v.count == 4);
+    A740VblankDelivered(&v, 136, 100);
+    assert(A740VblankExpire(&v, 236));
+    assert(A740VblankFallbackDelivered(&v, 237));
+    assert(!A740VblankReprobe(&v, 1, 60, 237, 150)); /* bounded per activation */
+    A740VblankStop(&v);
+    A740VblankStart(&v, 1, 300, 150);
+    assert(!v.reprobed && !v.firstFallback);
+    assert(!A740VblankPulse(&v, 70, 308, 100));
+    assert(A740VblankPulse(&v, 71, 316, 100));
+    A740VblankDelivered(&v, 317, 100);
+    assert(A740VblankPulse(&v, 72, 324, 100));
+    assert(A740VblankExpire(&v, 417));
+    assert(A740VblankFallbackDelivered(&v, 418));
+    assert(!A740VblankReprobe(&v, 1, 84, 418, 150)); /* callback stalled */
+}
+
+static void test_irq_routing(void)
+{
+    unsigned both = A740_IRQ_KGSL | A740_IRQ_DPU;
+    assert(A740InterruptLine(8, 8, 11, 0) == A740_IRQ_KGSL);
+    assert(A740InterruptLine(8, 8, 11, both) == A740_IRQ_KGSL);
+    assert(A740InterruptLine(11, 8, 11, 0) == A740_IRQ_UNKNOWN);
+    assert(A740InterruptLine(11, 8, 11, both) == A740_IRQ_DPU);
+    assert(A740InterruptLine(11, 8, 11, A740_IRQ_KGSL) == A740_IRQ_KGSL);
+    assert(A740InterruptLine(11, 8, 11, A740_IRQ_DPU) == A740_IRQ_DPU);
+    assert(A740InterruptLine(8, 11, 8, 0) == A740_IRQ_DPU);
+    assert(A740InterruptLine(11, 11, 8, both) == A740_IRQ_KGSL);
+    assert(A740InterruptLine(11, 11, 11, both) == A740_IRQ_UNKNOWN);
+    assert(A740InterruptLine(11, 11, 11, A740_IRQ_DPU) == A740_IRQ_DPU);
+    assert(A740InterruptLine(8, 0x14c, 0x73, 0) == A740_IRQ_UNKNOWN);
+    assert(A740InterruptLine(8, 8, 0x73, 0) == A740_IRQ_UNKNOWN);
+}
+
 int main(void)
 {
+    test_irq_routing();
     test_legacy_and_owned_bits();
     test_two_targets_and_fallback();
     test_probe_and_storm();
+    test_transient_irq_gap();
     puts("PASS: Wave 2 WDDM IRQ resources, per-target VBlank, timer precision, watchdog and storms");
     return 0;
 }

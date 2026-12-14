@@ -3,6 +3,26 @@
 #include <stdint.h>
 #include "../src/disp_flip_sync.h"
 
+static void test_panel_timing(void) {
+    const uint32_t line = 572u, fast = 2310u * line, slow = 4620u * line;
+    const uint32_t fetch = fast - 25u * line + 1u;
+    uint32_t retimed = a740_dpu_retime_fetch(fetch, fast, slow);
+    assert(retimed == slow - 25u * line + 1u);
+    assert(a740_dpu_retime_fetch(retimed, slow, fast) == fetch);
+    assert(!a740_dpu_retime_fetch(0, fast, slow));
+    assert(!a740_dpu_retime_fetch(UINT32_MAX, fast, slow));
+    assert(!a740_dpu_retime_fetch(1u, slow, fast));
+    assert(a740_dpu_blank_line(109u, 2198u, 140u, 2172u));
+    assert(!a740_dpu_blank_line(110u, 2198u, 140u, 2172u));
+    assert(a740_dpu_blank_line(2173u, 2198u, 140u, 2172u));
+    /* The same line can be active on a taller panel. */
+    assert(!a740_dpu_blank_line(2173u, 2310u, 140u, 2276u));
+    assert(a740_dpu_blank_line(2277u, 2310u, 140u, 2276u));
+    assert(a740_dpu_blank_line(4619u, 4620u, 140u, 2276u));
+    assert(!a740_dpu_blank_line(UINT32_MAX, 2310u, 140u, 2276u));
+    assert(!a740_dpu_blank_line(0u, 2310u, 0u, 0u));
+}
+
 static void test_panel_arm_window(void) {
     const uint32_t fetch = 2200u * 627u, enabled = 1u << 31;
     assert(a740_mpo_retry_current(42, 42, 40));
@@ -164,6 +184,29 @@ static void test_three_stage_flip_protocol(void) {
     printf("[PASS] test_three_stage_flip_protocol\n");
 }
 
+static void test_scanout_fence_retries(void) {
+    A740_SCAN_WAIT wait = {0};
+    /* All planes and replacements, including the second unresolved fence,
+     * use the same unlocked wait. Never overwrite the last live kick. */
+    for (uint32_t f = 1; f <= 8; ++f)
+        assert(a740_scan_wait_next(&wait, f, 40) == A740_SCAN_WAIT_SLICE);
+    assert(a740_scan_wait_next(&wait, 9, 40) == A740_SCAN_REQUEUE);
+
+    wait = (A740_SCAN_WAIT){0};
+    for (unsigned i = 0; i < 40; ++i)
+        assert(a740_scan_wait_next(&wait, 42, 40) == A740_SCAN_WAIT_SLICE);
+    A740_SCAN_WAIT replaced = wait;
+    assert(a740_scan_wait_next(&wait, 42, 40) == A740_SCAN_TIMEOUT);
+    assert(a740_scan_wait_next(&replaced, 43, 40) == A740_SCAN_REQUEUE);
+
+    /* A second plane which used only part of the budget gets another turn. */
+    wait = (A740_SCAN_WAIT){0};
+    assert(a740_scan_wait_next(&wait, 99, 2) == A740_SCAN_WAIT_SLICE);
+    assert(a740_scan_wait_next(&wait, 77, 2) == A740_SCAN_WAIT_SLICE);
+    assert(a740_scan_wait_next(&wait, 77, 2) == A740_SCAN_REQUEUE);
+    printf("[PASS] test_scanout_fence_retries\n");
+}
+
 static void test_target_aware_flip_wait_abort(void) {
     /* 1. Second-screen-only (Target 0 blanked, DP active & visible):
      *    Target 1 (DP) MUST NOT abort; Target 0 (internal panel) MUST abort! */
@@ -245,13 +288,15 @@ static void test_bo_scan_wait_predicate(void) {
 }
 
 int main(void) {
+    test_panel_timing();
     test_panel_arm_window();
     test_dpu_latch_confirmation();
     test_mpo3_single_plane_validation();
     test_three_stage_flip_protocol();
+    test_scanout_fence_retries();
     test_target_aware_flip_wait_abort();
     test_present_target_primary_guard();
     test_bo_scan_wait_predicate();
-    printf("ALL 7 disp_flip_sync HOST SUITES PASSED!\n");
+    printf("ALL 9 disp_flip_sync HOST SUITES PASSED!\n");
     return 0;
 }

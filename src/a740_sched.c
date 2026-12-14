@@ -1079,13 +1079,17 @@ uint32_t A740DcvsApplyDownscaleHold(uint32_t current, uint32_t requested,
 uint32_t A740DcvsComputeWaitMs(int hw_ready, int hw_wedged, uint32_t active_fstate,
                                int gpu_inactive, uint32_t gpu_cool_state, int wake_boost_pending)
 {
+    if (!hw_ready || hw_wedged) {
+        /* Never tight-spin on a pending wake boost while hardware is unavailable/wedged. */
+        return A740_DCVS_WAIT_INFINITE;
+    }
     if (wake_boost_pending != 0) {
         return 0u;
     }
-    if (!hw_ready || hw_wedged || active_fstate != 0u || gpu_inactive != 0) {
+    if (active_fstate != 0u || gpu_inactive != 0) {
         /* If GPU is cooling down from thermal throttling while healthy, check every 500 ms until cool=0;
          * otherwise sleep indefinitely (0 Hz wakeups) until next submission or F0 resume wakes g_DcvsWakeEvent! */
-        if (hw_ready && !hw_wedged && gpu_cool_state > 0u) {
+        if (gpu_cool_state > 0u) {
             return A740_DCVS_COOLDOWN_POLL_MS;
         }
         return A740_DCVS_WAIT_INFINITE;

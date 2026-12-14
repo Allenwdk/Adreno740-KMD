@@ -5,8 +5,8 @@
 #define A740_VBLANK_PROBE_MS 150u
 #define A740_VBLANK_WATCH_MS 100u
 
-/* These are per-target states. FAILED keeps software running until the target
- * is stopped and started again by a power or topology transition. */
+/* Each target keeps its own producer. A timeout on a previously working
+ * line permits one fresh probe while the software timer remains active. */
 typedef enum {
     A740_VBLANK_OFF,
     A740_VBLANK_SOFTWARE,
@@ -20,6 +20,10 @@ typedef struct {
     uint32_t frame;
     uint32_t proof;
     uint32_t repeated;
+    uint32_t reprobed;
+    uint32_t lastIrql;
+    uint32_t lastMessage;
+    uint32_t activeLines;
     uint64_t count;
     uint64_t deadline;
     uint64_t started;
@@ -33,6 +37,31 @@ static inline int A740VblankResourcePair(unsigned count, int exclusiveLevel, int
     return count >= 2u && exclusiveLevel && !reversed;
 }
 
+enum {
+    A740_IRQ_UNKNOWN = 0u,
+    A740_IRQ_KGSL = 1u,
+    A740_IRQ_DPU = 2u
+};
+
+/* A higher-priority level can preempt a lower ISR. In that case both
+ * sources can be active but only the higher line may be acknowledged.
+ * Raw GSIs (rather than translated IRQLs) do not identify a priority. */
+static inline unsigned A740InterruptLine(unsigned level, unsigned kgsl, unsigned dpu,
+                                         unsigned active)
+{
+    int priorities = kgsl && dpu && kgsl <= 15u && dpu <= 15u;
+    if (priorities) {
+        if (level == kgsl && level < dpu) return A740_IRQ_KGSL;
+        if (level == dpu && level < kgsl) return A740_IRQ_DPU;
+    }
+    if (active == A740_IRQ_KGSL || active == A740_IRQ_DPU) return active;
+    if (priorities && active == (A740_IRQ_KGSL | A740_IRQ_DPU)) {
+        if (level == dpu && dpu > kgsl) return A740_IRQ_DPU;
+        if (level == kgsl && kgsl > dpu) return A740_IRQ_KGSL;
+    }
+    return A740_IRQ_UNKNOWN;
+}
+
 static inline uint32_t A740VblankPending(uint32_t status, uint32_t enabled, uint32_t owned)
 {
     return status == UINT32_MAX || enabled == UINT32_MAX ? 0 : status & enabled & owned;
@@ -43,12 +72,16 @@ static inline void A740VblankStart(A740_VBLANK *v, int available,
 {
     v->mode = available ? A740_VBLANK_PROBE : A740_VBLANK_SOFTWARE;
     v->started = now;
+    v->lastIrql = 0;
+    v->lastMessage = 0;
+    v->activeLines = 0;
     v->lastPulse = 0;
     v->lastDelivery = 0;
     v->firstFallback = 0;
     v->frame = 0;
     v->proof = 0;
     v->repeated = 0;
+    v->reprobed = 0;
     v->deadline = available ? now + probeTicks : 0;
 }
 
@@ -118,6 +151,21 @@ static inline int A740VblankFallbackDelivered(A740_VBLANK *v, uint64_t now)
     if (v->mode != A740_VBLANK_FAILED || now < v->started || v->firstFallback != 0)
         return 0;
     v->firstFallback = now;
+    return 1;
+}
+
+/* Called with the target locked after the first software notification.
+ * An advancing frame counter proves the interface is still scanning. Never
+ * re-arm a stuck level, an unproven interrupt or a failing WDDM callback. */
+static inline int A740VblankReprobe(A740_VBLANK *v, int timedOut, uint32_t frame,
+                                    uint64_t now, uint64_t probeTicks)
+{
+    if (v->mode != A740_VBLANK_FAILED || !timedOut || v->reprobed ||
+        !v->firstFallback || now < v->firstFallback || !v->lastDelivery ||
+        v->lastDelivery < v->lastPulse || frame == UINT32_MAX || frame == v->frame)
+        return 0;
+    A740VblankStart(v, 1, now, probeTicks);
+    v->reprobed = 1;
     return 1;
 }
 

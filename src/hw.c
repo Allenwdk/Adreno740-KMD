@@ -11,6 +11,9 @@
 #include "a740_busy.h"
 #include "a740_idle_wait.h"
 #include "a740_smc_policy.h"
+#ifdef ADRENO_TARGET_UKE
+#include "disp_vblank.h"
+#endif
 
 /* Physical MMIO & carveout bases */
 #define PA_GCC            0x00100000ULL
@@ -237,6 +240,7 @@ static A740_ZAP_STATE g_ZapState = A740_ZAP_OFF;
 static BOOLEAN g_CpHalted = FALSE;
 static BOOLEAN g_Cb0SafeFree = TRUE;
 static BOOLEAN g_SplitPagetables = TRUE;
+static volatile LONG g_QueueGeneration;
 static ULONG g_ActiveRings = 1u; /* 4 when split TTBR1 + preempt records active, else 1 */
 static BOOLEAN g_PreemptSelfTestFailed = FALSE;
 static BOOLEAN g_DisableHw3D = FALSE;
@@ -1762,8 +1766,14 @@ static volatile LONG g_AsidLastFence[A740_ASID_TABLE_SIZE] = {0};
 ULONGLONG HwAsTtbr0Pa(const A740_AS *As)   { return (As != NULL) ? As->L1Pa : 0ULL; }
 USHORT    HwAsId(const A740_AS *As)        { return (As != NULL) ? As->Asid : 0u; }
 PVOID     HwAsProcessTag(const A740_AS *As){ return (As != NULL) ? As->ProcessTag : NULL; }
-ULONG     HwAsLastFence(const A740_AS *As) { return (As != NULL) ? As->LastSubmitFence : 0u; }
-ULONG     HwAsLastRingFence(const A740_AS *As, ULONG Ring) { return (As != NULL && Ring < A740_NR_RINGS) ? As->LastRingFence[Ring] : 0u; }
+ULONG HwAsLastFence(const A740_AS *As)
+{
+    return As != NULL ? ReadULongAcquire(&As->LastSubmitFence) : 0u;
+}
+ULONG HwAsLastRingFence(const A740_AS *As, ULONG Ring)
+{
+    return As != NULL && Ring < A740_NR_RINGS ? ReadULongAcquire(&As->LastRingFence[Ring]) : 0u;
+}
 ULONG     HwAsidLastFence(USHORT Asid)     { return (Asid < A740_ASID_TABLE_SIZE) ? (ULONG)InterlockedCompareExchange(&g_AsidLastFence[Asid], 0, 0) : 0u; }
 
 /* Kernel TTBR1 global 3-level table mapper (L1 slot 0 only, covers SQE/RING/MEMPTRS/PWRUP/PREEMPT) */
@@ -2680,6 +2690,7 @@ static BOOLEAN ProgramA740AndStartCpLocked(PUCHAR fwBuf)
         g_MemptrsVa[MEMPTRS_RING(r) + MEMPTRS_OFF_TTBR0_LO + 1u] = (ULONG)(initDefTtbr0 >> 32);
         g_MemptrsVa[MEMPTRS_RING(r) + MEMPTRS_OFF_TTBR0_LO + 2u] = 0u;
     }
+    InterlockedIncrement(&g_QueueGeneration);
     RtlZeroMemory((PVOID)g_FenceRingTab, sizeof(g_FenceRingTab));
     RtlZeroMemory(g_RingContextGen, sizeof(g_RingContextGen));
     g_RingEntryDwords = 0u;
@@ -4106,6 +4117,36 @@ static VOID HwReadGicSpiDetail(ULONG IntId, PULONG Ctlr, PULONG Grp, PULONG Prio
     }
 }
 
+#ifdef ADRENO_TARGET_UKE
+ULONG HwActiveLines(VOID)
+{
+    ULONG gpu, mdss;
+    if (!HwEnterRuntime()) return A740_IRQ_UNKNOWN;
+    HwReadGicSpiState(A740_GIC_INTID_MDSS, NULL, NULL, &mdss);
+    HwReadGicSpiState(A740_GIC_INTID_GPU, NULL, NULL, &gpu);
+    HwLeaveRuntime();
+    return (gpu ? A740_IRQ_KGSL : 0u) | (mdss ? A740_IRQ_DPU : 0u);
+}
+
+/* Sample only on producer transitions, after releasing the display locks. */
+VOID HwLogDpuIrqState(VOID)
+{
+    A740_IRQ_SAMPLE sample;
+    if (!HwEnterRuntime()) return;
+    if (g_Gicd == NULL) {
+        HwLeaveRuntime();
+        return;
+    }
+    HwReadGicSpiState(A740_GIC_INTID_MDSS, &sample.Enabled, &sample.Pending, &sample.Active);
+    HwReadGicSpiDetail(A740_GIC_INTID_MDSS, &sample.Ctlr, &sample.Group, &sample.Priority,
+                       &sample.Config, &sample.Router);
+    HwLeaveRuntime();
+    LogPrint("disp: MDSS GIC en=%u pend=%u active=%u group=%u prio=0x%x cfg=%u router=0x%llx\n",
+             sample.Enabled, sample.Pending, sample.Active, sample.Group, sample.Priority,
+             sample.Config, sample.Router);
+}
+#endif
+
 static VOID HwSampleIrqDirql(A740_IRQ_SAMPLE *Sample)
 {
     Sample->Status = KgslR32(0x0201u);
@@ -4200,7 +4241,7 @@ static BOOLEAN HwArmFenceIrqSyncCb(PVOID Context)
     return TRUE;
 }
 
-static NTSTATUS HwArmFenceIrq(BOOLEAN ForWaiter)
+NTSTATUS HwArmFenceIrq(BOOLEAN ForWaiter)
 {
     if (!g_HwReady || g_HwWedged || KeGetCurrentIrql() > DISPATCH_LEVEL ||
         InterlockedCompareExchange(&g_HwStopping, 0, 0) != 0) {
@@ -4362,7 +4403,7 @@ static ULONG HwPickNextRingDirql(VOID)
 static BOOLEAN HwCheckPreemptDirql(ULONG Generation, A740_TRACE_SOURCE Source)
 {
     LONG state = g_PreemptState;
-    BOOLEAN allowed = A740CanCheckSwitch(state, Source == A740_TRACE_READBACK);
+    BOOLEAN allowed = A740CanCheckSwitch(state, Source == A740_TRACE_READBACK) != 0;
     if (Generation != g_Preempt.Gen || !allowed) {
         if (Source == A740_TRACE_CP_SW) {
             A740_RING_SAMPLE sample = A740ReadRingSample(HwReadKgslReg, NULL);
@@ -4441,7 +4482,7 @@ static BOOLEAN HwClearSourceStopDirql(ULONG Src)
         HwFaultPreemptDirql();
         return FALSE;
     }
-    return A740CanRearmStop(sample, g_RingIova[Src]);
+    return A740CanRearmStop(sample, g_RingIova[Src]) != 0;
 }
 
 static BOOLEAN HwSetStopAgainDirql(ULONG Src)
@@ -4949,6 +4990,7 @@ VOID HwDpc(VOID)
      * waiters or another pending ring remain, HwWakeFenceWaiters re-arms BIT(20) once cleanly. */
     if (HwEnterRuntime()) {
         HwWakeFenceWaiters(FALSE);
+        MsmNotifyConsumerProgress();
         HwLeaveRuntime();
         HwAccountBusyCycles();
     }
@@ -5920,6 +5962,15 @@ ULONG HwLastSubmittedFence(VOID)
     return (ULONG)InterlockedCompareExchange(&g_LastSubmittedFence, 0, 0);
 }
 
+/* Low two bits identify the physical FIFO, even with preemption disabled.
+ * A ring reset invalidates outstanding FIFO ordering proofs. */
+ULONG HwQueueTag(ULONG Prio)
+{
+    ULONG gen = (ULONG)InterlockedCompareExchange(&g_QueueGeneration, 0, 0);
+    ULONG ring = g_ActiveRings > 1u ? A740SchedClampPrio(Prio) : 0u;
+    return (gen << 2) | ring;
+}
+
 ULONG HwRingLastSubmittedFence(ULONG Ring)
 {
     ULONG r = (g_ActiveRings > 1u) ? A740SchedClampPrio(Ring) : 0u;
@@ -5973,10 +6024,11 @@ BOOLEAN HwWaitFenceEx(ULONG Fence, ULONG TimeoutMs, BOOLEAN WedgeOnTimeout)
         ? ((ULONGLONG)A740_HANGCHECK_DEFAULT_PERIOD_MS * (ULONGLONG)freq.QuadPart) / 1000ULL
         : 0ULL;
 
-    /* Fast-path adaptive micro-spin (up to 120 us): ~80% of Steam/DWM submits retire in <100 us,
-     * avoiding thread context-switch & DPC wakeup latency completely. */
+    /* Fast-path adaptive micro-spin (up to 25 us): catches immediate sub-25 us GPU
+     * completions without context-switch latency while cutting active CPU spin overhead
+     * by ~4.8x on longer waits before handing off to the interrupt/event wait path. */
     if (freq.QuadPart > 0) {
-        ULONGLONG spinLimit = ((ULONGLONG)freq.QuadPart * 120ULL) / 1000000ULL;
+        ULONGLONG spinLimit = ((ULONGLONG)freq.QuadPart * 25ULL) / 1000000ULL;
         if (limitTicks > 0ULL && spinLimit > limitTicks) {
             spinLimit = limitTicks;
         }
@@ -5993,7 +6045,7 @@ BOOLEAN HwWaitFenceEx(ULONG Fence, ULONG TimeoutMs, BOOLEAN WedgeOnTimeout)
      * snapshot before blocking so long-running legitimate shaders (e.g. VolumeShaderBM) can
      * earn up to A740_HANGCHECK_PROGRESS_RETRIES (3 x 500 ms) extensions while truly frozen
      * or faulted GPUs trigger immediate HwRecover() with zero extra delay. */
-    A740_GPU_PROGRESS previous;
+    A740_GPU_PROGRESS previous = { 0 };
     BOOLEAN hasProgSnap = WedgeOnTimeout && HwSampleGpuProgress(&previous);
     ULONG progRetries = 0u;
 
@@ -6875,11 +6927,12 @@ static BOOLEAN HwSubmitFlushSyncCb(PVOID Context)
                           (LONG64)A740FenceRingTag(fc->Seq, r));
     if (fc->As != NULL) {
         if (fc->As->SubmitEpoch != g_HwEpoch) {
-            RtlZeroMemory(fc->As->LastRingFence, sizeof(fc->As->LastRingFence));
+            for (ULONG i = 0; i < A740_NR_RINGS; ++i)
+                WriteULongRelease(&fc->As->LastRingFence[i], 0u);
             fc->As->SubmitEpoch = g_HwEpoch;
         }
-        fc->As->LastRingFence[r] = fc->Seq;
-        fc->As->LastSubmitFence = fc->Seq;
+        WriteULongRelease(&fc->As->LastRingFence[r], fc->Seq);
+        WriteULongRelease(&fc->As->LastSubmitFence, fc->Seq);
         if (fc->As->Asid < A740_ASID_TABLE_SIZE) {
             InterlockedExchange(&g_AsidLastFence[fc->As->Asid], (LONG)fc->Seq);
         }
@@ -6937,7 +6990,8 @@ VOID HwTriggerPreempt(ULONG TargetRing)
 }
 
 static NTSTATUS HwSubmitPrioInternal(ULONG Prio, A740_AS *As, const ULONGLONG *IbIova, const ULONG *IbDwords,
-                        const BOOLEAN *IbIsCtxRestore, ULONG Count, PULONG Fence)
+                        const BOOLEAN *IbIsCtxRestore, ULONG Count, PULONG Fence, ULONG QueueTag,
+                        A740_RING_WAIT *Space, A740_SUBMIT_TIMING *Timing)
 {
     ULONG ring;
     uint32_t smmuPkt[A740_SMMU_SWITCH_MAX_DWORDS];
@@ -6962,14 +7016,16 @@ static NTSTATUS HwSubmitPrioInternal(ULONG Prio, A740_AS *As, const ULONGLONG *I
     }
     HwDcvsOnSubmitFast();
 
+    ULONGLONG lockStart = Timing ? A740Time100ns() : 0;
     KeWaitForSingleObject(&g_HwLock, Executive, KernelMode, FALSE, NULL);
+    if (Timing) Timing->HwLock += A740Time100ns() - lockStart;
     ring = (g_ActiveRings > 1u) ? A740SchedClampPrio(Prio) : 0u;
     snap.Ring = ring;
     vaMemptrs = g_KernVaBase + A740_OFF_MEMPTRS;
     vaFenceBr = vaMemptrs + (MEMPTRS_RING(ring) + MEMPTRS_OFF_FENCE_BR) * 4ULL;
     vaFenceBv = vaMemptrs + (MEMPTRS_RING(ring) + MEMPTRS_OFF_FENCE_BV) * 4ULL;
     vaTtbr0Mem = vaMemptrs + (MEMPTRS_RING(ring) + MEMPTRS_OFF_TTBR0_LO) * 4ULL;
-    if (!HwSubmitAllowed() || g_RingVa[ring] == NULL || g_Kgsl == NULL) {
+    if (!HwSubmitAllowed() || (QueueTag && QueueTag != HwQueueTag(Prio)) || g_RingVa[ring] == NULL || g_Kgsl == NULL) {
         KeReleaseMutex(&g_HwLock, FALSE);
         return STATUS_DEVICE_NOT_READY;
     }
@@ -7050,15 +7106,12 @@ retry_context:
         status = STATUS_INVALID_PARAMETER;
         goto submit_failed;
     }
-    for (ULONG ms = 0; ((snap.Rptr - wptr - 1u) & KGSL_RING_MASK) < need; ms++) {
-        if (ms >= 2000u) {
-            g_HwWedged = TRUE;
-            status = STATUS_IO_TIMEOUT;
-            goto submit_failed;
-        }
-        SleepMs(1u);
-        status = HwSynchronizeRuntime(HwSubmitSnapshotSyncCb, &snap);
-        if (!NT_SUCCESS(status)) goto submit_failed;
+    if (((snap.Rptr - wptr - 1u) & KGSL_RING_MASK) < need) {
+        int pressure = A740RingFull(Space, A740Time100ns(), g_RingSubmittedFence[ring],
+                                    snap.Rptr, HwQueueTag(Prio));
+        if (pressure == A740_RING_STALLED) g_HwWedged = TRUE;
+        status = pressure == A740_RING_RETRY ? STATUS_RETRY : STATUS_IO_TIMEOUT;
+        goto submit_failed;
     }
 
     volatile ULONG *rva = g_RingVa[ring];
@@ -7185,10 +7238,11 @@ submit_failed:
 }
 
 NTSTATUS HwSubmitPrioEx(ULONG Prio, A740_AS *As, const ULONGLONG *IbIova, const ULONG *IbDwords,
-                       const BOOLEAN *IbIsCtxRestore, ULONG Count, PULONG Fence)
+                       const BOOLEAN *IbIsCtxRestore, ULONG Count, PULONG Fence, ULONG QueueTag,
+                       A740_RING_WAIT *Space, A740_SUBMIT_TIMING *Timing)
 {
     InterlockedIncrement(&g_DcvsSubmits);
-    NTSTATUS status = HwSubmitPrioInternal(Prio, As, IbIova, IbDwords, IbIsCtxRestore, Count, Fence);
+    NTSTATUS status = HwSubmitPrioInternal(Prio, As, IbIova, IbDwords, IbIsCtxRestore, Count, Fence, QueueTag, Space, Timing);
     InterlockedDecrement(&g_DcvsSubmits);
     HwDcvsWake();
     return status;
@@ -7196,12 +7250,17 @@ NTSTATUS HwSubmitPrioEx(ULONG Prio, A740_AS *As, const ULONGLONG *IbIova, const 
 
 NTSTATUS HwSubmitPrio(ULONG Prio, const ULONGLONG *IbIova, const ULONG *IbDwords, ULONG Count, PULONG Fence)
 {
-    return HwSubmitPrioEx(Prio, g_DefaultAs, IbIova, IbDwords, NULL, Count, Fence);
+    A740_RING_WAIT space = {0};
+    for (;;) {
+        NTSTATUS st = HwSubmitPrioEx(Prio, g_DefaultAs, IbIova, IbDwords, NULL, Count, Fence, 0u, &space, NULL);
+        if (st != STATUS_RETRY) return st;
+        SleepMs(1u);
+    }
 }
 
 NTSTATUS HwSubmit(const ULONGLONG *IbIova, const ULONG *IbDwords, ULONG Count, PULONG Fence)
 {
-    return HwSubmitPrioEx(2u, g_DefaultAs, IbIova, IbDwords, NULL, Count, Fence);
+    return HwSubmitPrio(2u, IbIova, IbDwords, Count, Fence);
 }
 
 /* Fine-grained per-AS VA & SMMU page-table operations (take ONLY As->Lock, never g_HwLock!) */

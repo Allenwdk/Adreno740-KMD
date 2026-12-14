@@ -114,6 +114,7 @@ typedef struct _A740_BO_VMA {
     A740_AS   *As;
     ULONGLONG  Iova;
     BOOLEAN    Softpinned;
+    BOOLEAN    PtesMapped;
 } A740_BO_VMA;
 
 #define A740_BO_MAX_ACTIVE_ASIDS 4u
@@ -137,13 +138,33 @@ typedef struct _A740_BO {
     BOOLEAN    Contiguous;
     BOOLEAN    ScatteredWc; /* Scattered 4KB MmWriteCombined pages (zero <4GB contig pressure!) */
     BOOLEAN    IsCompositorBo; /* Allocated by DWM / critical compositor process */
-    ULONG      PresentedDwmSubmitSeq; /* g_DwmSubmitSeq when client rotated this swapchain BO out */
+    BOOLEAN    HasVmBind;      /* Mapped via DRM_MSM_VM_BIND sparse op (never evict) */
+    BOOLEAN    VidMmBacked;    /* Physical pages owned/paged by Windows dxgmms2 (never TgFreePhysicalMdl) */
+    BOOLEAN    VidMmAttached;  /* Exactly one allocation owns this shell's MDL. */
+    BOOLEAN    VidMmResident;  /* TRUE while dxgmms2 has committed all PFNs via UPDATE_PAGE_TABLE */
+    BOOLEAN    VidMmPaging;
+    BOOLEAN    WakeOnUnpin;    /* g_BoLock protects registration and final unpin. */
+    KEVENT     PinsIdle;
+    ULONG      VidMmMisses;
+    BOOLEAN    Evicted;        /* Physical pages evicted to pageable section (or all-zero) */
+    BOOLEAN    EvictBusy;      /* Eviction or restore currently in progress outside g_BoLock */
+    BOOLEAN    EvictAbort;     /* Concurrent waiter requested in-flight eviction to abort */
+    ULONGLONG  LastUsed100ns;  /* Last QPC 100ns timestamp when BO was created/submitted/mapped */
+    PVOID      EvictSection;   /* Referenced pageable kernel section object (NULL if all-zero) */
+    PUCHAR     EvictBitmap;    /* 1-bit-per-4KB-page non-zero bitmap (NULL if all-zero) */
+    ULONG      EvictNonZeroPages; /* Compacted 4KB page count stored in EvictSection */
+    ULONGLONG  ScanId; /* unique across GEM handle and pool address reuse */
+    ULONG      ConsumerFence;
+    volatile LONG PresentedDwmSubmitSeq;
+    volatile LONG DisplaySeen; /* Only objects dispatched to a target need a display snapshot. */
+    volatile LONG LastWriteFence;
+    volatile LONG UntrackedAccess;
     ULONG      MdssIova;    /* Cached 32-bit MDSS SMMU Stage-1 IOVA (0x40000000..0x7FFFFFFF), 0 if unmapped */
     USHORT     OwnerAsid;
     volatile LONG ActiveAsids[A740_BO_MAX_ACTIVE_ASIDS]; /* Lock-free per-device ASIDs (incl. VM_BIND / SET_IOVA) for DIRQL fence sync */
     ULONG      LastFence;
     ULONG      LastRing;   /* Ring (0..3) that stamped LastFence, or 0xFFFFFFFFu if none */
-    ULONG      SubmitPins; /* Count of in-flight Submit() calls between Phase 1 and Phase 3 */
+    volatile ULONG SubmitPins; /* Count of in-flight Submit() calls between Phase 1 and Phase 3 */
     LIST_ENTRY Maps;
     LIST_ENTRY Vmas;
     LIST_ENTRY Owners;     /* Per-BO BO_OWN list (O(1) GEM_CLOSE / GEM_OPEN ownership checks) */
@@ -152,11 +173,18 @@ typedef struct _A740_BO {
     UCHAR      Metadata[256];
 } A740_BO;
 
+struct _A740_PROCESS;
+
 typedef struct _A740_ALLOCATION {
     volatile LONG         Refs;
     struct topazgpu_alloc Desc;
     SIZE_T                Size;
     A740_BO              *Bo;
+    struct _A740_PROCESS *VidMmOwnerProcess;
+    LIST_ENTRY            VidMmProcLink;
+    volatile ULONG64      VidMmGpuVa;
+    BOOLEAN               VidMmDestroyed;
+    KMUTEX                VidMmLock; /* Serializes page-table and residency callbacks. */
     PMDL                  ApMdl;
     PMDL                  ApPartial;
     PVOID                 ApVa;
@@ -167,6 +195,7 @@ typedef struct _A740_ALLOCATION {
 } A740_ALLOCATION;
 
 typedef struct _A740_PROCESS {
+    volatile LONG           Refs; /* dxgkrnl process + surviving VidMm allocations */
     HANDLE                  hDxgkProcess;
     HANDLE                  hKmdVmWorkerProcess;
     UINT                    Flags;
@@ -183,6 +212,7 @@ typedef struct _A740_PROCESS {
     BOOLEAN                 IsLinuxVm;
     GUID                    VmGuid;
     KSPIN_LOCK              VmLock;
+    LIST_ENTRY              VidMmAllocs;
     A740_VM_SPACE           Vm;
 } A740_PROCESS;
 
@@ -196,6 +226,10 @@ typedef struct _A740_ADAPTER {
     DXGKRNL_INTERFACE Dxgk;
     BOOLEAN           Started;
     BOOLEAN           DpuLine;
+#ifdef ADRENO_TARGET_UKE
+    ULONG             KgslLevel;
+    ULONG             DpuLevel;
+#endif
     ULONG             LastSubmittedFence[A740_NUM_NODES];
     ULONG             LastCompletedFence[A740_NUM_NODES];
 } A740_ADAPTER;
@@ -210,6 +244,7 @@ typedef struct _A740_DEVICE {
     ULONG         LastWaitScanBoHandle; /* Previous swapchain BO rotated through WAIT_SCANOUT_IDLE */
     ULONG         LastDwmComposeSeq;    /* Last g_DwmLastFlipSubmitSeq observed by this client */
     BOOLEAN       CtxRestoreDone;
+    volatile LONG SubmitCount;
 } A740_DEVICE;
 
 typedef struct _A740_CONTEXT {
@@ -288,13 +323,27 @@ BOOLEAN   HwReadGpuTimestamp(PULONGLONG Value);
 ULONG     HwCompletedFence(VOID);
 BOOLEAN   HwIsFenceDonePublic(ULONG Fence);
 ULONG     HwLastSubmittedFence(VOID);
+ULONG     HwQueueTag(ULONG Prio);
 ULONG     HwRingLastSubmittedFence(ULONG Ring);
 BOOLEAN   HwWaitFenceEx(ULONG Fence, ULONG TimeoutMs, BOOLEAN WedgeOnTimeout);
 BOOLEAN   HwWaitFence(ULONG Fence, ULONG TimeoutMs);
 NTSTATUS  HwSubmit(const ULONGLONG *IbIova, const ULONG *IbDwords, ULONG Count, PULONG Fence);
 NTSTATUS  HwSubmitPrio(ULONG Prio, const ULONGLONG *IbIova, const ULONG *IbDwords, ULONG Count, PULONG Fence);
+/* Sampled per-call durations in 100 ns units. */
+typedef struct {
+    ULONGLONG Inputs, BoLock, CrossLock, Peer, HwLock, Space, Hw;
+    ULONG PeerMask, QueueTag, FifoInputs, InputMiss;
+} A740_SUBMIT_TIMING;
+
+static inline ULONGLONG A740Time100ns(VOID)
+{
+    ULONGLONG qpc;
+    return KeQueryInterruptTimePrecise(&qpc);
+}
+
 NTSTATUS  HwSubmitPrioEx(ULONG Prio, A740_AS *As, const ULONGLONG *IbIova, const ULONG *IbDwords,
-                         const BOOLEAN *IbIsCtxRestore, ULONG Count, PULONG Fence);
+                         const BOOLEAN *IbIsCtxRestore, ULONG Count, PULONG Fence, ULONG QueueTag,
+                        A740_RING_WAIT *Space, A740_SUBMIT_TIMING *Timing);
 VOID      HwTriggerPreempt(ULONG TargetRing);
 NTSTATUS  HwSetPowerFState(UINT FState);
 UINT      HwCurrentFState(VOID);
@@ -303,6 +352,7 @@ BOOLEAN   HwIfpcEnabled(VOID);
 VOID      HwRecordInterruptEntry(VOID);
 BOOLEAN   HwIsr(PBOOLEAN QueueDpc, BOOLEAN RequirePending);
 VOID      HwDpc(VOID);
+NTSTATUS  HwArmFenceIrq(BOOLEAN ForWaiter);
 ULONG     HwIrqCount(VOID);
 ULONGLONG HwReadGpuBusyCycles(VOID);
 VOID      HwAccountBusyCycles(VOID);
@@ -371,16 +421,26 @@ NTSTATUS MsmEscape(struct topazgpu_escape *Esc, PVOID Owner);
 VOID     MsmReleaseOwner(PVOID Owner);
 VOID     MsmResetLastOwner(VOID);
 VOID     MsmNotifyCompositorFlip(VOID);
+VOID     MsmNotifyScanout(VOID);
+VOID     MsmNotifyConsumerProgress(VOID);
 A740_BO *MsmBoCreate(SIZE_T Size);
 A740_BO *MsmBoCreateContiguous(SIZE_T Size);
+BOOLEAN  MsmWantWcForVidMm(SIZE_T AlignedSize, ULONG GemFlags, BOOLEAN IsCritical);
+A740_BO *MsmBoAcquireVidMmShell(ULONG Handle, SIZE_T ExpectedSize);
+NTSTATUS MsmBoVidMmCommitPages(A740_BO *Bo, PMDL Mdl);
+NTSTATUS MsmBoVidMmEvictPages(A740_BO *Bo);
 VOID     MsmRemapAllBos(VOID);
 VOID     MsmClearAllMdssIovas(VOID);
 A740_BO *MsmBoAcquire(ULONG Name);
 VOID     MsmBoRelease(A740_BO *Bo);
 PVOID    MsmBoMapKernelVa(A740_BO *Bo);
-ULONG    MsmBoMaxInFlightFence(A740_BO *Bo);
-ULONG    MsmBoLastFenceFast(A740_BO *Bo);
+ULONG    MsmPresentFence(A740_ALLOCATION *Al);
+BOOLEAN  MsmTryPresentReady(A740_ALLOCATION *Al);
+VOID     MsmMarkRedirected(A740_BO *Bo);
 SIZE_T   MsmShrinkPurge(SIZE_T TargetBytes);
+SIZE_T   MsmShrinkEvict(SIZE_T TargetBytes, ULONGLONG MinIdle100ns);
+VOID     MsmNotifyShrinkWake(VOID);
+BOOLEAN  DispIsLowPower(VOID);
 VOID     MsmGetMemoryStats(PULONG OutBoCount, PULONGLONG OutBoBytes, PULONGLONG OutDontNeedBytes);
 ULONG    MsmReadIovaDwords(ULONGLONG Ttbr0Pa, ULONGLONG Iova, PULONG OutDwords, ULONG MaxDwords);
 
@@ -404,10 +464,15 @@ VOID     EngCancelPendingFState(VOID);
 
 /* disp.c */
 NTSTATUS DispStart(PDXGKRNL_INTERFACE Dxgk, BOOLEAN DpuLine);
-BOOLEAN  DispVblankIsr(VOID);
+#ifdef ADRENO_TARGET_UKE
+BOOLEAN  DispVblankIsr(ULONG Message, ULONG ActiveLines);
+ULONG    HwActiveLines(VOID);
+VOID     HwLogDpuIrqState(VOID);
+#endif
 VOID     DispStop(VOID);
 VOID     DispGetPostInfo(DXGK_DISPLAY_INFORMATION *Info);
 VOID     DispAllocDestroyed(A740_ALLOCATION *Al);
+BOOLEAN  DispScanoutBusy(const A740_BO *Bo, PBOOLEAN VsyncWake);
 VOID     DispWaitBoNotScanning(A740_BO *Bo, ULONG TimeoutMs, BOOLEAN AllowNoFlipSkip);
 BOOLEAN  DispIsOwnerAsidScanning(USHORT OwnerAsid);
 VOID     DispScanoutLock(VOID);
@@ -422,6 +487,9 @@ NTSTATUS DispSetSourceAddress(const DXGKARG_SETVIDPNSOURCEADDRESS *A);
 NTSTATUS DispSetVisibility(const DXGKARG_SETVIDPNSOURCEVISIBILITY *A);
 UINT     DispGetTargetHz(VOID);
 UINT     DispGetSourceRefreshHz(UINT SrcId);
+D3DDDI_ROTATION DispGetSourceRotation(UINT SrcId);
+ULONG    DispGetPanelStretchFill(VOID);
+NTSTATUS DispSetPanelStretchFill(ULONG StretchFill, BOOLEAN Persist);
 #ifdef ADRENO_TARGET_UKE
 /* Both endpoints use METHOD_BUFFERED. Each endpoint serializes requests. */
 typedef enum { A740_IOCTL_BACKLIGHT, A740_IOCTL_DP_AUX } A740_IOCTL_ENDPOINT;
