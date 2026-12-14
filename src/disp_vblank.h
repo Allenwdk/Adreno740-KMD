@@ -24,6 +24,7 @@ typedef struct {
     uint32_t lastIrql;
     uint32_t lastMessage;
     uint32_t activeLines;
+    uint32_t pendingAtExpiry;
     uint64_t count;
     uint64_t deadline;
     uint64_t started;
@@ -75,6 +76,7 @@ static inline void A740VblankStart(A740_VBLANK *v, int available,
     v->lastIrql = 0;
     v->lastMessage = 0;
     v->activeLines = 0;
+    v->pendingAtExpiry = 0;
     v->lastPulse = 0;
     v->lastDelivery = 0;
     v->firstFallback = 0;
@@ -141,7 +143,23 @@ static inline void A740VblankDelivered(A740_VBLANK *v, uint64_t now, uint64_t wa
     if (v->mode == A740_VBLANK_HARDWARE && now >= v->started) {
         v->lastDelivery = now;
         v->deadline = now + watchTicks;
+        /* A second, independent outage may occur long after a successful
+         * repair. Keep the one-shot limit for a line that merely flaps. */
+        if (v->reprobed && now - v->started >= 10u * watchTicks)
+            v->reprobed = 0;
     }
+}
+
+/* A previously identified DPU line has stopped delivering while the panel
+ * continues scanning. Never touch a shared line, an unproven source, or
+ * a pulse whose WDDM notification is still outstanding. */
+static inline int A740VblankLostLine(const A740_VBLANK *v, uint32_t bit,
+                                     uint32_t enabled, uint32_t status, uint32_t frame)
+{
+    return v->mode == A740_VBLANK_FAILED && !v->reprobed &&
+           (v->activeLines & A740_IRQ_DPU) && v->lastPulse &&
+           v->lastDelivery >= v->lastPulse && enabled == bit &&
+           A740VblankPending(status, enabled, bit) && frame != UINT32_MAX && frame != v->frame;
 }
 
 /* Only the first successful software callback after a fault wakes the

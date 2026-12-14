@@ -468,6 +468,8 @@ NTSTATUS DispStart(PDXGKRNL_INTERFACE Dxgk, BOOLEAN DpuLine);
 #ifdef ADRENO_TARGET_UKE
 BOOLEAN  DispVblankIsr(ULONG Message, ULONG ActiveLines);
 ULONG    HwActiveLines(VOID);
+BOOLEAN  HwDpuIrqPending(VOID);
+NTSTATUS HwClearStaleDpuPending(VOID);
 VOID     HwLogDpuIrqState(VOID);
 #endif
 VOID     DispStop(VOID);

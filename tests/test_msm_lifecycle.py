@@ -1,17 +1,6 @@
 #!/usr/bin/env python3
 """Exercise the driver's actual flip and BO wait code against simulated IRQLs and events."""
-import os
-from pathlib import Path
-import subprocess
-import tempfile
-
-SRC = Path(__file__).resolve().parents[1] / "src"
-
-
-def routine(source: str, signature: str) -> str:
-    start = source.index("\n" + signature) + 1
-    end = source.index("\n}", start)
-    return source[start:end + 2] + "\n"
+from kernel_host import SRC, routine, run_host_test
 
 
 def main() -> None:
@@ -27,14 +16,7 @@ def main() -> None:
                       "static VOID BoUnpinLocked(", "static NTSTATUS BoWaitUntilLocked(",
                       "BOOLEAN MsmTryPresentReady("):
         code += routine(msm, signature)
-    code += CASES
-    with tempfile.TemporaryDirectory() as tmp:
-        exe = Path(tmp) / "msm-lifecycle"
-        subprocess.run([os.environ.get("CC", "clang"), "-I", str(SRC), "-std=c11", "-O1",
-                        "-Wall", "-Wextra", "-Werror", "-fsanitize=address,undefined",
-                        "-fno-sanitize-recover=all", "-x", "c", "-", "-o", exe],
-                       text=True, input=code, check=True)
-        subprocess.run([exe], check=True)
+    run_host_test("msm-lifecycle", code + CASES)
 
 
 PRELUDE = r"""

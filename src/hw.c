@@ -4090,7 +4090,7 @@ VOID HwInit(VOID)
     g_BusyAcctInit = TRUE;
 }
 
-/* Read-only GIC distributor diagnostics. */
+/* Non-destructive GIC distributor samples. */
 static VOID HwReadGicSpiState(ULONG IntId, PULONG En, PULONG Pend, PULONG Act)
 {
     ULONG reg, bit;
@@ -4125,6 +4125,59 @@ static VOID HwReadGicSpiDetail(ULONG IntId, PULONG Ctlr, PULONG Grp, PULONG Prio
 }
 
 #ifdef ADRENO_TARGET_UKE
+/* SM7675 routes KGSL and MDSS as two exclusive level interrupts. Only
+ * release a latched pending bit with the peripheral masked. Windows owns
+ * the enable, active state, group, priority, trigger mode and affinity. */
+#define UKE_GICD_ICPENDR 0x0280u
+#define UKE_GICD_CTLR_RWP (1u << 31)
+
+static BOOLEAN HwStalledSpi(const A740_IRQ_SAMPLE *Sample)
+{
+    return Sample->Enabled && Sample->Pending && !Sample->Active &&
+           Sample->Group == 1u && Sample->Config == 0u &&
+           !(Sample->Ctlr & UKE_GICD_CTLR_RWP);
+}
+
+static VOID HwSampleSpi(ULONG IntId, A740_IRQ_SAMPLE *Sample)
+{
+    HwReadGicSpiState(IntId, &Sample->Enabled, &Sample->Pending, &Sample->Active);
+    HwReadGicSpiDetail(IntId, &Sample->Ctlr, &Sample->Group, &Sample->Priority,
+                       &Sample->Config, &Sample->Router);
+}
+
+/* The owner has confirmed a lost IRQ, masked the source and flushed the
+ * mask write. Re-sample after the mask, since an ISR or deassertion may
+ * already have retired it. A level still asserted must remain pending. */
+static NTSTATUS HwClearMaskedSpi(ULONG IntId)
+{
+    NT_ASSERT(IntId == A740_GIC_INTID_GPU || IntId == A740_GIC_INTID_MDSS);
+    A740_IRQ_SAMPLE s;
+    DsbSy();
+    HwSampleSpi(IntId, &s);
+    if (!HwStalledSpi(&s)) return STATUS_NOT_FOUND;
+    W32(g_Gicd, UKE_GICD_ICPENDR + (IntId >> 5) * 4u, 1u << (IntId & 31u));
+    DsbSy();
+    HwReadGicSpiState(IntId, &s.Enabled, &s.Pending, &s.Active);
+    return s.Enabled && !s.Pending && !s.Active ? STATUS_SUCCESS : STATUS_DEVICE_BUSY;
+}
+
+BOOLEAN HwDpuIrqPending(VOID)
+{
+    A740_IRQ_SAMPLE s;
+    if (!HwEnterRuntime()) return FALSE;
+    HwSampleSpi(A740_GIC_INTID_MDSS, &s);
+    HwLeaveRuntime();
+    return HwStalledSpi(&s);
+}
+
+NTSTATUS HwClearStaleDpuPending(VOID)
+{
+    if (!HwEnterRuntime()) return STATUS_DEVICE_NOT_READY;
+    NTSTATUS st = HwClearMaskedSpi(A740_GIC_INTID_MDSS);
+    HwLeaveRuntime();
+    return st;
+}
+
 ULONG HwActiveLines(VOID)
 {
     ULONG gpu, mdss;
@@ -4144,9 +4197,7 @@ VOID HwLogDpuIrqState(VOID)
         HwLeaveRuntime();
         return;
     }
-    HwReadGicSpiState(A740_GIC_INTID_MDSS, &sample.Enabled, &sample.Pending, &sample.Active);
-    HwReadGicSpiDetail(A740_GIC_INTID_MDSS, &sample.Ctlr, &sample.Group, &sample.Priority,
-                       &sample.Config, &sample.Router);
+    HwSampleSpi(A740_GIC_INTID_MDSS, &sample);
     HwLeaveRuntime();
     LogPrint("disp: MDSS GIC en=%u pend=%u active=%u group=%u prio=0x%x cfg=%u router=0x%llx\n",
              sample.Enabled, sample.Pending, sample.Active, sample.Group, sample.Priority,
@@ -6745,6 +6796,9 @@ typedef struct {
     BOOLEAN IrqStall;
     ULONG IrqStallCount;
     A740_IRQ_SAMPLE IrqSample;
+#ifdef ADRENO_TARGET_UKE
+    NTSTATUS IrqRecovery;
+#endif
 } A740_FLUSH_CTX;
 
 static BOOLEAN HwSubmitAllowed(VOID)
@@ -6859,8 +6913,8 @@ static VOID HwCheckSubmitIrqDirql(A740_FLUSH_CTX *Fc)
                     mask & status & (A740_RBBM_INT_FENCE_BITS | A740_RBBM_INT_CP_SW);
     LONGLONG now = KeQueryPerformanceCounter(NULL).QuadPart;
 
-    /* Two separated observations of the same source without an ISR. This
-     * path only reads RBBM/GIC; the ISR and fence-arm code own IRQ ACKs. */
+    /* Two separated observations of the same source without an ISR.
+     * The ISR and fence-arm code retain ownership of RBBM ACKs. */
     if (pending && (pending & g_LastPendingIrqBits) != 0u && irqs == g_LastCheckedIrqCount &&
         g_QpcFrequency > 0 && now - g_PendingIrqQpc >= g_QpcFrequency / 1000) {
         HwSampleIrqDirql(&Fc->IrqSample);
@@ -6877,7 +6931,22 @@ static VOID HwCheckSubmitIrqDirql(A740_FLUSH_CTX *Fc)
             g_FirstIrqStall.After = Fc->IrqSample;
             g_FirstIrqStall.Valid = TRUE;
         }
-#ifndef ADRENO_TARGET_UKE
+#ifdef ADRENO_TARGET_UKE
+        Fc->IrqRecovery = STATUS_NOT_FOUND;
+        if (HwStalledSpi(&g_PendingIrqSample) && HwStalledSpi(&Fc->IrqSample) &&
+            Fc->IrqSample.Mask == mask &&
+            (Fc->IrqSample.Status & mask) == pending &&
+            (g_PendingIrqSample.Status & g_PendingIrqSample.Mask & pending)) {
+            /* Serialized with the KGSL ISR by DxgkCbSynchronizeExecution.
+             * Keep RBBM status latched so unmasking signals the same work. */
+            KgslW32(A740_RBBM_INT_MASK, 0u);
+            DsbSy();
+            Fc->IrqRecovery = KgslR32(A740_RBBM_INT_MASK) == 0u ?
+                              HwClearMaskedSpi(A740_GIC_INTID_GPU) : STATUS_DEVICE_BUSY;
+            KgslW32(A740_RBBM_INT_MASK, mask);
+            DsbSy();
+        }
+#else
         if (g_Gicd != NULL) {
             KgslW32(A740_RBBM_INT_MASK, 0u);
             DsbSy();
@@ -7212,6 +7281,9 @@ retry_context:
         LogPrint("hw: pending SPI 300 seq=%u status=%x mask=%x gic=%u/%u/%u samples=%u\n",
                  seq, fc.IrqSample.Status, fc.IrqSample.Mask, fc.IrqSample.Enabled,
                  fc.IrqSample.Pending, fc.IrqSample.Active, fc.IrqStallCount);
+#ifdef ADRENO_TARGET_UKE
+        LogPrint("hw: KGSL masked rearm seq=%u status=0x%08x\n", seq, fc.IrqRecovery);
+#endif
     }
     if (logSwitch) {
         LogPrint("hw: CP_SMMU_TABLE_UPDATE emitted (asid=%u ttbr0=0x%llx dw=%u seq=%u)\n",

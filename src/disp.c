@@ -2495,7 +2495,7 @@ static VOID VsyncTimerCb(PEX_TIMER Timer, PVOID Ctx)
 
 #ifdef ADRENO_TARGET_UKE
 /* Message 0 and the DPU line may have different interrupt locks and DIRQLs.
- * Hold this short lock at HIGH_LEVEL for TOP0 MMIO and state only. The display
+ * Hold this short lock at HIGH_LEVEL for IRQ MMIO and state only. The display
  * spin lock, WDDM callbacks, DPC delivery, and timer APIs run outside it. */
 static volatile LONG g_WaveLock;
 static volatile LONG g_WaveVblank;
@@ -2814,6 +2814,8 @@ static VOID DispWaveThread(PVOID Context)
         ULONG reasons[2];
         ULONG enabledAtExpiry[2] = { 0 }, statusAtExpiry[2] = { 0 }, frameAtExpiry[2] = { 0 };
         BOOLEAN expired[2] = { FALSE };
+        BOOLEAN checkedPending = FALSE;
+        NTSTATUS pendingStatus = STATUS_NOT_FOUND;
         KIRQL vsIrql;
         KeAcquireSpinLock(&g_VsyncLock, &vsIrql);
         uint64_t now = (uint64_t)KeQueryPerformanceCounter(NULL).QuadPart;
@@ -2830,6 +2832,11 @@ static VOID DispWaveThread(PVOID Context)
                     enabledAtExpiry[target] = MmioR32(g_MdpVa, UKE_DPU_INTR_ENABLE);
                     statusAtExpiry[target] = MmioR32(g_MdpVa, UKE_DPU_INTR_STATUS);
                     frameAtExpiry[target] = MmioR32(g_MdpVa, kWaveFrame[target]);
+                    v->pendingAtExpiry = target == 0u && !g_DpActive &&
+                        g_WaveOwned == kWaveIrq[target] &&
+                        A740VblankLostLine(v, kWaveIrq[target], enabledAtExpiry[target],
+                                           statusAtExpiry[target], frameAtExpiry[target]) &&
+                        HwDpuIrqPending();
                 }
                 DispWaveReleaseIrqLocked(kWaveIrq[target], ready);
                 DispWavePublishLocked(target, WaveTimeout);
@@ -2848,6 +2855,14 @@ static VOID DispWaveThread(PVOID Context)
                     A740VblankReprobe(v, reasons[target] == WaveTimeout,
                                       MmioR32(g_MdpVa, kWaveFrame[target]), now,
                                       (uint64_t)g_WaveQpcFrequency * A740_VBLANK_PROBE_MS / 1000u)) {
+                    /* The first software delivery separates the two samples.
+                     * Only this panel may own MDSS and all sources must now
+                     * be masked. Keep software timing until two new edges. */
+                    if (snapshot[target].pendingAtExpiry && !g_DpActive &&
+                        !enabled && !g_WaveOwned && !g_WaveDeferredMask) {
+                        checkedPending = TRUE;
+                        pendingStatus = HwClearStaleDpuPending();
+                    }
                     DispWaveArmIrqLocked(target, enabled);
                     DispWavePublishLocked(target, WaveNoFailure);
                 }
@@ -2862,6 +2877,9 @@ static VOID DispWaveThread(PVOID Context)
         }
         KeReleaseSpinLock(&g_VsyncLock, vsIrql);
 
+        if (checkedPending) {
+            LogPrint("disp: MDSS masked rearm status=0x%08x\n", pendingStatus);
+        }
         for (ULONG target = 0; target < RTL_NUMBER_OF(logged); ++target) {
             const A740_VBLANK *v = &snapshot[target];
             if (logged[target].mode != v->mode || logged[target].started != v->started ||

@@ -156,9 +156,51 @@ static void test_irq_routing(void)
     assert(A740InterruptLine(8, 8, 0x73, 0) == A740_IRQ_UNKNOWN);
 }
 
+static void test_panel_pending_while_scanning(void)
+{
+    const uint32_t panel = 1u << 27, dp = 1u << 25;
+    A740_VBLANK v = { 0 };
+    A740VblankStart(&v, 1, 100, 150);
+    assert(!A740VblankPulse(&v, 7281, 108, 100));
+    assert(A740VblankPulse(&v, 7282, 116, 100));
+    v.activeLines = A740_IRQ_DPU;
+    A740VblankDelivered(&v, 117, 100);
+    assert(!A740VblankLostLine(&v, panel, panel, panel, 7295));
+    assert(A740VblankExpire(&v, 217));
+    assert(!A740VblankLostLine(&v, panel, panel | dp, panel, 7295));
+    assert(!A740VblankLostLine(&v, panel, panel, dp, 7295));
+    assert(!A740VblankLostLine(&v, panel, panel, UINT32_MAX, 7295));
+    assert(!A740VblankLostLine(&v, panel, panel, panel, UINT32_MAX));
+    assert(!A740VblankLostLine(&v, panel, panel, panel, 7282));
+    v.activeLines = A740_IRQ_KGSL;
+    assert(!A740VblankLostLine(&v, panel, panel, panel, 7295));
+    v.activeLines = A740_IRQ_DPU;
+    v.lastDelivery = 115;
+    assert(!A740VblankLostLine(&v, panel, panel, panel, 7295));
+    v.lastDelivery = 117;
+    /* TOP0 can have latched, disabled bits from unrelated blocks. */
+    assert(A740VblankLostLine(&v, panel, panel, 0x28000300u, 7295));
+    v.pendingAtExpiry = 1;
+    assert(A740VblankFallbackDelivered(&v, 218));
+    assert(A740VblankReprobe(&v, 1, 7295, 218, 150));
+    assert(v.reprobed && !v.pendingAtExpiry);
+    assert(!A740VblankPulse(&v, 7296, 226, 100));
+    assert(A740VblankPulse(&v, 7297, 234, 100));
+    for (uint32_t t = 234; t <= 1218; t += 8) {
+        if (t > 234) assert(A740VblankPulse(&v, 7297 + (t - 234) / 8, t, 100));
+        A740VblankDelivered(&v, t, 100);
+        assert(v.reprobed == (t < 1218));
+    }
+    v.pendingAtExpiry = 1;
+    A740VblankStop(&v);
+    A740VblankStart(&v, 1, 1240, 150);
+    assert(!v.pendingAtExpiry && !v.activeLines && !v.reprobed);
+}
+
 int main(void)
 {
     test_irq_routing();
+    test_panel_pending_while_scanning();
     test_legacy_and_owned_bits();
     test_two_targets_and_fallback();
     test_probe_and_storm();
