@@ -3402,6 +3402,7 @@ static BOOLEAN           g_HwMemRundownArmed = FALSE;
 
 static __inline BOOLEAN HwAcquireMemRef(VOID)
 {
+    NT_ASSERT(KeGetCurrentIrql() <= DISPATCH_LEVEL);
     return (g_HwMemRundownInit && ExAcquireRundownProtection(&g_HwMemRundown)) ? TRUE : FALSE;
 }
 
@@ -3684,6 +3685,7 @@ static BOOLEAN HwStartLocked(VOID)
     ULONGLONG ecatsPa = 0ULL;
 
     if (g_HwReady) return TRUE;
+    const BOOLEAN retained = g_DefaultAs != NULL;
     g_CpHalted = FALSE;
     g_Cb0SafeFree = TRUE;
     fwBuf = (PUCHAR)ExAllocatePool2(POOL_FLAG_NON_PAGED, 131072u, A740_POOL_TAG);
@@ -3837,6 +3839,11 @@ static BOOLEAN HwStartLocked(VOID)
         }
     }
 
+    /* The old rings are quiesced. Reset the software stamps before
+     * publishing readiness. A submit completing on the new rings must
+     * never have its producer or scanout fence cleared by this reset. */
+    if (retained) MsmResetSubmissionState();
+
     KeWaitForSingleObject(&g_DcvsLock, Executive, KernelMode, FALSE, NULL);
     if (!g_HwMemRundownInit) {
         ExInitializeRundownProtection(&g_HwMemRundown);
@@ -3872,7 +3879,7 @@ static BOOLEAN HwStartLocked(VOID)
     }
 
 fail:
-    if (!ok) HwStopLocked();
+    if (!ok) HwStopLockedEx(retained);
     ExFreePoolWithTag(fwBuf, A740_POOL_TAG);
     return ok;
 }
@@ -4877,6 +4884,7 @@ static BOOLEAN HwIsFenceDoneOnline(ULONG Fence)
     const volatile ULONG *memptrs = g_MemptrsVa;
     ULONG count = min(g_ActiveRings, A740_NR_RINGS);
     if (memptrs == NULL) return FALSE;
+    DmbSy();
     if (count <= 1u) return (LONG)(memptrs[MEMPTRS_RING(0u) + MEMPTRS_OFF_FENCE_BR] - Fence) >= 0;
 
     ULONGLONG tag = (ULONGLONG)InterlockedCompareExchange64(&g_FenceRingTab[Fence & A740_FENCE_RING_MASK], 0, 0);
@@ -4913,29 +4921,16 @@ static ULONG HwCompletedFenceWithMemptrs(volatile ULONG *memptrs, ULONG activeRi
 
 static BOOLEAN HwIsFenceDone(ULONG Fence)
 {
-    BOOLEAN done = FALSE;
     if (Fence == 0u) return TRUE;
-    if (!g_HwReady || !HwAcquireMemRef()) return FALSE;
-    volatile ULONG *memptrs = g_MemptrsVa;
-    ULONG activeRings = g_ActiveRings;
-    if (activeRings > A740_NR_RINGS) activeRings = A740_NR_RINGS;
-    if (g_HwReady && memptrs != NULL) {
-        DmbSy();
-        if (activeRings <= 1u) {
-            done = ((LONG)(memptrs[MEMPTRS_RING(0u) + MEMPTRS_OFF_FENCE_BR] - Fence) >= 0);
-        } else {
-            /* Check exact owning ring only when tagged entry matches Fence (prevents 1024-wrap aliasing!) */
-            ULONGLONG tag = (ULONGLONG)InterlockedCompareExchange64(&g_FenceRingTab[Fence & A740_FENCE_RING_MASK], 0, 0);
-            ULONG r = A740FenceTaggedRing(tag, Fence, activeRings);
-            DmbSy();
-            if (r != A740_NO_RING && r < activeRings) {
-                done = ((LONG)(memptrs[MEMPTRS_RING(r) + MEMPTRS_OFF_FENCE_BR] - Fence) >= 0);
-            } else {
-                done = ((LONG)(HwCompletedFenceWithMemptrs(memptrs, activeRings) - Fence) >= 0);
-            }
-        }
-    }
-    HwReleaseMemRef();
+
+    /* A WDDM MMIO flip may run at DIRQL, where kernel rundown
+     * protection is unavailable. The ISR gate also drains before ring teardown.
+     * Both paths must use exactly the same tagged-ring completion test. */
+    BOOLEAN deviceIrql = KeGetCurrentIrql() > DISPATCH_LEVEL;
+    if (deviceIrql ? !HwEnterRuntime() : !HwAcquireMemRef()) return FALSE;
+    BOOLEAN done = g_HwReady && HwIsFenceDoneOnline(Fence);
+    if (deviceIrql) HwLeaveRuntime();
+    else HwReleaseMemRef();
     return done;
 }
 
@@ -5427,8 +5422,8 @@ NTSTATUS HwAdapterResume(VOID)
     }
     KeReleaseMutex(&g_HwLock, FALSE);
     if (restarted) {
-        MsmRemapAllBos();
         HwWakeFenceWaiters(TRUE);
+        MsmNotifyScanout();
     }
     HwDcvsWake();
     return ok ? STATUS_SUCCESS : STATUS_DEVICE_HARDWARE_ERROR;
@@ -5893,8 +5888,8 @@ static BOOLEAN HwRecoverInternal(BOOLEAN PreemptOnly, ULONG TimeoutFence, ULONG 
          HwStartLocked();
     KeReleaseMutex(&g_HwLock, FALSE);
     if (ok) {
-        MsmRemapAllBos();
         HwWakeFenceWaiters(TRUE);
+        MsmNotifyScanout();
     }
     LogFlush();
     return ok;

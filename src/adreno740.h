@@ -164,6 +164,7 @@ typedef struct _A740_BO {
     volatile LONG ActiveAsids[A740_BO_MAX_ACTIVE_ASIDS]; /* Lock-free per-device ASIDs (incl. VM_BIND / SET_IOVA) for DIRQL fence sync */
     ULONG      LastFence;
     ULONG      LastRing;   /* Ring (0..3) that stamped LastFence, or 0xFFFFFFFFu if none */
+    volatile ULONG PinGeneration; /* Changes on the last unpin, before publishing idle. */
     volatile ULONG SubmitPins; /* Count of in-flight Submit() calls between Phase 1 and Phase 3 */
     LIST_ENTRY Maps;
     LIST_ENTRY Vmas;
@@ -429,7 +430,7 @@ BOOLEAN  MsmWantWcForVidMm(SIZE_T AlignedSize, ULONG GemFlags, BOOLEAN IsCritica
 A740_BO *MsmBoAcquireVidMmShell(ULONG Handle, SIZE_T ExpectedSize);
 NTSTATUS MsmBoVidMmCommitPages(A740_BO *Bo, PMDL Mdl);
 NTSTATUS MsmBoVidMmEvictPages(A740_BO *Bo);
-VOID     MsmRemapAllBos(VOID);
+VOID     MsmResetSubmissionState(VOID);
 VOID     MsmClearAllMdssIovas(VOID);
 A740_BO *MsmBoAcquire(ULONG Name);
 VOID     MsmBoRelease(A740_BO *Bo);

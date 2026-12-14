@@ -711,13 +711,14 @@ static NTSTATUS BoDrainPinsLocked(A740_BO *Bo, ULONGLONG Deadline)
 
 /* The ring in the tag determines completion. Waiting for a newer tag on
  * a different ring does not retire this tag. The caller holds no BO lock. */
-static NTSTATUS BoWaitFences(const MSM_BO_FENCES *Set, ULONG Fence, ULONGLONG Deadline)
+static NTSTATUS BoWaitFences(const MSM_BO_FENCES *Set, ULONG Fence, ULONGLONG Deadline,
+                             BOOLEAN RecoverOnTimeout)
 {
     while (Fence) {
         ULONGLONG now = A740Time100ns();
         if (now >= Deadline) return STATUS_IO_TIMEOUT;
         ULONG remainingMs = (ULONG)((Deadline - now + 9999u) / 10000u);
-        if (!HwWaitFence(Fence, remainingMs))
+        if (!HwWaitFenceEx(Fence, remainingMs, RecoverOnTimeout))
             return HwWedged() ? STATUS_DEVICE_HARDWARE_ERROR : STATUS_IO_TIMEOUT;
         Fence = MsmPendingFence(Set, BoFenceDone);
     }
@@ -726,20 +727,20 @@ static NTSTATUS BoWaitFences(const MSM_BO_FENCES *Set, ULONG Fence, ULONGLONG De
 
 /* Snapshot after submit has published all stamps. Wait outside g_BoLock
  * against one deadline. New explicit users require a fresh snapshot. */
-static NTSTATUS BoDrainAccessLocked(A740_BO *Bo, const A740_AS *As)
+static NTSTATUS BoDrainAccessLocked(A740_BO *Bo, const A740_AS *As, ULONGLONG Deadline,
+                                    BOOLEAN RecoverOnTimeout)
 {
-    ULONGLONG deadline = A740Time100ns() + MSM_BO_IDLE_TICKS;
     for (;;) {
-        NTSTATUS st = BoDrainPinsLocked(Bo, deadline);
+        NTSTATUS st = BoDrainPinsLocked(Bo, Deadline);
         if (!NT_SUCCESS(st)) return st;
-        ULONG last = Bo->LastFence;
+        ULONG generation = Bo->PinGeneration;
         MSM_BO_FENCES set = BoGatherFencesLocked(Bo, As);
         ULONG fence = MsmPendingFence(&set, BoFenceDone);
         if (!fence) return STATUS_SUCCESS;
         KeReleaseMutex(&g_BoLock, FALSE);
-        st = BoWaitFences(&set, fence, deadline);
+        st = BoWaitFences(&set, fence, Deadline, RecoverOnTimeout);
         KeWaitForSingleObject(&g_BoLock, Executive, KernelMode, FALSE, NULL);
-        if (!NT_SUCCESS(st) || (!Bo->SubmitPins && Bo->LastFence == last)) return st;
+        if (!NT_SUCCESS(st) || (!Bo->SubmitPins && Bo->PinGeneration == generation)) return st;
     }
 }
 
@@ -767,7 +768,7 @@ static VOID BoFreeLockedEx(A740_BO *Bo, BOOLEAN ForceCleanup, BOOLEAN ReplaceWit
     if (!ForceCleanup) {
         NT_ASSERT(Bo->Refs == 0);
         Bo->Refs = 1;
-        NTSTATUS st = BoDrainAccessLocked(Bo, NULL);
+        NTSTATUS st = BoDrainAccessLocked(Bo, NULL, A740Time100ns() + MSM_BO_IDLE_TICKS, TRUE);
         if (!NT_SUCCESS(st)) {
             /* Keep the final reference until the GPU has been quiesced. */
             LogPrint("msm: retain BO %u (GPU drain failed 0x%08x)\n", Bo->Handle, st);
@@ -856,13 +857,16 @@ static VOID BoFreeLocked(A740_BO *Bo, BOOLEAN ForceCleanup)
 /* Protect an MDL while dropping g_BoLock for page table or ring work. */
 static VOID BoPinLocked(A740_BO *Bo)
 {
-    Bo->SubmitPins++;
+    WriteULongRelease(&Bo->SubmitPins, Bo->SubmitPins + 1u);
 }
 
 static VOID BoUnpinLocked(A740_BO *Bo)
 {
     NT_ASSERT(Bo->SubmitPins != 0u);
-    if (--Bo->SubmitPins == 0u && Bo->WakeOnUnpin) {
+    ULONG remaining = Bo->SubmitPins - 1u;
+    if (!remaining) WriteULongRelease(&Bo->PinGeneration, Bo->PinGeneration + 1u);
+    WriteULongRelease(&Bo->SubmitPins, remaining);
+    if (!remaining && Bo->WakeOnUnpin) {
         Bo->WakeOnUnpin = FALSE;
         KeSetEvent(&Bo->PinsIdle, IO_NO_INCREMENT, FALSE);
     }
@@ -1102,15 +1106,21 @@ static VOID MsmSleepUs(ULONG Us)
 }
 
 /* A concurrent close may leave the wait itself holding the last reference. */
-static NTSTATUS BoWaitInFlightLocked(A740_BO *Bo, A740_AS *As)
+static NTSTATUS BoWaitUntilLocked(A740_BO *Bo, A740_AS *As, ULONGLONG Deadline,
+                                  BOOLEAN RecoverOnTimeout)
 {
     ++Bo->Refs;
-    NTSTATUS st = BoDrainAccessLocked(Bo, As);
+    NTSTATUS st = BoDrainAccessLocked(Bo, As, Deadline, RecoverOnTimeout);
     if (--Bo->Refs == 0) {
         BoFreeLocked(Bo, FALSE);
         return NT_SUCCESS(st) ? STATUS_INVALID_HANDLE : st;
     }
     return st;
+}
+
+static NTSTATUS BoWaitInFlightLocked(A740_BO *Bo, A740_AS *As)
+{
+    return BoWaitUntilLocked(Bo, As, A740Time100ns() + MSM_BO_IDLE_TICKS, TRUE);
 }
 
 static VOID BoDetachAsVmaLocked(A740_BO *Bo, A740_AS *As, PLIST_ENTRY OutList)
@@ -3861,6 +3871,13 @@ static NTSTATUS Submit(struct drm_msm_gem_submit *A, PVOID Owner, A740_SUBMIT_TI
         BOOLEAN compositor = (BOOLEAN)(targetRing == 0u && OwnerIsCritical(Owner));
         ULONG deferredCount = 0u;
         SubmitLock(&g_BoLock, Timing ? &Timing->BoLock : NULL);
+        /* A reset can overtake the completion between the hardware
+         * enqueue and this lock. Do not publish an old FIFO into a new one. */
+        if (queueTag != HwQueueTag(submitPrio)) {
+            KeReleaseMutex(&g_BoLock, FALSE);
+            st = STATUS_DEVICE_HARDWARE_ERROR;
+            goto unpin;
+        }
         /* Hardware submission and BO stamping use different locks. A delayed
          * submitter must not roll the published compositor fence backwards. */
         ULONG prevDwm = (ULONG)g_DwmLastRing0Fence;
@@ -4058,7 +4075,7 @@ static NTSTATUS VmBind(struct drm_msm_vm_bind *A, PVOID Owner)
             MSM_BO_FENCES set = { 0 };
             BoGatherAsFences(&set, targetAs);
             st = BoWaitFences(&set, MsmPendingFence(&set, BoFenceDone),
-                              A740Time100ns() + MSM_BO_IDLE_TICKS);
+                              A740Time100ns() + MSM_BO_IDLE_TICKS, TRUE);
             if (!NT_SUCCESS(st)) break;
             waitedAsFence = TRUE;
         }
@@ -4588,31 +4605,17 @@ NTSTATUS MsmEscape(struct topazgpu_escape *E, PVOID Owner)
         if (bo == NULL) {
             st = STATUS_INVALID_HANDLE;
         } else if (p->op & MSM_PREP_NOSYNC) {
-            st = (bo->SubmitPins == 0u &&
-                  (bo->LastFence == 0u || HwIsFenceDonePublic(bo->LastFence)))
-                 ? STATUS_SUCCESS : STATUS_DEVICE_BUSY;
+            st = !bo->SubmitPins && BoFencesIdleLocked(bo) ? STATUS_SUCCESS : STATUS_DEVICE_BUSY;
+        } else if (p->timeout.tv_nsec < 0 || p->timeout.tv_nsec >= 1000000000LL) {
+            st = STATUS_INVALID_PARAMETER;
         } else {
-            ULONG waitIter = 0u;
-            while (bo->SubmitPins > 0u && waitIter++ < 2000u) {
-                bo->Refs++;
-                KeReleaseMutex(&g_BoLock, FALSE);
-                MsmSleepUs(500u);
-                KeWaitForSingleObject(&g_BoLock, Executive, KernelMode, FALSE, NULL);
-                if (--bo->Refs == 0) {
-                    BoFreeLocked(bo, FALSE);
-                    bo = NULL;
-                    break;
-                }
-            }
-            if (bo == NULL) {
-                st = STATUS_INVALID_HANDLE;
-                break;
-            }
-            ULONG fence = bo->LastFence;
+            /* Respect the original CPU_PREP budget across both pin and
+             * per-ring waits. A short user deadline is not a GPU hang. */
+            ULONG waitMs = ComputeWaitMs(&p->timeout);
+            ULONGLONG deadline = A740Time100ns() + (ULONGLONG)waitMs * 10000ULL;
+            st = BoWaitUntilLocked(bo, NULL, deadline, waitMs >= 5000u);
             KeReleaseMutex(&g_BoLock, FALSE);
-            st = HwWaitFence(fence, 5000u) ? STATUS_SUCCESS
-                 : (HwWedged() ? STATUS_DEVICE_HARDWARE_ERROR : STATUS_TIMEOUT);
-            E->ret = (st == STATUS_TIMEOUT) ? -110 : NtStatusToErrno(st);
+            E->ret = st == STATUS_IO_TIMEOUT ? -110 : NtStatusToErrno(st);
             return STATUS_SUCCESS;
         }
         break;
@@ -5169,10 +5172,20 @@ BOOLEAN MsmTryPresentReady(A740_ALLOCATION *Al)
     LARGE_INTEGER zero = {0};
     if (passive && KeWaitForSingleObject(&g_BoLock, Executive, KernelMode, FALSE, &zero) != STATUS_SUCCESS)
         return FALSE;
-    ULONG fence = MsmReadPresentFence(Al, passive);
-    BOOLEAN pinned = (BOOLEAN)(Al->Bo && Al->Bo->SubmitPins);
-    if (passive) KeReleaseMutex(&g_BoLock, FALSE);
-    return !pinned && (!fence || HwIsFenceDonePublic(fence));
+    A740_BO *bo = Al->Bo;
+    /* A producer can both pin and unpin between two lockless reads of
+     * SubmitPins. Reject a snapshot spanning that publication as well. */
+    ULONG generation = bo && !passive ? ReadULongAcquire(&bo->PinGeneration) : 0u;
+    BOOLEAN stable = !bo || !ReadULongAcquire(&bo->SubmitPins);
+    ULONG fence = stable ? MsmReadPresentFence(Al, passive) : 0u;
+    if (passive) {
+        KeReleaseMutex(&g_BoLock, FALSE);
+    } else if (bo && stable) {
+        KeMemoryBarrier();
+        stable = !ReadULongAcquire(&bo->SubmitPins) &&
+                 generation == ReadULongAcquire(&bo->PinGeneration);
+    }
+    return stable && (!fence || HwIsFenceDonePublic(fence));
 }
 
 static ULONG MsmBoLastFenceFast(A740_BO *Bo)
@@ -5344,17 +5357,15 @@ A740_BO *MsmBoCreateContiguous(SIZE_T Size)
     return bo;
 }
 
-VOID MsmRemapAllBos(VOID)
+VOID MsmResetSubmissionState(VOID)
 {
     PLIST_ENTRY e;
     ULONG cleared = 0;
 
-    if (g_Bos.Flink == NULL) {
-        return;
-    }
-    /* Because HwRecover() preserves g_DefaultAs and all per-process A740_AS TTBR0 page tables
-     * in physical RAM, we only need to clear stale LastFence counters and reset g_LastSubmitOwner
-     * so the next submit re-emits CP_SMMU_TABLE_UPDATE cleanly! */
+    /* g_HwLock -> g_BoLock, before opening the runtime gate. Submission
+     * and fence waits release g_BoLock before taking g_HwLock. The GPU
+     * address spaces and their page tables survive S4 and recovery. */
+    NT_ASSERT(!HwReady());
     KeWaitForSingleObject(&g_BoLock, Executive, KernelMode, FALSE, NULL);
     for (e = g_Bos.Flink; e != &g_Bos; e = e->Flink) {
         A740_BO *bo = CONTAINING_RECORD(e, A740_BO, Link);
@@ -5369,7 +5380,6 @@ VOID MsmRemapAllBos(VOID)
     }
     g_LastSubmitOwner = NULL;
     KeReleaseMutex(&g_BoLock, FALSE);
-    MsmNotifyScanout();
     LogPrint("msm: post-recovery BO state refreshed (bos=%u, TTBR0 pagetables preserved)\n", cleared);
 }
 
@@ -5427,8 +5437,9 @@ static NTSTATUS VidMmBeginPagingLocked(A740_BO *Bo)
 {
     NT_ASSERT(!Bo->VidMmPaging);
     Bo->VidMmPaging = TRUE;
-    NTSTATUS st = Bo->VidMmResident ? BoDrainAccessLocked(Bo, NULL) :
-                                     BoDrainPinsLocked(Bo, A740Time100ns() + MSM_BO_IDLE_TICKS);
+    ULONGLONG deadline = A740Time100ns() + MSM_BO_IDLE_TICKS;
+    NTSTATUS st = Bo->VidMmResident ? BoDrainAccessLocked(Bo, NULL, deadline, TRUE) :
+                                     BoDrainPinsLocked(Bo, deadline);
     if (!NT_SUCCESS(st)) Bo->VidMmPaging = FALSE;
     return st;
 }
