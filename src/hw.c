@@ -279,6 +279,8 @@ static struct {
     ULONG IdleWptr;
     LONGLONG IdleSince;
     LONGLONG Started;
+    LONGLONG Ring0Queued;
+    A740_RING_WAITS Ring0Waits;
 } g_Preempt;
 static LONGLONG g_QpcFrequency;
 #define A740_PREEMPT_IDLE_TIMEOUT_MS 20u
@@ -2701,6 +2703,8 @@ static BOOLEAN ProgramA740AndStartCpLocked(PUCHAR fwBuf)
     g_Preempt.Src = A740_NO_RING;
     g_Preempt.Dst = A740_NO_RING;
     g_Preempt.RecWptr = 0u;
+    g_Preempt.Ring0Queued = 0;
+    RtlZeroMemory(&g_Preempt.Ring0Waits, sizeof(g_Preempt.Ring0Waits));
     InterlockedExchange64(&g_PreemptDeadlineQpc, 0);
     InterlockedExchange(&g_PreemptState, A740_PREEMPT_NONE);
     /* Exact mainline a7xx_patch_pwrup_reglist() (a6xx_gpu.c:809-879):
@@ -4490,6 +4494,9 @@ static BOOLEAN HwCheckPreemptDirql(ULONG Generation, A740_TRACE_SOURCE Source)
     }
 
     if (result == A740_SWITCH_COMPLETE) {
+        if (dst == 0u && g_Preempt.Ring0Queued)
+            A740RingWaitEnd(&g_Preempt.Ring0Waits, &g_Preempt.Ring0Queued,
+                            KeQueryPerformanceCounter(NULL).QuadPart, g_QpcFrequency);
         HwSetRingEntryDirql(dst, g_PreemptRecVa[dst]->rptr);
         g_CurRing = dst;
         InterlockedExchange64(&g_PreemptDeadlineQpc, 0);
@@ -6804,6 +6811,7 @@ typedef struct {
     BOOLEAN IrqStall;
     ULONG IrqStallCount;
     A740_IRQ_SAMPLE IrqSample;
+    A740_RING_WAITS Ring0Waits;
 #ifdef ADRENO_TARGET_UKE
     NTSTATUS IrqRecovery;
 #endif
@@ -7026,7 +7034,14 @@ static BOOLEAN HwSubmitFlushSyncCb(PVOID Context)
     g_RingWptr[r] = fc->NewWptr;
     InterlockedExchange((volatile LONG *)&g_RingSubmittedFence[r], (LONG)fc->Seq);
     InterlockedExchange(&g_LastSubmittedFence, (LONG)fc->Seq);
-    InterlockedExchange64(&g_DcvsLastAcceptedQpc, KeQueryPerformanceCounter(NULL).QuadPart);
+    LONGLONG accepted = KeQueryPerformanceCounter(NULL).QuadPart;
+    InterlockedExchange64(&g_DcvsLastAcceptedQpc, accepted);
+    if (r == 0u && g_ActiveRings > 1u && g_CurRing != 0u)
+        A740RingWaitBegin(&g_Preempt.Ring0Queued, accepted);
+    if (g_Preempt.Ring0Waits.count >= 64u) {
+        fc->Ring0Waits = g_Preempt.Ring0Waits;
+        RtlZeroMemory(&g_Preempt.Ring0Waits, sizeof(g_Preempt.Ring0Waits));
+    }
     g_RingRestoreWptr[r] = TRUE;
     DsbSy();
 
@@ -7290,6 +7305,13 @@ retry_context:
     ULONGLONG logTtbr0 = targetAs ? targetAs->L1Pa : 0ULL;
     KeReleaseMutex(&g_HwLock, FALSE);
 
+    if (fc.Ring0Waits.count && g_QpcFrequency > 0) {
+        const A740_RING_WAITS *w = &fc.Ring0Waits;
+        LogPrint("hw: ring0-wait-us n=%u mean=%llu max=%llu missed120=%u missed60=%u missed30=%u\n",
+                 w->count, w->total * 1000000ULL / (ULONGLONG)g_QpcFrequency / w->count,
+                 w->peak * 1000000ULL / (ULONGLONG)g_QpcFrequency,
+                 w->over8ms, w->over16ms, w->over33ms);
+    }
     if (fc.IrqStall) {
         LogPrint("hw: pending SPI 300 seq=%u status=%x mask=%x gic=%u/%u/%u samples=%u\n",
                  seq, fc.IrqSample.Status, fc.IrqSample.Mask, fc.IrqSample.Enabled,

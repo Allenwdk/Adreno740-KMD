@@ -116,6 +116,7 @@ typedef struct _A740_BO_VMA {
     BOOLEAN    Softpinned;
     BOOLEAN    PtesMapped;
     BOOLEAN    WsiProducer; /* This mapping publishes completed WSI images. */
+    BOOLEAN    WsiCompositor; /* Proven Ring 0 reader of a published image. */
 } A740_BO_VMA;
 
 #define A740_BO_MAX_ACTIVE_ASIDS 4u
@@ -187,6 +188,9 @@ typedef struct _A740_ALLOCATION {
     SIZE_T                Size;
     A740_BO              *Bo;
     volatile LONG64       WsiReadySerial; /* Cleared on retirement or reset. */
+    HANDLE                WsiProducerPid;
+    ULONG                 WsiReadFence; /* First compositor read after publication. */
+    BOOLEAN               WsiRecycled;  /* Observed DXGI replacement on this mapping pair. */
     struct _A740_PROCESS *VidMmOwnerProcess;
     LIST_ENTRY            VidMmProcLink;
     volatile ULONG64      VidMmGpuVa;

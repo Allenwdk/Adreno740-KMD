@@ -3,7 +3,7 @@
 > [!CAUTION]
 > **分发声明：请勿将本项目及其发布文件发布或转载至酷安，严禁使用任何中国的网盘进行分发。**
 
-Native WDDM 2.7 Kernel-Mode Display and 3D Driver (`Adreno732.sys`, `v2.19.4.3`) for Qualcomm Adreno 732 (`SM7675` / Cliffs) on Windows 11 ARM64 (Xiaomi Pad 7 `uke`).
+Native WDDM 2.7 Kernel-Mode Display and 3D Driver (`Adreno732.sys`, `v2.19.4.4`) for Qualcomm Adreno 732 (`SM7675` / Cliffs) on Windows 11 ARM64 (Xiaomi Pad 7 `uke`).
 
 This repository is the dedicated **`AGPL-3.0-or-later`** companion GPU repository for [`MuxYang/uke-woa-repository`](https://github.com/MuxYang/uke-woa-repository) (MIT) and [`MuxYang/Mu-Silicium-uke`](https://github.com/MuxYang/Mu-Silicium-uke) (`BSD-2-Clause-Patent`). Keeping it in a separate fork preserves upstream git history for rebasing against [`SharkyWoA/Adreno740-KMD`](https://github.com/SharkyWoA/Adreno740-KMD) and [`Allenwdk/Adreno740-KMD`](https://github.com/Allenwdk/Adreno740-KMD) without introducing AGPL code into the MIT platform driver tree.
 
@@ -22,6 +22,8 @@ This repository is the dedicated **`AGPL-3.0-or-later`** companion GPU repositor
   - KGSL tracks each interrupt stall from a fresh controller snapshot. Only sources pending throughout the observation window without an intervening ISR qualify for recovery. The first diagnostic report stays intact until the next runtime start.
   - Node 0 `TELM` tracks work submitted through the Mesa escape path. The driver captures the process's hardware fence at render time and uses the GMU busy counter to account for work completed between markers. A flip, paging request, preemption or power change can interrupt the wait. Each marker covers at most 60 ms, so sparse submissions and competing workloads can still affect the Task Manager estimate.
   - For asynchronous Turnip presentation, escape `0x1009` checks the completed image fence before DXGI Present. The compositor can then sample the image without waiting for later frames on the producer queue. Other shared buffers retain their existing dependencies. On compositor `submit-us` samples, `wsi` counts eligible mappings and `peer` reports time waiting for other rings in microseconds. Run `python3 tests/test_wsi_handoff.py` to check publication, retirement, reset and teardown.
+  - On reacquire, `scanout-us dxgi=1` means Turnip observed a newer displayed ID on the same swapchain. The KMD reports `reclaimed=1` only when the owning process and serial match, the post-redirection Ring 0 fence has completed and scanout and submit pins have cleared. `pinned` and `redirect` count blocked samples. Allocation lifetime fences remain intact.
+  - Each `ring0-wait-us` record covers 64 verified switches into Ring 0. Timing runs from the first queued packet while another ring owns the GPU to confirmed Ring 0 ownership. The `missed120`, `missed60` and `missed30` fields count waits exceeding the respective refresh interval. One switch can serve several submissions.
   - Uke uses OPP2 (500 MHz) for both DCVS wake boost and the active floor. `EX_RUNDOWN_REF` protects in-flight Dxgk synchronization during teardown.
 
 ## Building on Windows (MSVC ARM64 + WDK 10.0.26100)
@@ -36,7 +38,7 @@ With local test-signing:
 powershell -ExecutionPolicy Bypass -File scripts/build_kmd_arm64.ps1 -OutDir out -Sign -CertThumbprint <SHA1>
 ```
 
-The script preprocesses its embedded ARMASM template with the SDK's `kxarm64.h` unwind macros and assembles it with `armasm64`. The template and the LLVM implementation in `src/smc_arm64.S` execute `SMC #0` and provide Windows ARM64 unwind records for `A740SmcCall`. The script compiles `src/adreno732.rc` and links the `2.19.4.3` version resource into the driver. Linux LLVM cross-builds use `src/smc_arm64.S` via [`Allenwdk/SharkyWoA-uke`](https://github.com/Allenwdk/SharkyWoA-uke).
+The script preprocesses its embedded ARMASM template with the SDK's `kxarm64.h` unwind macros and assembles it with `armasm64`. The template and the LLVM implementation in `src/smc_arm64.S` execute `SMC #0` and provide Windows ARM64 unwind records for `A740SmcCall`. The script compiles `src/adreno732.rc` and links the `2.19.4.4` version resource into the driver. Linux LLVM cross-builds use `src/smc_arm64.S` via [`Allenwdk/SharkyWoA-uke`](https://github.com/Allenwdk/SharkyWoA-uke).
 
 ### GPU runtime verification
 

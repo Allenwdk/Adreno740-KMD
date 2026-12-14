@@ -9,6 +9,7 @@ def main() -> None:
     code += msm[msm.index("typedef struct _SUBMIT_DEPS"):msm.index("static NTSTATUS SubmitWaitInputs(")]
     for signature in ("static VOID BoClearWsiLocked(", "static BOOLEAN BoHasExtraMappingsLocked(",
                       "static VOID BoUpdateSharedListLocked(", "static int MsmPublishWsiImage(",
+                      "static BOOLEAN MsmWsiSerialMatchesLocked(", "static BOOLEAN MsmConsumerBusyLocked(",
                       "static ULONG MsmReadPresentFence(", "static __u32 MsmSampleScanout(",
                       "VOID MsmBoRelease("):
         code += routine(msm, signature)
@@ -33,8 +34,9 @@ enum { FALSE, TRUE, STATUS_SUCCESS = 0, A740_NR_RINGS = 4, SYNCOBJ_MAX = 8, BO_M
 typedef struct link { struct link *Flink; } LIST_ENTRY, *PLIST_ENTRY;
 #define CONTAINING_RECORD(e,t,f) ((t *)((char *)(e) - offsetof(t,f)))
 #define RTL_NUMBER_OF(a) (sizeof(a) / sizeof((a)[0]))
+#define NT_ASSERT assert
 #define RtlZeroMemory(d,n) memset(d,0,n)
-#define InterlockedExchange(p,v) (*(p)=(v))
+#define InterlockedExchange(p,v) __atomic_exchange_n(p,v,__ATOMIC_SEQ_CST)
 #define InterlockedExchange64 InterlockedExchange
 #define InterlockedCompareExchange(p,a,b) __sync_val_compare_and_swap(p,b,a)
 #define InterlockedCompareExchange64 InterlockedCompareExchange
@@ -43,7 +45,12 @@ typedef struct link { struct link *Flink; } LIST_ENTRY, *PLIST_ENTRY;
 #define RemoveEntryList(entry) assert(0)
 #define KeWaitForSingleObject(p,a,b,c,d) lock(p,d)
 #define KeReleaseMutex(p,w) do {assert(*(p)); *(p)=0;} while (0)
-static int g_BoLock, g_SyncLock, reset, physical, consumer, d3;
+static int g_BoLock, g_SyncLock, reset, physical, d3, held=1;
+static LONG64 g_DwmFlipSnapshot;
+typedef uint64_t ULONGLONG;
+static void *pid=&held;
+#define PsGetCurrentProcessId() pid
+#define PsGetCurrentProcess() pid
 static int lock(int *p, LARGE_INTEGER *timeout) {
     if (*p && timeout) return 1;
     assert(!g_BoLock && !g_SyncLock);
@@ -51,11 +58,14 @@ static int lock(int *p, LARGE_INTEGER *timeout) {
     return 0;
 }
 typedef struct { ULONG ring[4]; } A740_AS;
-typedef struct { LIST_ENTRY Link; A740_AS *As; int PtesMapped, WsiProducer; } A740_BO_VMA;
+typedef struct { LIST_ENTRY Link; A740_AS *As; int PtesMapped, WsiProducer, WsiCompositor; } A740_BO_VMA;
 typedef struct alloc {
     struct topazgpu_alloc Desc;
     struct bo *Bo;
     LONG64 WsiReadySerial;
+    void *WsiProducerPid;
+    ULONG WsiReadFence;
+    int WsiRecycled;
 } A740_ALLOCATION;
 typedef struct bo {
     LIST_ENTRY Vmas, SharedLink;
@@ -69,6 +79,7 @@ typedef struct bo {
 typedef struct { int Active; PVOID Owner; ULONG fence; } A740_SYNCOBJ;
 typedef struct {
     int Registered, Wake, ConsumerFence, Physical, Consumer, Transient;
+    int DxgiReplaced, Reclaimed, Pinned, Redirected;
     __u64 PresentSerial;
 } MSM_SCANOUT_WAIT;
 static LIST_ENTRY g_SharedBos;
@@ -100,7 +111,7 @@ static A740_BO_VMA *BoFindVmaLocked(A740_BO *b,A740_AS *as) {
     return NULL;
 }
 static int DispScanoutBusy(A740_BO *b,int *v) {assert(b==&image);return *v=physical;}
-static int MsmConsumerBusyLocked(A740_BO *b) {return consumer || b->SubmitPins;}
+static int OwnProcessStillHoldsLocked(void *proc,A740_BO *b) {assert(b==&image && proc==pid);return held;}
 static ULONG BoMaxInFlightFenceLocked(A740_BO *b) {return b->LastFence;}
 static ULONG MsmBoLastFenceFast(A740_BO *b) {return b->LastFence;}
 """
@@ -181,18 +192,64 @@ int main(void) {
     int vsync=0;
     physical=1;
     assert(MsmSampleScanout(&w,42,&id,&vsync)==TOPAZGPU_SCANOUT_BUSY);
-    physical=0; consumer=1;
+    physical=0; image.ConsumerFence=14;
     assert(MsmSampleScanout(&w,42,&id,&vsync)==TOPAZGPU_SCANOUT_BUSY);
     assert(al.WsiReadySerial && w.Physical==1 && w.Consumer==1);
-    consumer=0; w.PresentSerial=1;
+    image.ConsumerFence=10; w.PresentSerial=1;
     assert(MsmSampleScanout(&w,42,&id,&vsync)==TOPAZGPU_SCANOUT_RETIRED && al.WsiReadySerial);
     w.PresentSerial=req.present_serial;
     assert(MsmSampleScanout(&w,42,&id,&vsync)==TOPAZGPU_SCANOUT_RETIRED && !al.WsiReadySerial);
     assert(MsmReadPresentFence(&al,FALSE)==13);
     assert(SubmitWsiPairLocked(&image,&dwm));
     assert(!MsmPublishWsiImage(&app,&req));
+    /* The resident list also stamps unrelated reads 14 and 15. */
+    image.LastRing=0; image.LastFence=dwm.ring[0]=15;
+    image.ConsumerFence=0;
+    SubmitStampConsumerLocked(&image,&dwm,9,TRUE);
+    assert(!al.WsiReadFence);
+    image.PresentedDwmSubmitSeq=2;
+    SubmitStampConsumerLocked(&image,&dwm,10,TRUE);
+    SubmitStampConsumerLocked(&image,&dwm,15,TRUE);
+    SubmitStampConsumerLocked(&image,&dwm,14,TRUE);
+    assert(al.WsiReadFence==10 && c.WsiCompositor);
+    SubmitCollectDepsLocked(&deps,list,1,&app,2,TRUE);
+    assert(deps.Wait[0]==15);
+    assert(MsmSampleScanout(&w,42,&id,&vsync)==TOPAZGPU_SCANOUT_BUSY);
+    w.DxgiReplaced=1;
+    w.PresentSerial=1;
+    assert(MsmSampleScanout(&w,42,&id,&vsync)==TOPAZGPU_SCANOUT_BUSY);
+    w.PresentSerial=req.present_serial;
+    pid=&third;
+    assert(MsmSampleScanout(&w,42,&id,&vsync)==TOPAZGPU_SCANOUT_BUSY);
+    pid=&held; held=0;
+    assert(MsmSampleScanout(&w,42,&id,&vsync)==TOPAZGPU_SCANOUT_BUSY);
+    held=1; physical=1;
+    assert(MsmSampleScanout(&w,42,&id,&vsync)==TOPAZGPU_SCANOUT_BUSY);
+    physical=0; image.SubmitPins=1;
+    assert(MsmSampleScanout(&w,42,&id,&vsync)==TOPAZGPU_SCANOUT_BUSY && w.Pinned==1);
+    image.SubmitPins=0; image.PresentedDwmSubmitSeq=4;
+    assert(MsmSampleScanout(&w,42,&id,&vsync)==TOPAZGPU_SCANOUT_BUSY && w.Redirected==1);
+    image.PresentedDwmSubmitSeq=0; al.WsiReadFence=12;
+    assert(MsmSampleScanout(&w,42,&id,&vsync)==TOPAZGPU_SCANOUT_BUSY && !w.Reclaimed);
+    al.WsiReadFence=10;
+    assert(MsmSampleScanout(&w,42,&id,&vsync)==TOPAZGPU_SCANOUT_RETIRED && w.Reclaimed);
+    assert(!al.WsiReadySerial && al.WsiRecycled && image.ConsumerFence==15 && image.LastFence==15);
+    SubmitCollectDepsLocked(&deps,list,1,&app,2,TRUE);
+    assert(!deps.Pending && deps.WsiImages==1);
+    SubmitCollectDepsLocked(&deps,list,1,&app,2,FALSE);
+    assert(deps.Wait[0]==15);
+    dwm.ring[1]=16;
+    SubmitCollectDepsLocked(&deps,list,1,&app,2,TRUE);
+    assert(deps.Wait[1]==16 && !deps.Wait[0]);
+    image.SharedLink.Flink=&other.SharedLink;
+    SubmitCollectDepsLocked(&deps,list,1,&app,2,TRUE);
+    assert(deps.Wait[0]==15 && deps.Wait[1]==16);
+    image.SharedLink.Flink=&g_SharedBos;
+    SubmitStampConsumerLocked(&image,&dwm,16,FALSE);
+    assert(!al.WsiRecycled && !al.WsiReadFence && image.ConsumerFence==16);
+    assert(!MsmPublishWsiImage(&app,&req) && !al.WsiReadFence);
     BoClearWsiLocked(&image);
-    assert(!al.WsiReadySerial && !p.WsiProducer);
+    assert(!al.WsiReadySerial && !p.WsiProducer && !c.WsiCompositor && !al.WsiRecycled);
     assert(!MsmPublishWsiImage(&app,&req));
     MsmBoRelease(&image,&al);
     assert(!image.WsiAllocation && !al.WsiReadySerial && !p.WsiProducer);

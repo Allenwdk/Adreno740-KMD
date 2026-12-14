@@ -20,6 +20,33 @@
 #define A740_RBBM_INT_STATUS 0x0201u
 #define A740_RBBM_INT_FENCE_BITS (1u << 20)
 
+/* Interrupt-synchronized. Measure from the first queued high-priority
+ * packet to confirmed ownership, including deferrals before STOP. */
+typedef struct {
+    uint64_t total, peak;
+    uint32_t count, over8ms, over16ms, over33ms;
+} A740_RING_WAITS;
+
+static inline void A740RingWaitBegin(int64_t *queued, int64_t now)
+{
+    if (!*queued) *queued = now;
+}
+
+static inline void A740RingWaitEnd(A740_RING_WAITS *w, int64_t *queued,
+                                   int64_t now, int64_t frequency)
+{
+    int64_t start = *queued;
+    *queued = 0;
+    if (start <= 0 || start > now || frequency <= 0) return;
+    uint64_t dt = (uint64_t)(now - start);
+    w->count++;
+    w->total += dt;
+    if (dt > w->peak) w->peak = dt;
+    if (dt > (uint64_t)frequency / 120u) w->over8ms++;
+    if (dt > (uint64_t)frequency / 60u) w->over16ms++;
+    if (dt > (uint64_t)frequency / 30u) w->over33ms++;
+}
+
 typedef struct {
     uint64_t base;
     uint32_t cntl;

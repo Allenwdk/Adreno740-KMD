@@ -135,7 +135,9 @@ static __inline int MsmValidateEscape(const struct topazgpu_escape *e)
 
 static __inline int MsmValidateScanoutV2(const struct topazgpu_wait_scanout_idle_v2 *w)
 {
-    return (w->reserved || (w->flags & ~TOPAZGPU_SCANOUT_F_POLL_ONLY)) ? -22 : 0;
+    if (w->reserved || (w->flags & ~(TOPAZGPU_SCANOUT_F_POLL_ONLY | TOPAZGPU_SCANOUT_F_DXGI_REPLACED)))
+        return -22;
+    return ((w->flags & TOPAZGPU_SCANOUT_F_DXGI_REPLACED) && !w->present_serial) ? -22 : 0;
 }
 
 static __inline int MsmUserRange(__u64 address, __u64 bytes, __u64 exclusive_limit)
