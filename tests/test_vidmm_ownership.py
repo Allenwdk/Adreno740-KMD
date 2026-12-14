@@ -67,7 +67,7 @@ MODEL = r"""
 #define DispAllocDestroyed(a) assert(!(a)->VidMmLock)
 #define AllocUnmapAperture(a) ((void)0)
 #define AllocUnmapPt(a) ((void)0)
-#define MsmBoRelease(b) assert(--(b)->Refs >= 1)
+#define MsmBoRelease(b, a) do { assert((a)->Bo == (b)); assert(--(b)->Refs >= 1); } while (0)
 typedef void VOID, *PVOID, *PMDL, *HANDLE;
 typedef int NTSTATUS, LONG, BOOLEAN, KIRQL, *PEPROCESS;
 typedef unsigned ULONG;

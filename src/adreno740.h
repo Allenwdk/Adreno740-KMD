@@ -115,6 +115,7 @@ typedef struct _A740_BO_VMA {
     ULONGLONG  Iova;
     BOOLEAN    Softpinned;
     BOOLEAN    PtesMapped;
+    BOOLEAN    WsiProducer; /* This mapping publishes completed WSI images. */
 } A740_BO_VMA;
 
 #define A740_BO_MAX_ACTIVE_ASIDS 4u
@@ -139,6 +140,7 @@ typedef struct _A740_BO {
     BOOLEAN    Contiguous;
     BOOLEAN    ScatteredWc; /* Scattered 4KB MmWriteCombined pages (zero <4GB contig pressure!) */
     BOOLEAN    IsCompositorBo; /* Allocated by DWM / critical compositor process */
+    BOOLEAN    ScanoutHint;
     BOOLEAN    HasVmBind;      /* Mapped via DRM_MSM_VM_BIND sparse op (never evict) */
     BOOLEAN    VidMmBacked;    /* Physical pages owned/paged by Windows dxgmms2 (never TgFreePhysicalMdl) */
     struct _A740_ALLOCATION *VidMmBackingAlloc; /* Owner of the borrowed MDL, under g_BoLock. */
@@ -156,6 +158,7 @@ typedef struct _A740_BO {
     PUCHAR     EvictBitmap;    /* 1-bit-per-4KB-page non-zero bitmap (NULL if all-zero) */
     ULONG      EvictNonZeroPages; /* Compacted 4KB page count stored in EvictSection */
     ULONGLONG  ScanId; /* unique across GEM handle and pool address reuse */
+    struct _A740_ALLOCATION *WsiAllocation; /* Non-owning, protected by g_BoLock. */
     ULONG      ConsumerFence;
     volatile LONG PresentedDwmSubmitSeq;
     volatile LONG DisplaySeen; /* Only objects dispatched to a target need a display snapshot. */
@@ -183,6 +186,7 @@ typedef struct _A740_ALLOCATION {
     struct topazgpu_alloc Desc;
     SIZE_T                Size;
     A740_BO              *Bo;
+    volatile LONG64       WsiReadySerial; /* Cleared on retirement or reset. */
     struct _A740_PROCESS *VidMmOwnerProcess;
     LIST_ENTRY            VidMmProcLink;
     volatile ULONG64      VidMmGpuVa;
@@ -345,7 +349,7 @@ NTSTATUS  HwSubmitPrio(ULONG Prio, const ULONGLONG *IbIova, const ULONG *IbDword
 /* Sampled per-call durations in 100 ns units. */
 typedef struct {
     ULONGLONG Inputs, BoLock, CrossLock, Peer, HwLock, Space, Hw;
-    ULONG PeerMask, QueueTag, FifoInputs, InputMiss;
+    ULONG PeerMask, QueueTag, FifoInputs, InputMiss, WsiImages;
 } A740_SUBMIT_TIMING;
 
 static inline ULONGLONG A740Time100ns(VOID)
@@ -443,8 +447,8 @@ NTSTATUS MsmBoVidMmCommitPages(A740_BO *Bo, A740_ALLOCATION *Backing, PMDL Mdl);
 NTSTATUS MsmBoVidMmEvictPages(A740_BO *Bo, A740_ALLOCATION *Backing);
 VOID     MsmResetSubmissionState(VOID);
 VOID     MsmClearAllMdssIovas(VOID);
-A740_BO *MsmBoAcquire(ULONG Name);
-VOID     MsmBoRelease(A740_BO *Bo);
+A740_BO *MsmBoAcquire(A740_ALLOCATION *Allocation);
+VOID     MsmBoRelease(A740_BO *Bo, A740_ALLOCATION *Allocation);
 PVOID    MsmBoMapKernelVa(A740_BO *Bo);
 ULONG    MsmPresentFence(A740_ALLOCATION *Al);
 BOOLEAN  MsmTryPresentReady(A740_ALLOCATION *Al);

@@ -108,6 +108,7 @@ typedef struct {
     KEVENT Wake;
     PEX_TIMER Timer;
     volatile LONG ConsumerFence;
+    ULONGLONG PresentSerial;
     BOOLEAN Registered;
     ULONG Physical, Transient, Consumer;
 } MSM_SCANOUT_WAIT;
@@ -541,6 +542,26 @@ static VOID BoDetachMapsLocked(A740_BO *Bo, PEPROCESS OnlyProcess, PLIST_ENTRY O
     }
 }
 
+/* The binding belongs to one DXGI allocation. A render mapping can
+ * outlive that allocation, or be replaced while the allocation survives. */
+static VOID BoClearWsiLocked(A740_BO *Bo)
+{
+    if (!Bo->WsiAllocation) return;
+    InterlockedExchange64(&Bo->WsiAllocation->WsiReadySerial, 0);
+    for (PLIST_ENTRY e = Bo->Vmas.Flink; e != &Bo->Vmas; e = e->Flink)
+        CONTAINING_RECORD(e, A740_BO_VMA, Link)->WsiProducer = FALSE;
+}
+
+/* A DXGI image may be published before DWM has imported it. At most
+ * one mapping besides the producer's can participate in this handoff. */
+static BOOLEAN BoHasExtraMappingsLocked(A740_BO *Bo)
+{
+    ULONG count = 0u;
+    for (PLIST_ENTRY e = Bo->Vmas.Flink; e != &Bo->Vmas; e = e->Flink)
+        if (++count > 2u) return TRUE;
+    return FALSE;
+}
+
 static VOID BoUpdateSharedListLocked(A740_BO *Bo)
 {
     A740_AS *firstAs = NULL;
@@ -548,6 +569,7 @@ static VOID BoUpdateSharedListLocked(A740_BO *Bo)
     if (Bo == NULL) {
         return;
     }
+    if (Bo->WsiAllocation && BoHasExtraMappingsLocked(Bo)) BoClearWsiLocked(Bo);
     for (PLIST_ENTRY e = Bo->Vmas.Flink; e != &Bo->Vmas; e = e->Flink) {
         A740_BO_VMA *v = CONTAINING_RECORD(e, A740_BO_VMA, Link);
         if (v->As == NULL) continue;
@@ -569,6 +591,7 @@ static VOID BoUpdateSharedListLocked(A740_BO *Bo)
 
 static VOID BoDetachAllVmasLocked(A740_BO *Bo, PLIST_ENTRY OutList)
 {
+    BoClearWsiLocked(Bo);
     InitializeListHead(OutList);
     while (!IsListEmpty(&Bo->Vmas)) {
         PLIST_ENTRY e = RemoveHeadList(&Bo->Vmas);
@@ -1161,6 +1184,7 @@ static VOID BoDetachAsVmaLocked(A740_BO *Bo, A740_AS *As, PLIST_ENTRY OutList)
     }
     v = BoFindVmaLocked(Bo, As);
     if (v != NULL) {
+        if (v->WsiProducer) BoClearWsiLocked(Bo);
         RemoveEntryList(&v->Link);
         BoUpdateSharedListLocked(Bo);
         if (Bo->PrimaryAs == As) {
@@ -2433,6 +2457,7 @@ static NTSTATUS GemNew(struct drm_msm_gem_new *A, PVOID Owner)
     bo->Contiguous = contig;
     bo->ScatteredWc = scatteredWc;
     bo->IsCompositorBo = isCritical;
+    bo->ScanoutHint = scanoutHint;
     bo->PresentedDwmSubmitSeq = 0u;
     bo->MdssIova = 0u;
     bo->OwnerAsid = ownerAsid;
@@ -2534,7 +2559,9 @@ static NTSTATUS GemInfo(struct drm_msm_gem_info *A, PVOID Owner)
             if (v != NULL) {
                 ULONGLONG old = v->Iova;
                 SIZE_T sz = bo->Size;
+                if (v->WsiProducer) BoClearWsiLocked(bo);
                 RemoveEntryList(&v->Link);
+                BoUpdateSharedListLocked(bo);
                 if (bo->PrimaryAs == as) {
                     bo->Iova = 0ULL;
                     bo->PrimaryAs = NULL;
@@ -2595,7 +2622,10 @@ static NTSTATUS GemInfo(struct drm_msm_gem_info *A, PVOID Owner)
             }
         }
         /* A remapped IOVA needs fresh explicit write evidence. */
-        if (v) InterlockedExchange(&bo->LastWriteFence, 0);
+        if (v) {
+            if (v->WsiProducer) BoClearWsiLocked(bo);
+            InterlockedExchange(&bo->LastWriteFence, 0);
+        }
         BOOLEAN hadOld = (v != NULL);
         BOOLEAN oldMapped = (hadOld && v->PtesMapped);
         ULONGLONG old = hadOld ? v->Iova : 0ULL;
@@ -3430,6 +3460,7 @@ static VOID SubmitSlabRelease(UCHAR *Slab, BOOLEAN Cacheable)
 typedef struct _SUBMIT_DEPS {
     ULONG Wait[A740_NR_RINGS];
     ULONG Checked[A740_NR_RINGS];
+    ULONG WsiImages;
     BOOLEAN Shared;
     BOOLEAN Pending;
 } SUBMIT_DEPS;
@@ -3448,10 +3479,29 @@ static VOID SubmitCheckFence(SUBMIT_DEPS *Deps, ULONG Ring, ULONG Fence)
     }
 }
 
+/* Turnip lists every resident BO as read/write on every submit. For an
+ * explicitly synchronized swapchain that list does not identify the image
+ * DWM samples. A dedicated mapping pair is ordered at Present and reacquire.
+ * Do not relax implicit synchronization for a third importer or sparse VA. */
+static BOOLEAN SubmitWsiPairLocked(A740_BO *Bo, A740_AS *Reader)
+{
+    if (!Bo->WsiAllocation || !Bo->OnSharedList || Bo->HasVmBind ||
+        Bo->UntrackedAccess || Bo->DmaBufPins) return FALSE;
+    BOOLEAN producer = FALSE, consumer = FALSE;
+    for (PLIST_ENTRY e = Bo->Vmas.Flink; e != &Bo->Vmas; e = e->Flink) {
+        const A740_BO_VMA *v = CONTAINING_RECORD(e, A740_BO_VMA, Link);
+        if (!v->PtesMapped) return FALSE;
+        if (!producer && v->WsiProducer && v->As != Reader) producer = TRUE;
+        else if (!consumer && v->As == Reader && !v->WsiProducer) consumer = TRUE;
+        else return FALSE;
+    }
+    return producer && consumer;
+}
+
 /* One uninterrupted g_BoLock pass, after any lazy VMA mapping dropped the lock.
  * Rebuild all observations on every retry, including previously idle peers. */
 static VOID SubmitCollectDepsLocked(SUBMIT_DEPS *Deps, A740_BO **Bos, ULONG Count,
-                                    A740_AS *SubmitAs, ULONG TargetRing)
+                                    A740_AS *SubmitAs, ULONG TargetRing, BOOLEAN WsiReader)
 {
     A740_AS *seen[8];
     ULONG seenCount = 0u;
@@ -3459,6 +3509,7 @@ static VOID SubmitCollectDepsLocked(SUBMIT_DEPS *Deps, A740_BO **Bos, ULONG Coun
     for (ULONG i = 0u; i < Count; i++) {
         A740_BO *bo = Bos[i];
         if (bo->LastRing < A740_NR_RINGS && bo->LastRing != TargetRing) {
+            if (WsiReader && SubmitWsiPairLocked(bo, SubmitAs)) continue;
             SubmitCheckFence(Deps, bo->LastRing, bo->LastFence);
         }
     }
@@ -3469,6 +3520,10 @@ static VOID SubmitCollectDepsLocked(SUBMIT_DEPS *Deps, A740_BO **Bos, ULONG Coun
         A740_BO *bo = CONTAINING_RECORD(se, A740_BO, SharedLink);
         if (BoFindVmaLocked(bo, SubmitAs) == NULL) continue;
         Deps->Shared = TRUE;
+        if (WsiReader && SubmitWsiPairLocked(bo, SubmitAs)) {
+            Deps->WsiImages++;
+            continue;
+        }
         for (PLIST_ENTRY ve = bo->Vmas.Flink; ve != &bo->Vmas; ve = ve->Flink) {
             A740_AS *peer = CONTAINING_RECORD(ve, A740_BO_VMA, Link)->As;
             ULONG j = 0u;
@@ -3593,6 +3648,11 @@ static NTSTATUS Submit(struct drm_msm_gem_submit *A, PVOID Owner, A740_SUBMIT_TI
     KeReleaseMutex(&g_BoLock, FALSE);
     ULONG queueTag = HwQueueTag(submitPrio);
     ULONG targetRing = queueTag & 3u;
+    BOOLEAN compositor = (BOOLEAN)(targetRing == 0u && OwnerIsCritical(Owner));
+    BOOLEAN wsiReader = (BOOLEAN)(compositor && (snapshot.flags & MSM_SUBMIT_NO_IMPLICIT));
+    /* Escape work precedes any WDDM marker or flip. Release the engine
+     * worker as soon as the compositor has real work to submit. */
+    if (compositor && snapshot.nr_cmds) EngInterruptTelemetry();
 
     /* Syncobj-only submit (nr_cmds == 0, e.g. Vulkan empty vkQueueSubmit / DXVK Present timeline signal):
      * MUST inherit the queue's last submitted hardware fence (exact Vulkan FIFO queue ordering!),
@@ -3753,7 +3813,7 @@ static NTSTATUS Submit(struct drm_msm_gem_submit *A, PVOID Owner, A740_SUBMIT_TI
         BoTrackAsid(bo, HwAsId(submitAs));
     }
     if (NT_SUCCESS(st)) {
-        SubmitCollectDepsLocked(&deps, pinnedBos, pinnedCount, submitAs, targetRing);
+        SubmitCollectDepsLocked(&deps, pinnedBos, pinnedCount, submitAs, targetRing, wsiReader);
         for (i = 0; i < snapshot.nr_cmds; i++) {
             if (cmds[i].submit_idx >= snapshot.nr_bos) {
                 st = STATUS_INVALID_PARAMETER;
@@ -3821,8 +3881,10 @@ static NTSTATUS Submit(struct drm_msm_gem_submit *A, PVOID Owner, A740_SUBMIT_TI
         }
         queueTag = HwQueueTag(submitPrio);
         targetRing = queueTag & 3u;
+        compositor = (BOOLEAN)(targetRing == 0u && OwnerIsCritical(Owner));
+        wsiReader = (BOOLEAN)(compositor && (snapshot.flags & MSM_SUBMIT_NO_IMPLICIT));
         SubmitLock(&g_BoLock, Timing ? &Timing->BoLock : NULL);
-        SubmitCollectDepsLocked(&deps, pinnedBos, pinnedCount, submitAs, targetRing);
+        SubmitCollectDepsLocked(&deps, pinnedBos, pinnedCount, submitAs, targetRing, wsiReader);
         g_LastSubmitOwner = NULL;
         KeReleaseMutex(&g_BoLock, FALSE);
     }
@@ -3850,7 +3912,7 @@ static NTSTATUS Submit(struct drm_msm_gem_submit *A, PVOID Owner, A740_SUBMIT_TI
             }
             SubmitLock(&g_CrossRingSubmitLock, Timing ? &Timing->CrossLock : NULL);
             SubmitLock(&g_BoLock, Timing ? &Timing->BoLock : NULL);
-            SubmitCollectDepsLocked(&deps, pinnedBos, pinnedCount, submitAs, targetRing);
+            SubmitCollectDepsLocked(&deps, pinnedBos, pinnedCount, submitAs, targetRing, wsiReader);
             KeReleaseMutex(&g_BoLock, FALSE);
             if (deps.Pending) {
                 KeReleaseMutex(&g_CrossRingSubmitLock, FALSE);
@@ -3859,6 +3921,7 @@ static NTSTATUS Submit(struct drm_msm_gem_submit *A, PVOID Owner, A740_SUBMIT_TI
                 goto unpin;
             }
         }
+        if (Timing) Timing->WsiImages = deps.WsiImages;
         ULONGLONG start = Timing ? A740Time100ns() : 0;
         st = HwSubmitPrioEx(submitPrio, submitAs, ib, dw, ibCtxRestore, n_ib, &fence, queueTag, &space, Timing);
         if (shared) KeReleaseMutex(&g_CrossRingSubmitLock, FALSE);
@@ -3868,7 +3931,7 @@ static NTSTATUS Submit(struct drm_msm_gem_submit *A, PVOID Owner, A740_SUBMIT_TI
         MsmSleepUs(1000u);
         if (Timing) Timing->Space += A740Time100ns() - start;
         SubmitLock(&g_BoLock, Timing ? &Timing->BoLock : NULL);
-        SubmitCollectDepsLocked(&deps, pinnedBos, pinnedCount, submitAs, targetRing);
+        SubmitCollectDepsLocked(&deps, pinnedBos, pinnedCount, submitAs, targetRing, wsiReader);
         KeReleaseMutex(&g_BoLock, FALSE);
     }
 
@@ -3892,7 +3955,6 @@ static NTSTATUS Submit(struct drm_msm_gem_submit *A, PVOID Owner, A740_SUBMIT_TI
      * g_BoLock acquisition BEFORE signaling out_syncobjs (cuts per-submit g_BoLock roundtrips
      * from 3 -> 2 while deferring any Refs==1->0 BoFreeLocked() until after out_syncobjs). */
     if (st == STATUS_SUCCESS && n_ib > 0) {
-        BOOLEAN compositor = (BOOLEAN)(targetRing == 0u && OwnerIsCritical(Owner));
         ULONG deferredCount = 0u;
         SubmitLock(&g_BoLock, Timing ? &Timing->BoLock : NULL);
         /* A reset can overtake the completion between the hardware
@@ -3936,7 +3998,8 @@ static NTSTATUS Submit(struct drm_msm_gem_submit *A, PVOID Owner, A740_SUBMIT_TI
                 InterlockedExchange(&bo->PresentedDwmSubmitSeq, 0);
             }
             ULONG write = (ULONG)bo->LastWriteFence;
-            if ((bos[i].flags & MSM_SUBMIT_BO_WRITE) && (!write || (LONG)(fence - write) > 0)) {
+            if ((bos[i].flags & MSM_SUBMIT_BO_WRITE) && (!write || (LONG)(fence - write) > 0) &&
+                !(wsiReader && SubmitWsiPairLocked(bo, submitAs))) {
                 InterlockedExchange(&bo->LastWriteFence, (LONG)fence);
             }
             BoUnpinLocked(bo);
@@ -4149,6 +4212,7 @@ static NTSTATUS VmBind(struct drm_msm_vm_bind *A, PVOID Owner)
             } else {
                 BoRemoveFromPurgeLruLocked(bo);
                 bo->Madv = MSM_MADV_WILLNEED;
+                BoClearWsiLocked(bo);
                 bo->HasVmBind = TRUE;
                 bo->LastUsed100ns = A740Time100ns();
                 BoPinLocked(bo);
@@ -4368,6 +4432,46 @@ static VOID MsmEndScanoutWait(MSM_SCANOUT_WAIT *Wait)
     if (Wait->Timer) (void)ExDeleteTimer(Wait->Timer, TRUE, TRUE, NULL);
 }
 
+C_ASSERT(sizeof(struct topazgpu_wsi_present_ready) == 16);
+
+/* Win32 WSI owns the image and its binary fence until DXGI Present
+ * returns. Verify completion without consuming the payload. Never carry
+ * a syncobj pointer across locks, or publish across a GPU restart. */
+static int MsmPublishWsiImage(PVOID Owner, const struct topazgpu_wsi_present_ready *Image)
+{
+    if (!Owner || !Image->handle || !Image->present_serial ||
+        !Image->syncobj || Image->syncobj >= SYNCOBJ_MAX) return -22;
+    ULONG tag = HwQueueTag(0u);
+    KeWaitForSingleObject(&g_SyncLock, Executive, KernelMode, FALSE, NULL);
+    A740_SYNCOBJ *sync = g_SyncObjs ? &g_SyncObjs[Image->syncobj] : NULL;
+    int status = -22;
+    if (sync && sync->Active && sync->Owner == Owner)
+        status = SyncobjCheckPointLocked(sync, 0, 0, NULL) ? 0 : -11;
+    KeReleaseMutex(&g_SyncLock, FALSE);
+    if (status) return status;
+
+    KeWaitForSingleObject(&g_BoLock, Executive, KernelMode, FALSE, NULL);
+    A740_BO *bo = BoGet(Image->handle);
+    if (!HwReady() || HwWedged() || HwIsAdapterInD3() || tag != HwQueueTag(0u)) {
+        status = -19;
+    } else if (!bo || !OwnHasLocked(Owner, bo) || bo->OwnerAsid != OwnerProcessAsid(Owner)) {
+        status = -22;
+    } else {
+        A740_AS *as = OwnerAsPeek(Owner);
+        A740_BO_VMA *v = BoFindVmaLocked(bo, as);
+        if (!bo->WsiAllocation || bo->HasVmBind || bo->UntrackedAccess || bo->DmaBufPins ||
+            !v || v->As != bo->PrimaryAs || !v->PtesMapped || BoHasExtraMappingsLocked(bo)) {
+            /* Non-dedicated images retain the ordinary producer wait. */
+            status = -38;
+        } else {
+            v->WsiProducer = TRUE;
+            InterlockedExchange64(&bo->WsiAllocation->WsiReadySerial, (LONG64)Image->present_serial);
+        }
+    }
+    KeReleaseMutex(&g_BoLock, FALSE);
+    return status;
+}
+
 static __u32 MsmSampleScanout(void *Context, __u32 Handle, __u64 *Id, int *VsyncWake)
 {
     MSM_SCANOUT_WAIT *wait = (MSM_SCANOUT_WAIT *)Context;
@@ -4397,6 +4501,10 @@ static __u32 MsmSampleScanout(void *Context, __u32 Handle, __u64 *Id, int *Vsync
                 wait->Consumer++;
                 if (wait->Registered && !bo->SubmitPins && !bo->PresentedDwmSubmitSeq)
                     InterlockedExchange(&wait->ConsumerFence, (LONG)bo->ConsumerFence);
+            } else if (bo->WsiAllocation && wait->PresentSerial) {
+                /* An older waiter cannot retire a newly presented image. */
+                InterlockedCompareExchange64(&bo->WsiAllocation->WsiReadySerial, 0,
+                                             (LONG64)wait->PresentSerial);
             }
         }
         KeReleaseMutex(&g_BoLock, FALSE);
@@ -4422,6 +4530,10 @@ NTSTATUS MsmEscape(struct topazgpu_escape *E, PVOID Owner)
         return STATUS_SUCCESS;
     }
     d = E->data;
+    if (E->nr == TOPAZGPU_NR_WSI_PRESENT_READY) {
+        E->ret = MsmPublishWsiImage(Owner, (const struct topazgpu_wsi_present_ready *)d);
+        return STATUS_SUCCESS;
+    }
     /* HwStart can block or recover a wedge, neither is valid for V2. */
     if (E->nr == TOPAZGPU_NR_WAIT_SCANOUT_IDLE_V2) {
         struct topazgpu_wait_scanout_idle_v2 *w = (struct topazgpu_wait_scanout_idle_v2 *)d;
@@ -4429,6 +4541,7 @@ NTSTATUS MsmEscape(struct topazgpu_escape *E, PVOID Owner)
         if (!E->ret) {
             static volatile LONG waitCount;
             MSM_SCANOUT_WAIT wait = {0};
+            wait.PresentSerial = w->present_serial;
             BOOLEAN trace = !MsmPollOnly(w) && (ULONG)InterlockedIncrement(&waitCount) % 127u == 0;
             ULONGLONG start = trace ? A740Time100ns() : 0;
             MsmWaitScanoutV2(w, A740Time100ns, MsmSampleScanout, MsmWaitScanoutChange, &wait);
@@ -4518,7 +4631,7 @@ NTSTATUS MsmEscape(struct topazgpu_escape *E, PVOID Owner)
                     dev->LastDwmComposeSeq = flipSeq;
                 }
             }
-            MsmBoRelease(bo);
+            MsmBoRelease(bo, NULL);
         }
         E->ret = 0;
         return STATUS_SUCCESS;
@@ -4588,11 +4701,11 @@ NTSTATUS MsmEscape(struct topazgpu_escape *E, PVOID Owner)
             A740_SUBMIT_TIMING t = {0};
             ULONGLONG start = A740Time100ns();
             E->ret = NtStatusToErrno(Submit(req, Owner, &t));
-            LogPrint("msm: submit-us pid=%u q=%u cmds=%u bos=%u in=%u tag=%x fifo=%u miss=%x total=%llu input=%llu boLock=%llu crossLock=%llu peer=%llu mask=%x hw=%llu hwLock=%llu space=%llu ret=%d\n",
+            LogPrint("msm: submit-us pid=%u q=%u cmds=%u bos=%u in=%u tag=%x fifo=%u miss=%x total=%llu input=%llu boLock=%llu crossLock=%llu peer=%llu mask=%x hw=%llu hwLock=%llu space=%llu ret=%d wsi=%u\n",
                      (ULONG)(ULONG_PTR)PsGetCurrentProcessId(), req->queueid, req->nr_cmds, req->nr_bos,
                      req->nr_in_syncobjs, t.QueueTag, t.FifoInputs, t.InputMiss,
                      (A740Time100ns() - start) / 10, t.Inputs / 10, t.BoLock / 10,
-                     t.CrossLock / 10, t.Peer / 10, t.PeerMask, t.Hw / 10, t.HwLock / 10, t.Space / 10, E->ret);
+                     t.CrossLock / 10, t.Peer / 10, t.PeerMask, t.Hw / 10, t.HwLock / 10, t.Space / 10, E->ret, t.WsiImages);
         } else {
             E->ret = NtStatusToErrno(Submit(req, Owner, NULL));
         }
@@ -5019,6 +5132,7 @@ static VOID MsmDmaBufCallback(PVOID CallbackContext, PVOID Argument1, PVOID Argu
         BoRemoveFromPurgeLruLocked(bo);
         bo->Madv = MSM_MADV_WILLNEED;
         bo->Refs++;
+        BoClearWsiLocked(bo);
         bo->DmaBufPins++;
         req->OutMdl    = bo->Mdl;
         req->OutSize   = (unsigned long long)bo->Size;
@@ -5142,18 +5256,22 @@ VOID MsmCleanup(VOID)
     }
 }
 
-A740_BO *MsmBoAcquire(ULONG Name)
+A740_BO *MsmBoAcquire(A740_ALLOCATION *Allocation)
 {
     A740_BO *bo;
 
     KeWaitForSingleObject(&g_BoLock, Executive, KernelMode, FALSE, NULL);
-    bo = BoGet(Name);
+    bo = BoGet(Allocation->Desc.bo);
     if (bo != NULL && !bo->VidMmBacked && NT_SUCCESS(BoEnsureResidentLocked(bo)) &&
         bo->Mdl != NULL && bo->Madv != __MSM_MADV_PURGED) {
         BoRemoveFromPurgeLruLocked(bo);
         bo->Madv = MSM_MADV_WILLNEED;
         bo->LastUsed100ns = A740Time100ns();
         bo->Refs++;
+        if (bo->ScanoutHint && !bo->IsCompositorBo && !bo->WsiAllocation &&
+            Allocation->Desc.kind == TOPAZGPU_ALLOC_UMD &&
+            MsmPresentImage(&Allocation->Desc, bo->Handle, bo->Size))
+            bo->WsiAllocation = Allocation;
     } else {
         bo = NULL;
     }
@@ -5161,12 +5279,16 @@ A740_BO *MsmBoAcquire(ULONG Name)
     return bo;
 }
 
-VOID MsmBoRelease(A740_BO *Bo)
+VOID MsmBoRelease(A740_BO *Bo, A740_ALLOCATION *Allocation)
 {
     if (Bo == NULL) {
         return;
     }
     KeWaitForSingleObject(&g_BoLock, Executive, KernelMode, FALSE, NULL);
+    if (Allocation && Bo->WsiAllocation == Allocation) {
+        BoClearWsiLocked(Bo);
+        Bo->WsiAllocation = NULL;
+    }
     if (--Bo->Refs == 0) {
         BoFreeLocked(Bo, FALSE);
     }
@@ -5183,6 +5305,9 @@ static ULONG MsmReadPresentFence(A740_ALLOCATION *Al, BOOLEAN Locked)
     /* Only validated presentation allocations may narrow the wait. Never
      * use this shortcut for freeing, unmapping, reclaim or sparse writes. */
     BOOLEAN pinned = (BOOLEAN)(Bo->SubmitPins != 0u);
+    if (!pinned && !Bo->UntrackedAccess &&
+        InterlockedCompareExchange64(&Al->WsiReadySerial, 0, 0) != 0)
+        return 0u;
     fence = (ULONG)InterlockedCompareExchange(&Bo->LastWriteFence, 0, 0);
     if (!MsmExplicitProducer(&Al->Desc, Bo->Handle, Bo->Size, fence, pinned, Bo->UntrackedAccess)) {
         fence = Locked ? BoMaxInFlightFenceLocked(Bo) : MsmBoLastFenceFast(Bo);
@@ -5397,6 +5522,7 @@ VOID MsmResetSubmissionState(VOID)
     KeWaitForSingleObject(&g_BoLock, Executive, KernelMode, FALSE, NULL);
     for (e = g_Bos.Flink; e != &g_Bos; e = e->Flink) {
         A740_BO *bo = CONTAINING_RECORD(e, A740_BO, Link);
+        BoClearWsiLocked(bo);
         bo->LastFence = bo->ConsumerFence = bo->PresentedDwmSubmitSeq = 0u;
         bo->LastRing = ~0u;
         InterlockedExchange(&bo->LastWriteFence, 0);

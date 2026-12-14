@@ -1565,7 +1565,7 @@ static VOID AllocRelease(A740_ALLOCATION *Al)
     AllocUnmapAperture(Al);
     AllocUnmapPt(Al);
     if (Al->Bo != NULL) {
-        MsmBoRelease(Al->Bo);
+        MsmBoRelease(Al->Bo, Al);
     }
     ExFreePoolWithTag(Al, A740_POOL_TAG);
 }
@@ -1662,13 +1662,13 @@ static NTSTATUS APIENTRY TgCreateAllocation(const HANDLE hAdapter, DXGKARG_CREAT
             ((struct topazgpu_alloc *)ai->pPrivateDriverData)->bo = al->Desc.bo;
         } else if (al->Desc.bo != 0) {
             SIZE_T checkSize = al->Desc.size != 0 ? (SIZE_T)al->Desc.size : PAGE_SIZE;
-            al->Bo = MsmBoAcquire(al->Desc.bo);
+            al->Bo = MsmBoAcquire(al);
             /* 64-bit sum: bo_offset and size are 32-bit values from the (user-mode) allocation private
              * data; a 32-bit sum can wrap and let AllocPixels() point far outside the BO. */
             if (al->Bo == NULL ||
                 (ULONGLONG)al->Bo->Size < (ULONGLONG)al->Desc.bo_offset + (ULONGLONG)checkSize) {
                 if (al->Bo != NULL) {
-                    MsmBoRelease(al->Bo);
+                    MsmBoRelease(al->Bo, al);
                 }
                 ExFreePoolWithTag(al, A740_POOL_TAG);
                 for (ULONG j = 0; j < i; j++) {
@@ -3257,7 +3257,7 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
         g_IoctlSlots[i].PendingRequest = NULL;
         g_IoctlSlots[i].Stopping = 0;
     }
-    LogPrint("==== Adreno 732 (SM7675 / uke) WDDM 2.7 KMD v2.19.4.2 (TELM fence accounting) ====\n");
+    LogPrint("==== Adreno 732 (SM7675 / uke) WDDM 2.7 KMD v2.19.4.3 (WSI image handoff) ====\n");
     if (RegistryPath != NULL && RegistryPath->Buffer != NULL) {
         UNICODE_STRING subName;
         OBJECT_ATTRIBUTES oaSvc, oaParam;

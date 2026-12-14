@@ -33,6 +33,13 @@
 
 #define TOPAZGPU_NR_WAIT_SCANOUT_IDLE_V2    0x1007
 #define TOPAZGPU_NR_PANEL_SCALING           0x1008
+#define TOPAZGPU_NR_WSI_PRESENT_READY       0x1009
+
+struct topazgpu_wsi_present_ready {
+    unsigned int handle;
+    unsigned int syncobj;
+    unsigned long long present_serial;
+};
 
 #define TOPAZGPU_PANEL_SCALING_GET          0u
 #define TOPAZGPU_PANEL_SCALING_SET          1u

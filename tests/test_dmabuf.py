@@ -42,7 +42,7 @@ typedef struct {
     size_t Size;
     void *Mdl;
 } A740_BO;
-static int g_BoLock, irql, residentStatus, released;
+static int g_BoLock, irql, residentStatus, released, cleared;
 static struct { void *Flink; } g_Bos = { &g_BoLock };
 static A740_BO bo;
 static A740_BO *BoGet(unsigned h) { assert(g_BoLock); return h == 7 ? &bo : NULL; }
@@ -55,6 +55,7 @@ static int BoEnsureResidentLocked(A740_BO *b) {
     return residentStatus;
 }
 static void BoRemoveFromPurgeLruLocked(A740_BO *b) { assert(g_BoLock && b == &bo); }
+static void BoClearWsiLocked(A740_BO *b) { assert(g_BoLock && b == &bo); ++cleared; }
 static void BoFreeLockedEx(A740_BO *b, int force, int replace) {
     assert(g_BoLock && b == &bo && !force && replace && !b->DmaBufPins && !b->Refs);
     ++released;
@@ -84,8 +85,10 @@ int main(void) {
     req.OwnerProcess = &irql;
     invoke(&req, A740_DMABUF_OP_PIN, STATUS_ACCESS_DENIED);
     assert(!req.OutMdl && !req.Cookie && bo.Refs == 1 && !bo.DmaBufPins);
+    assert(!cleared);
     req.OwnerProcess = &bo;
     invoke(&req, A740_DMABUF_OP_PIN, STATUS_SUCCESS);
+    assert(cleared == 1);
     assert(req.OutFlags == A740_DMABUF_FLAG_CACHED && !bo.Madv);
     assert(req.OutMdl == bo.Mdl && req.OutSize == 24576 && req.Cookie == &bo);
     req.Cookie = NULL;
