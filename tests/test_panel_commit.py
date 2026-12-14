@@ -7,6 +7,7 @@ MODEL = r"""
 #include <assert.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <string.h>
 #define TRUE 1
 #define FALSE 0
 #define VOID void
@@ -21,9 +22,54 @@ typedef uint64_t ULONGLONG;
 typedef int64_t LONGLONG;
 typedef struct { LONGLONG QuadPart; } LARGE_INTEGER;
 
+typedef void *PVOID;
+typedef uintptr_t *PMDL;
+typedef size_t SIZE_T;
+#define PAGE_SHIFT 12
+#define ROUND_TO_PAGES(b) (((b)+4095u)&~(SIZE_T)4095u)
+#define MmGetMdlPfnArray(mdl) (mdl)
+#define RtlZeroMemory(p,n) memset(p,0,n)
+#define NT_ASSERT assert
+#define KeMemoryBarrier() ((void)0)
+#define LogPrint(...) ((void)0)
+#define MmWriteCombined 1
+#define NormalPagePriority 2
+#define MdlMappingNoExecute 4
 static KIRQL level;
+static unsigned g_MdssSmmuActive=1, stage1, failStep, allocations, contiguousFrees, scatterFrees;
+static uintptr_t pfn=0x90000;
+static unsigned char pixels[8192];
+static BOOLEAN DispMdssSmmuStage1Active(void) {return stage1;}
+static PMDL TgAllocContiguousMdl(SIZE_T n,PVOID *va) {
+    assert(!level && !stage1 && n==sizeof(pixels));
+    ++allocations;
+    if(failStep==1) return NULL;
+    *va=memset(pixels,0,n);
+    return &pfn;
+}
+static PMDL TgAllocScatteredWcMdl(SIZE_T n) {
+    assert(!level && stage1 && n==sizeof(pixels));
+    ++allocations;
+    return failStep==1 ? NULL : &pfn;
+}
+static PVOID MmMapLockedPagesSpecifyCache(PMDL m,int mode,int wc,PVOID p,int bug,int flags) {
+    assert(m==&pfn && !mode && wc==1 && !p && !bug && flags==6);
+    return failStep==2 ? NULL : pixels;
+}
+static ULONG DispMdssMapMdl(PMDL m,SIZE_T n,int coherent) {
+    assert(stage1 && m==&pfn && n==sizeof(pixels) && !coherent);
+    return failStep==3 ? 0 : 0x41000000;
+}
+static void TgFreeContiguousMdl(PMDL m,PVOID va,SIZE_T n) {
+    assert(m==&pfn && va==pixels && n==sizeof(pixels));
+    ++contiguousFrees;
+}
+static void TgFreePhysicalMdl(PMDL m,PVOID va) {
+    assert(m==&pfn && va==(failStep==2 ? NULL : pixels));
+    ++scatterFrees;
+}
 static int g_DirectFlipLock;
-static unsigned owner, attempts, releases;
+static unsigned owner, attempts, releases, rearmAt, replaceAt, commits;
 static KIRQL KeGetCurrentIrql(void) { return level; }
 static void KeRaiseIrql(KIRQL next, KIRQL *prev) {
     assert(next>level);
@@ -74,6 +120,8 @@ static int KeWaitForSingleObject(int *e,int reason,int mode,int alert,LARGE_INTE
     assert(e==&g_MpoFlush.Event && !reason && !mode && !alert);
     assert(!level && !g_DirectFlipLock && to->QuadPart<0);
     ticks-=to->QuadPart;
+    if(waits+1==rearmAt) canArm=1;
+    if(waits+1==replaceAt) ++g_MpoPendingPresentId;
     if(++waits==clearAt) flush=0;
     return 0;
 }
@@ -93,6 +141,12 @@ static void DispTrackPanelFlipLocked(void *bo,ULONG frame,ULONG f,ULONG mask) {
     assert(!bo && g_DirectFlipLock && frame==77 && f==flush && mask==0x307);
     tracks++;
 }
+static const unsigned g_FlipAddr=123;
+static void DispRecordCommittedFlip(unsigned addr,ULONGLONG id,BOOLEAN changed,ULONG frame,ULONG f,BOOLEAN hw) {
+    assert(g_DirectFlipLock && changed && hw && frame==77 && f==flush);
+    assert(addr==g_FlipAddr && id==g_MpoPendingPresentId && tracks==commits+1 && arms==tracks);
+    ++commits;
+}
 static void DispArmPrimary(void *bo,ULONG f,ULONG mask) {
     assert(!bo && g_DirectFlipLock && f==flush && mask==0x307);
     arms++;
@@ -100,7 +154,39 @@ static void DispArmPrimary(void *bo,ULONG f,ULONG mask) {
 """
 
 CASES = r"""
+static void allocationCases(void) {
+    assert(!DispCpuStageEnsure(0));
+    level=2;
+    assert(!DispCpuStageEnsure(4097));
+    level=0;
+    g_MdssSmmuActive=0;
+    assert(!DispCpuStageEnsure(4097) && !allocations);
+    g_MdssSmmuActive=1;
+    for(unsigned scatter=0;scatter<=1;scatter++) {
+        stage1=scatter;
+        for(failStep=1;failStep<=(scatter?3u:1u);failStep++) {
+            unsigned before=allocations;
+            assert(!DispCpuStageEnsure(4097));
+            assert(!DispCpuStageEnsure(4097) && allocations==before+1);
+            DispCpuStageFree();
+            assert(!g_CpuStage.Mdl && !g_CpuStage.Bytes && !g_CpuStage.Va);
+        }
+        failStep=0;
+        memset(pixels,123,sizeof(pixels));
+        assert(DispCpuStageEnsure(4097) && g_CpuStage.Scattered==scatter);
+        assert(g_CpuStage.Address==(scatter ? 0x41000000u : 0x90000000u));
+        assert(g_CpuStage.Va==pixels && pixels[0]==0 && pixels[8191]==0);
+        unsigned before=allocations;
+        assert(DispCpuStageEnsure(4097) && before==allocations);
+        stage1=0;
+        DispCpuStageFree();
+        DispCpuStageFree();
+        assert(!g_CpuStage.Mdl && !g_CpuStage.Bytes && !g_CpuStage.Address);
+    }
+    assert(contiguousFrees==1 && scatterFrees==3);
+}
 int main(void) {
+    allocationCases();
     for (KIRQL caller=0;caller<=4;caller++) {
         KIRQL prev=10, failed=10;
         level=caller;
@@ -131,29 +217,37 @@ int main(void) {
     gate=0;
     assert(!DispWaitPendingVigFlushPassive());
     gate=1;
-    ULONG frame=0, state=0;
     A740_ALLOCATION stale=0;
-    assert(!DispFlipCpuBuffer(&stale,0,42,&frame,&state));
-    assert(!DispFlipCpuBuffer(&current,1,42,&frame,&state));
+    assert(!DispFlipCpuBuffer(&stale,0,42));
+    assert(!DispFlipCpuBuffer(&current,1,42));
     ready=0;
-    assert(!DispFlipCpuBuffer(&current,0,42,&frame,&state));
+    assert(!DispFlipCpuBuffer(&current,0,42));
     ready=1;canArm=0;
-    assert(!DispFlipCpuBuffer(&current,0,42,&frame,&state));
+    assert(!DispFlipCpuBuffer(&current,0,42));
     assert(!writes && !tracks && !arms && !level && !g_DirectFlipLock);
-    canArm=1;
-    assert(DispFlipCpuBuffer(&current,0,42,&frame,&state));
-    assert(lastPa==42 && g_LastDirectPa==42 && frame==77 && state==0);
-    assert(DispFlipCpuBuffer(&current,0,0,&frame,&state));
+    assert(ticks==500000 && waits==25);
+    replaceAt=waits+1;
+    assert(!DispFlipCpuBuffer(&current,0,42));
+    assert(!writes && !tracks && !arms && !level && !g_DirectFlipLock);
+    assert(waits==replaceAt && g_MpoPendingPresentId==1);
+    g_MpoPendingPresentId=0;
+    rearmAt=waits+1;
+    assert(DispFlipCpuBuffer(&current,0,42) && waits==rearmAt);
+    assert(lastPa==42 && g_LastDirectPa==42 && commits==1);
+    assert(DispFlipCpuBuffer(&current,0,0));
     assert(lastPa==0x80000000 && g_LastDirectPa==0 && g_LastDirectPitch==12800);
-    assert(writes==2 && tracks==2 && arms==2 && !level && !g_DirectFlipLock);
-    puts("PASS: panel DIRQL contention, bounded latch, supersession and CPU double buffering");
+    assert(writes==2 && tracks==2 && arms==2 && commits==2 && !level && !g_DirectFlipLock);
+    puts("PASS: panel DIRQL contention, bounded latch, supersession, identity and stage-1 double buffering");
 }
 """
 
 if __name__ == "__main__":
     source = (SRC / "disp.c").read_text()
-    code = MODEL
-    for signature in ("static BOOLEAN DispTryLockPanel(", "static VOID DispUnlockPanel(",
+    end = source.index("} g_CpuStage;") + len("} g_CpuStage;")
+    code = MODEL + source[source.rindex("static struct {", 0, end):end] + "\n"
+    for signature in ("static VOID DispCpuStageFree(", "static BOOLEAN DispCpuStageEnsure(",
+                      "static BOOLEAN DispTryLockPanel(", "static VOID DispUnlockPanel(",
+                      "static BOOLEAN DispWaitPanelEventUntil(",
                       "static BOOLEAN DispWaitPendingVigFlushPassive(", "static BOOLEAN DispFlipCpuBuffer("):
         code += routine(source, signature)
     run_host_test("panel", code + CASES)

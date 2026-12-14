@@ -249,10 +249,16 @@ static volatile LONG            g_FreezeInFb = 0;
 static volatile LONGLONG        g_ModeSwitchUntilQpc = 0;
 static volatile LONG            g_DfpsHoldLogCnt = 0;
 static ULONG                    g_LastDirectPitch = 0u;
-static PMDL                     g_CpuStageMdl = NULL;
-static PVOID                    g_CpuStageVa = NULL;
-static ULONG                    g_CpuStageIova = 0u;
-static SIZE_T                   g_CpuStageBytes = 0u;
+/* The desktop and the stage have the same fixed native pitch and size.
+ * Owned by the scanout worker under g_ScanLock until MDSS teardown. */
+static struct {
+    PMDL Mdl;
+    PVOID Va;
+    SIZE_T Bytes;
+    ULONG Address;
+    BOOLEAN Scattered;
+    ULONG Flips;
+} g_CpuStage;
 
 static BOOLEAN DispIsSampledBlack(A740_ALLOCATION *Al)
 {
@@ -342,6 +348,9 @@ static VOID DispDpFreeCloneBack(VOID);
 static VOID DispDpResetCloneSwapState(VOID);
 static BOOLEAN DispPanelCanArmFlush(ULONG Mask);
 static BOOLEAN DispMpoPanelReady(VOID);
+static VOID DispRecordCommittedFlip(PHYSICAL_ADDRESS PrimaryAddr, ULONGLONG PresentId,
+                                    BOOLEAN HwAddrChanged, ULONG FrameBeforeFlush,
+                                    ULONG CtlFlushBefore, BOOLEAN HwCheck);
 static BOOLEAN DispDpWaitCloneFlipLatch(VOID);
 static BOOLEAN DispDpAcquireFlipForQuiesce(VOID);
 static BOOLEAN DispDpFlipStaging(ULONG Slot, UINT Width, PHYSICAL_ADDRESS Address, ULONGLONG PresentId);
@@ -699,7 +708,8 @@ static VOID DispTrackPanelFlipLocked(A740_BO *Bo, ULONG FrameBefore, ULONG CtlBe
     if (!g_IntfTimingValid) return;
     ULONG frame = MmioR32(g_MdpVa, DPU_INTF1_OFFSET + DPU_INTF_FRAME_COUNT_REG);
     for (ULONG l = 0u; l < DPU9_MPO_MAX_PLANES; l++) {
-        if (l == 0u || g_MpoActiveScanBo[l] != NULL || g_MpoPendingScanBo[l] != NULL) {
+        if (l == 0u || (g_MpoActive && g_MpoLayers[l].Touched) ||
+            g_MpoActiveScanBo[l] != NULL || g_MpoPendingScanBo[l] != NULL) {
             DispMpoRecordLayerCommit(l, g_MpoLayers[l].PresentId, l == 0u ? Bo : NULL,
                                      TRUE, FrameBefore, frame, CtlBefore, Mask, TRUE);
         }
@@ -804,54 +814,76 @@ VOID DispMdssUnmapIova(ULONG Iova);
 
 static VOID DispCpuStageFree(VOID)
 {
-    if (g_CpuStageMdl != NULL) {
-        if (g_CpuStageIova != 0u && DispMdssSmmuStage1Active() && KeGetCurrentIrql() == PASSIVE_LEVEL) {
-            DispMdssUnmapIova(g_CpuStageIova);
+    /* Called after restoring the splash framebuffer and dropping the MDSS
+     * page tables. The current stage-1 flag no longer describes this MDL. */
+    if (g_CpuStage.Mdl != NULL) {
+        if (g_CpuStage.Scattered) {
+            TgFreePhysicalMdl(g_CpuStage.Mdl, g_CpuStage.Va);
+        } else {
+            TgFreeContiguousMdl(g_CpuStage.Mdl, g_CpuStage.Va, g_CpuStage.Bytes);
         }
-        g_CpuStageIova = 0u;
-        TgFreePhysicalMdl(g_CpuStageMdl, g_CpuStageVa);
-        g_CpuStageMdl = NULL;
-        g_CpuStageVa = NULL;
-        g_CpuStageBytes = 0u;
     }
+    RtlZeroMemory(&g_CpuStage, sizeof(g_CpuStage));
 }
 
 static BOOLEAN DispCpuStageEnsure(SIZE_T Bytes)
 {
     SIZE_T alignedBytes = ROUND_TO_PAGES(Bytes);
-    if (alignedBytes == 0u || !DispMdssSmmuStage1Active() || KeGetCurrentIrql() != PASSIVE_LEVEL) {
+    if (!alignedBytes || !g_MdssSmmuActive || KeGetCurrentIrql() != PASSIVE_LEVEL) {
         return FALSE;
     }
-    if (g_CpuStageMdl != NULL && g_CpuStageVa != NULL && g_CpuStageIova != 0u && g_CpuStageBytes >= alignedBytes) {
-        return TRUE;
+    /* g_FbBytes is fixed from start to stop. Only try once per address
+     * space, so low contiguous memory cannot stall every software frame. */
+    if (g_CpuStage.Bytes) {
+        NT_ASSERT(g_CpuStage.Bytes == alignedBytes);
+        return g_CpuStage.Mdl != NULL && g_CpuStage.Bytes == alignedBytes;
     }
-    DispCpuStageFree();
-    PMDL mdl = TgAllocScatteredWcMdl(alignedBytes);
-    if (mdl == NULL) {
-        return FALSE;
+    g_CpuStage.Bytes = alignedBytes;
+    PMDL mdl;
+    PVOID va = NULL;
+    ULONG address;
+    BOOLEAN scatter = DispMdssSmmuStage1Active();
+    if (scatter) {
+        mdl = TgAllocScatteredWcMdl(alignedBytes);
+        if (!mdl) return FALSE;
+        va = MmMapLockedPagesSpecifyCache(mdl, KernelMode, MmWriteCombined, NULL, FALSE,
+                                           NormalPagePriority | MdlMappingNoExecute);
+        address = va ? DispMdssMapMdl(mdl, alignedBytes, FALSE) : 0u;
+        if (!address) {
+            TgFreePhysicalMdl(mdl, va);
+            return FALSE;
+        }
+        RtlZeroMemory(va, alignedBytes);
+    } else {
+        /* uke normally inherits ABL CB2 in identity mode. The contiguous
+         * allocator zeroes the WC mapping and checks the entire 32-bit span. */
+        mdl = TgAllocContiguousMdl(alignedBytes, &va);
+        if (!mdl) return FALSE;
+        address = (ULONG)((ULONGLONG)MmGetMdlPfnArray(mdl)[0] << PAGE_SHIFT);
     }
-    PVOID va = MmMapLockedPagesSpecifyCache(mdl, KernelMode, MmWriteCombined, NULL, FALSE,
-                                            NormalPagePriority | MdlMappingNoExecute);
-    ULONG iova = (va != NULL) ? DispMdssMapMdl(mdl, alignedBytes, FALSE) : 0u;
-    if (va == NULL || iova == 0u) {
-        if (iova != 0u) DispMdssUnmapIova(iova);
-        TgFreePhysicalMdl(mdl, va);
-        return FALSE;
-    }
-    RtlZeroMemory(va, alignedBytes);
     KeMemoryBarrier();
-    g_CpuStageMdl = mdl;
-    g_CpuStageVa = va;
-    g_CpuStageIova = iova;
-    g_CpuStageBytes = alignedBytes;
-    LogPrint("disp: tear-free CPU staging buffer mapped (%llu KB -> MDSS IOVA=0x%x)\n",
-             (ULONGLONG)alignedBytes / 1024ULL, iova);
+    g_CpuStage.Mdl = mdl;
+    g_CpuStage.Va = va;
+    g_CpuStage.Address = address;
+    g_CpuStage.Scattered = scatter;
+    LogPrint("disp: tear-free CPU staging buffer mapped (%llu KB address=0x%x stage1=%u)\n",
+             (ULONGLONG)alignedBytes / 1024ULL, address, (ULONG)scatter);
     return TRUE;
 }
 
 /* g_ScanLock serializes passive users of the panel event. An interrupt or
  * a newer flip wakes the worker. A bounded recheck also covers notification
  * disable, where CTL_FLUSH can still clear without an OS VBlank request. */
+static BOOLEAN DispWaitPanelEventUntil(ULONGLONG Deadline)
+{
+    ULONGLONG now = KeQueryInterruptTime();
+    if (!g_MpoFlush.Initialized || now >= Deadline) return FALSE;
+    LARGE_INTEGER timeout;
+    timeout.QuadPart = -(LONGLONG)min(Deadline - now, 20000ULL);
+    (void)KeWaitForSingleObject(&g_MpoFlush.Event, Executive, KernelMode, FALSE, &timeout);
+    return TRUE;
+}
+
 static BOOLEAN DispWaitPendingVigFlushPassive(VOID)
 {
     if (KeGetCurrentIrql() != PASSIVE_LEVEL) return FALSE;
@@ -862,39 +894,49 @@ static BOOLEAN DispWaitPendingVigFlushPassive(VOID)
         ULONG flush = MmioR32(g_MdpVa, g_ActiveCtlOff + DPU_CTL_FLUSH);
         if (flush == MAXULONG) return FALSE;
         if ((flush & g_ActiveFlushMask) == 0u) return TRUE;
-        ULONGLONG now = KeQueryInterruptTime();
-        if (!g_MpoFlush.Initialized || now >= deadline) return FALSE;
-        LARGE_INTEGER timeout;
-        timeout.QuadPart = -(LONGLONG)min(deadline - now, 20000ULL);
-        (void)KeWaitForSingleObject(&g_MpoFlush.Event, Executive, KernelMode, FALSE, &timeout);
+        if (!DispWaitPanelEventUntil(deadline)) return FALSE;
     }
 }
 
 /* CPU copies run outside the commit lock. Do not overwrite a newer flip
  * that arrived during the copy, or switch to a buffer still being fetched. */
 static BOOLEAN DispFlipCpuBuffer(A740_ALLOCATION *Expected, ULONGLONG PresentId,
-                                 ULONG StageIova, ULONG *OutFrame, ULONG *OutFlush)
+                                 ULONG StageAddress)
 {
+    const ULONGLONG deadline = KeQueryInterruptTime() + 240000ULL;
     KIRQL flipIrql;
-    KeAcquireSpinLock(&g_DirectFlipLock, &flipIrql);
-    ULONG mask = DispDirectFlushMaskLocked();
-    if (g_FlipAlloc != Expected || (ULONGLONG)InterlockedCompareExchange64(
-            &g_MpoPendingPresentId, 0, 0) != PresentId ||
-        !DispMpoPanelReady() || !DispPanelCanArmFlush(mask)) {
+    ULONG mask;
+    for (;;) {
+        if (g_MpoFlush.Initialized) KeClearEvent(&g_MpoFlush.Event);
+        KeAcquireSpinLock(&g_DirectFlipLock, &flipIrql);
+        if (g_FlipAlloc != Expected || (ULONGLONG)InterlockedCompareExchange64(
+                &g_MpoPendingPresentId, 0, 0) != PresentId || !DispMpoPanelReady()) {
+            DispUnlockPanel(flipIrql);
+            return FALSE;
+        }
+        mask = DispDirectFlushMaskLocked();
+        if (DispPanelCanArmFlush(mask)) break;
         DispUnlockPanel(flipIrql);
-        return FALSE;
+        /* A full-frame CPU copy can finish inside the fetch guard band.
+         * Wait for the next safe line without holding the interrupt lock. */
+        if (!DispWaitPanelEventUntil(deadline)) return FALSE;
     }
     ULONG frame = MmioR32(g_MdpVa, DPU_INTF1_OFFSET + DPU_INTF_FRAME_COUNT_REG);
     ULONG flush = MmioR32(g_MdpVa, g_ActiveCtlOff + DPU_CTL_FLUSH);
-    ULONG pa = StageIova ? StageIova : (ULONG)g_PostInfo.PhysicAddress.QuadPart;
+    ULONG pa = StageAddress ? StageAddress : (ULONG)g_PostInfo.PhysicAddress.QuadPart;
     DispMpoRestoreSinglePlaneLocked(pa, g_PostInfo.Pitch, D3DDDIFMT_X8R8G8B8);
+    /* The copied source is no longer a scanout owner. Publish the primary
+     * and all touched layer IDs before an interrupt can latch this flip. */
     DispTrackPanelFlipLocked(NULL, frame, flush, mask);
     DispArmPrimary(NULL, flush, mask);
-    g_LastDirectPa = StageIova;
+    g_LastDirectPa = StageAddress;
     g_LastDirectPitch = g_PostInfo.Pitch;
+    DispRecordCommittedFlip(g_FlipAddr, PresentId, TRUE, frame, flush, TRUE);
     DispUnlockPanel(flipIrql);
-    *OutFrame = frame;
-    *OutFlush = flush;
+    if (++g_CpuStage.Flips <= 4u) {
+        LogPrint("disp: CPU stage flip #%u back=%u frame=%u flush=0x%x\n",
+                 g_CpuStage.Flips, StageAddress ? 1u : 0u, frame, mask);
+    }
     return TRUE;
 }
 
@@ -1308,7 +1350,6 @@ static VOID DispRestoreMdssSmmu(VOID)
         g_AppsSmmuVa = NULL;
     }
     DispMdssFreePageTables();
-    /* Stage-1 is off. The staging IOVA disappeared with the page tables. */
     DispCpuStageFree();
     g_MdssSmmuActive = FALSE;
 }
@@ -5694,20 +5735,18 @@ static ULONG DispPanelScanoutLocked(VOID)
                         LARGE_INTEGER freq = {0}, t0, t1;
                         ULONG us = 0, row, dirtyRows = 0;
                         BOOLEAN canStage = (BOOLEAN)(swRot == 0u && copyW == fbW && copyH == fbH &&
-                                                     g_ZeroCopyHwVerified && g_MdpVa != NULL &&
-                                                     g_DispCcVa != NULL && IsG116GateOpenQuiet(g_DispCcVa) &&
+                                                     g_ZeroCopyHwVerified && DispMpoPanelReady() &&
                                                      DispCpuStageEnsure(g_FbBytes));
                         BOOLEAN writeToStage = FALSE;
                         PUCHAR dstFb = (PUCHAR)g_FbVa;
                         if (canStage) {
                             /* Wait until prior VIG CTL_FLUSH latches so inactive buffer is 100% idle */
                             if (!DispWaitPendingVigFlushPassive()) {
-                                if (g_FlipAlloc == al && !g_ScanPending) DispAcknowledgePanelFlip();
-                                goto scanout_done;
+                                goto stage_aborted;
                             }
-                            if (g_LastDirectPa != (ULONGLONG)g_CpuStageIova) {
+                            if (g_LastDirectPa != (ULONGLONG)g_CpuStage.Address) {
                                 writeToStage = TRUE;
-                                dstFb = (PUCHAR)g_CpuStageVa;
+                                dstFb = (PUCHAR)g_CpuStage.Va;
                             }
                         }
                         BOOLEAN needRevert = (BOOLEAN)(!writeToStage && g_LastDirectPa != 0ULL);
@@ -5754,28 +5793,24 @@ static ULONG DispPanelScanoutLocked(VOID)
                             }
                         }
                         t1 = KeQueryPerformanceCounter(NULL);
-                        ULONG revertFrame = (g_IntfTimingValid && g_MdpVa != NULL)
-                                          ? MmioR32(g_MdpVa, DPU_INTF1_OFFSET + DPU_INTF_FRAME_COUNT_REG)
-                                          : 0u;
-                        ULONG revertCtlFlush = (g_IntfTimingValid && g_MdpVa != NULL)
-                                             ? MmioR32(g_MdpVa, g_ActiveCtlOff + DPU_CTL_FLUSH)
-                                             : 0u;
-                        BOOLEAN hwFlipped = FALSE;
                         if (canStage) {
                             KeMemoryBarrier();
-                            if (!DispFlipCpuBuffer(al, pendingId, writeToStage ? g_CpuStageIova : 0u,
-                                                   &revertFrame, &revertCtlFlush)) {
-                                if (g_FlipAlloc == al && !g_ScanPending) DispAcknowledgePanelFlip();
-                                goto scanout_done;
+                            if (!DispFlipCpuBuffer(al, pendingId, writeToStage ? g_CpuStage.Address : 0u)) {
+                                goto stage_aborted;
                             }
-                            hwFlipped = TRUE;
-                        } else if (g_LastDirectPa != 0ULL) {
-                            KeMemoryBarrier();
-                            DispRevertToSplashFbEx(FALSE, al);
-                            hwFlipped = TRUE;
+                        } else {
+                            ULONG revertFrame = g_IntfTimingValid && g_MdpVa
+                                ? MmioR32(g_MdpVa, DPU_INTF1_OFFSET + DPU_INTF_FRAME_COUNT_REG) : 0u;
+                            ULONG revertCtlFlush = g_IntfTimingValid && g_MdpVa
+                                ? MmioR32(g_MdpVa, g_ActiveCtlOff + DPU_CTL_FLUSH) : 0u;
+                            BOOLEAN hwFlipped = (BOOLEAN)(g_LastDirectPa != 0ULL);
+                            if (hwFlipped) {
+                                KeMemoryBarrier();
+                                DispRevertToSplashFbEx(FALSE, al);
+                            }
+                            DispRecordCommittedFlip(addr, pendingId, hwFlipped, revertFrame, revertCtlFlush, g_IntfTimingValid);
+                            DispMpoSyncTouchedLayers(hwFlipped, revertFrame, revertCtlFlush, g_ActiveFlushMask, g_IntfTimingValid);
                         }
-                        DispRecordCommittedFlip(addr, pendingId, hwFlipped, revertFrame, revertCtlFlush, g_IntfTimingValid);
-                        DispMpoSyncTouchedLayers(hwFlipped, revertFrame, revertCtlFlush, g_ActiveFlushMask, g_IntfTimingValid);
                         g_ScanCount++;
                         g_ScanWinCount++;
                         g_ScanRowsSum += dirtyRows;
@@ -5811,6 +5846,13 @@ static ULONG DispPanelScanoutLocked(VOID)
                     }
                 }
             }
+            goto scanout_done;
+stage_aborted:
+            /* A timed-out stage can retire its own presentation but must
+             * leave any replacement for the next scanout pass. */
+            if (g_FlipAlloc == al && !g_ScanPending &&
+                (ULONGLONG)InterlockedCompareExchange64(&g_MpoPendingPresentId, 0, 0) == pendingId)
+                DispAcknowledgePanelFlip();
 scanout_done:
             if (tmpMdl != NULL) {
                 GartUnmapVa(src, tmpMdl);
@@ -7943,9 +7985,9 @@ NTSTATUS DispCommitVidPn(PDXGKRNL_INTERFACE Dxgk, const DXGKARG_COMMITVIDPN *A)
              * so 120<->144Hz mode switches stay zero-flash without stalling ESC/fullscreen vis=0! */
             if (KeGetCurrentIrql() == PASSIVE_LEVEL && g_ScanLockInit && g_FbVa != NULL && g_FbBytes > 0u) {
                 KeWaitForSingleObject(&g_ScanLock, Executive, KernelMode, FALSE, NULL);
-                if (g_CpuStageIova != 0u && g_CpuStageVa != NULL && g_LastDirectPa == (ULONGLONG)g_CpuStageIova) {
+                if (g_CpuStage.Address != 0u && g_CpuStage.Va != NULL && g_LastDirectPa == (ULONGLONG)g_CpuStage.Address) {
                     if (DispWaitPendingVigFlushPassive()) {
-                        RtlCopyMemory(g_FbVa, g_CpuStageVa, g_FbBytes);
+                        RtlCopyMemory(g_FbVa, g_CpuStage.Va, g_FbBytes);
                         KeMemoryBarrier();
                     }
                     DispRevertToSplashFb();
