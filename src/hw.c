@@ -6913,10 +6913,10 @@ static VOID HwCheckSubmitIrqDirql(A740_FLUSH_CTX *Fc)
                     mask & status & (A740_RBBM_INT_FENCE_BITS | A740_RBBM_INT_CP_SW);
     LONGLONG now = KeQueryPerformanceCounter(NULL).QuadPart;
 
-    /* Two separated observations of the same source without an ISR.
-     * The ISR and fence-arm code retain ownership of RBBM ACKs. */
-    if (pending && (pending & g_LastPendingIrqBits) != 0u && irqs == g_LastCheckedIrqCount &&
-        g_QpcFrequency > 0 && now - g_PendingIrqQpc >= g_QpcFrequency / 1000) {
+    /* Only sources present in every sample since the baseline can inherit
+     * its timestamp. An ISR ends that interval even if the bits match. */
+    ULONG continuous = irqs == g_LastCheckedIrqCount ? pending & g_LastPendingIrqBits : 0u;
+    if (continuous && g_QpcFrequency > 0 && now - g_PendingIrqQpc >= g_QpcFrequency / 1000) {
         HwSampleIrqDirql(&Fc->IrqSample);
         Fc->IrqStallCount = ++g_IrqStallReports;
         Fc->IrqStall = Fc->IrqStallCount <= 8u || (Fc->IrqStallCount % 64u) == 0u;
@@ -6936,7 +6936,8 @@ static VOID HwCheckSubmitIrqDirql(A740_FLUSH_CTX *Fc)
         if (HwStalledSpi(&g_PendingIrqSample) && HwStalledSpi(&Fc->IrqSample) &&
             Fc->IrqSample.Mask == mask &&
             (Fc->IrqSample.Status & mask) == pending &&
-            (g_PendingIrqSample.Status & g_PendingIrqSample.Mask & pending)) {
+            g_PendingIrqSample.Mask != MAXULONG && g_PendingIrqSample.Status != MAXULONG &&
+            (g_PendingIrqSample.Status & g_PendingIrqSample.Mask & continuous)) {
             /* Serialized with the KGSL ISR by DxgkCbSynchronizeExecution.
              * Keep RBBM status latched so unmasking signals the same work. */
             KgslW32(A740_RBBM_INT_MASK, 0u);
@@ -6956,12 +6957,16 @@ static VOID HwCheckSubmitIrqDirql(A740_FLUSH_CTX *Fc)
         }
 #endif
         g_LastPendingIrqBits = 0u;
-    } else {
-        if (!pending || irqs != g_LastCheckedIrqCount || !(pending & g_LastPendingIrqBits)) {
+    } else if (!continuous) {
+        if (pending) {
             g_PendingIrqQpc = now;
-            if (pending && !g_FirstIrqStall.Valid) HwSampleIrqDirql(&g_PendingIrqSample);
+            /* The first-stall report owns a copy. Recovery needs a fresh
+             * SPI and RBBM baseline for each subsequent observation pair. */
+            HwSampleIrqDirql(&g_PendingIrqSample);
         }
         g_LastPendingIrqBits = pending;
+    } else {
+        g_LastPendingIrqBits = continuous;
     }
     g_LastCheckedIrqCount = irqs;
 }
