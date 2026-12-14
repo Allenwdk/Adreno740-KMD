@@ -1297,6 +1297,7 @@ static BOOLEAN UkeUsbPhyRouteDpAux(LONG Lane)
 }
 #endif
 
+#ifndef ADRENO_TARGET_UKE
 /*
  * Check whether SM8550 DWC3 USB30 host controller (0x0A600000) is active with
  * an attached/training USB 2.0 (PORTSC0) or USB 3.0 (PORTSC1) hub/device.
@@ -1353,6 +1354,7 @@ static BOOLEAN DpDetectUsbDeviceAttached(DP_KERNEL_IO_CTX *k)
              mstr, snps, cmd, p0, p1, p1Pls, attached ? 1u : 0u);
     return attached;
 }
+#endif
 
 static VOID DpProcessAltModeEvent(const A740_DP_ALTMODE_EVENT *ev)
 {
@@ -2207,6 +2209,63 @@ NTSTATUS DpAudioConfigure(uint32_t sample_rate_hz, uint32_t channels,
     LogPrint("dp: audio enabled rate=%u ch=%u bits=%u link=0x%02x lanes=%u maud=%u naud=%u\n",
              sample_rate_hz, channels, bits, link_rate, lanes, maud, naud);
     return STATUS_SUCCESS;
+}
+
+VOID DpSuspendForPowerDown(VOID)
+{
+    if (KeGetCurrentIrql() != PASSIVE_LEVEL || !g_DpLockInit) {
+        return;
+    }
+    if (g_DpState.audio_enabled) {
+        (VOID)DpAudioConfigure(0U, 0U, 0U, FALSE);
+    }
+    KeWaitForSingleObject(&g_DpLock, Executive, KernelMode, FALSE, NULL);
+    if (g_DpState.connected || g_DpState.link_trained ||
+        g_DpState.stream_active || g_DpState.clocks_active) {
+        DP_KERNEL_IO_CTX kctx;
+        A740_DP_HW_IO io;
+        DpKernelIoOpen(&kctx, &io);
+        a740_dp_ctrl_teardown(&io, &g_DpState);
+        DpKernelIoClose(&kctx);
+    }
+    g_DpState.clocks_active = 0U;
+    g_DpState.connected = 0U;
+    g_DpState.link_trained = 0U;
+    g_DpState.stream_active = 0U;
+    g_DpState.audio_enabled = 0U;
+    g_DpState.orientation = A740_DP_ORIENT_NONE;
+    g_DpState.pin_assign = A740_DP_PIN_NONE;
+    g_DpState.active_link_rate = 0U;
+    g_DpState.active_lanes = 0U;
+    g_DpState.edid_len = 0U;
+    g_DpState.supported_mode_count = 0U;
+    KeReleaseMutex(&g_DpLock, FALSE);
+
+    if (g_DpIpcInit) {
+        KIRQL irql;
+        KeAcquireSpinLock(&g_DpIpcLock, &irql);
+        g_DpHasPending = FALSE;
+        g_DpPendingPacked = 0u;
+        KeReleaseSpinLock(&g_DpIpcLock, irql);
+    }
+    InterlockedExchange(&g_DpHpdBounceHidden, 0);
+    LogPrint("dp: S4 power-down teardown complete (link_trained=0 clocks_active=0)\n");
+}
+
+VOID DpResumeFromPowerDown(VOID)
+{
+    if (KeGetCurrentIrql() != PASSIVE_LEVEL) {
+        return;
+    }
+    if (g_DpLockInit) {
+        KeWaitForSingleObject(&g_DpLock, Executive, KernelMode, FALSE, NULL);
+        g_DpState.clocks_active = 0U;
+        g_DpState.link_trained = 0U;
+        g_DpState.stream_active = 0U;
+        g_DpState.audio_enabled = 0U;
+        KeReleaseMutex(&g_DpLock, FALSE);
+    }
+    DpRequestAltModeResync();
 }
 
 VOID DpStop(VOID)

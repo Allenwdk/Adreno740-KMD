@@ -1343,7 +1343,7 @@ static VOID MsmLogBoSummaryLocked(PCSTR Tag)
         if (b->Madv == MSM_MADV_DONTNEED) dnKb += kb;
         else willKb += kb;
         if (hasMaps) mappedKb += kb;
-        if (b->Refs > 1u) multiRefKb += kb;
+        if (b->Refs > 1) multiRefKb += kb;
         if (b->Size >= (16ULL * 1024ULL * 1024ULL)) {
             big16Cnt++;
             big16Kb += kb;
@@ -3493,8 +3493,8 @@ NTSTATUS MsmEscape(struct topazgpu_escape *E, PVOID Owner)
         g_SubmitQueues[slot].Owner = Owner;
         sq->id = slot;
         if (g_SubmitQueues[slot].Prio != 2u) {
-            static ULONG s_PrioSqLogs = 0;
-            if (InterlockedIncrement((volatile LONG *)&s_PrioSqLogs) <= 12u) {
+            static volatile LONG s_PrioSqLogs = 0;
+            if (InterlockedIncrement(&s_PrioSqLogs) <= 12) {
                 LogPrint("msm: SUBMITQUEUE_NEW id=%u prio=%u (req=%u)\n",
                          slot, g_SubmitQueues[slot].Prio, sq->prio);
             }
@@ -4067,4 +4067,25 @@ VOID MsmRemapAllBos(VOID)
     g_LastSubmitOwner = NULL;
     KeReleaseMutex(&g_BoLock, FALSE);
     LogPrint("msm: post-recovery BO state refreshed (bos=%u, TTBR0 pagetables preserved)\n", cleared);
+}
+
+VOID MsmClearAllMdssIovas(VOID)
+{
+    PLIST_ENTRY e;
+    ULONG cleared = 0u;
+
+    if (g_Bos.Flink == NULL) {
+        return;
+    }
+    KeWaitForSingleObject(&g_BoLock, Executive, KernelMode, FALSE, NULL);
+    for (e = g_Bos.Flink; e != &g_Bos; e = e->Flink) {
+        A740_BO *bo = CONTAINING_RECORD(e, A740_BO, Link);
+        if (InterlockedExchange((LONG volatile *)&bo->MdssIova, 0) != 0) {
+            cleared++;
+        }
+    }
+    KeReleaseMutex(&g_BoLock, FALSE);
+    if (cleared > 0u) {
+        LogPrint("msm: cleared %u cached MDSS Stage-1 IOVAs for S4 power-down\n", cleared);
+    }
 }

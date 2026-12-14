@@ -10,6 +10,29 @@
 
 #include <stdint.h>
 
+/* An old wake must never resurrect a retired, superseded or already
+ * committed snapshot. Odd sequence numbers mean a writer is active. */
+static inline int a740_mpo_retry_current(int32_t retry, int32_t current, int32_t committed)
+{
+    return retry != 0 && !(retry & 1) && retry == current && retry != committed;
+}
+
+/* Both immediate and worker submissions must respect the same fetch window.
+ * An expired software wait cannot make a pending hardware flush safe. */
+static inline int a740_dpu_can_arm(uint32_t flush, uint32_t mask, uint32_t line,
+                                  uint32_t vtotal, uint32_t htotal,
+                                  uint32_t fetch, uint32_t config)
+{
+    if (flush == UINT32_MAX || (flush & mask) != 0u ||
+        htotal == 0u || htotal == UINT16_MAX || line >= vtotal ||
+        fetch == UINT32_MAX || config == UINT32_MAX) return 0;
+    uint32_t deadline = fetch / htotal;
+    if (deadline < 2u || deadline >= vtotal || !(config & (1u << 31))) {
+        deadline = vtotal > 160u ? vtotal - 160u : vtotal;
+    }
+    return line + 1u < deadline;
+}
+
 /* Reusing a DP staging slot requires both independent hardware observations. */
 static inline int a740_dp_staging_latched(uint32_t flush, uint32_t mask,
                                           uint32_t frame, uint32_t before)

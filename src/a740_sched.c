@@ -536,7 +536,7 @@ void A740AsidPoolInit(A740_ASID_POOL *pool)
     for (i = 0u; i < 4u; i++) {
         pool->bitmap[i] = 0ULL;
     }
-    /* Reserve ASIDs 0..15 (0=global, 1=kernel CB0, 2=GMU CB2, 3..15=system reserved) */
+    /* Reserve ASIDs 0..15 (0=global, 1=kernel CB0, 2=GMU CB2, 3=preemption test, 4..15=system reserved) */
     pool->bitmap[0] = 0x0000FFFFULL;
     pool->active_count = 0u;
 }
