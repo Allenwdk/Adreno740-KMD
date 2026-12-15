@@ -44,6 +44,12 @@ static void test_scanout(void)
     w.reserved = 0;
     w.flags = 2;
     assert(MsmValidateScanoutV2(&w) == -22);
+    w.present_serial = 7;
+    assert(!MsmValidateScanoutV2(&w));
+    w.flags |= TOPAZGPU_SCANOUT_F_POLL_ONLY;
+    assert(!MsmValidateScanoutV2(&w));
+    w.flags |= 4u;
+    assert(MsmValidateScanoutV2(&w) == -22);
     w.flags = 0;
     assert(!MsmValidateScanoutV2(&w));
     e.magic = TOPAZGPU_ESC_MAGIC;

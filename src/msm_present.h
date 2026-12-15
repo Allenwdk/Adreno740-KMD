@@ -100,12 +100,17 @@ static inline __u32 MsmScanoutResult(int lost, int valid, int busy)
     return busy ? TOPAZGPU_SCANOUT_BUSY : TOPAZGPU_SCANOUT_RETIRED;
 }
 
+static inline int MsmPresentImage(const struct topazgpu_alloc *a, __u32 handle, __u64 size)
+{
+    return a->magic == TOPAZGPU_ALLOC_MAGIC &&
+           a->bo == handle && (a->flags & (TOPAZGPU_ALLOC_F_PRIMARY | TOPAZGPU_ALLOC_F_PRESENT)) &&
+           a->width && a->height && a->pitch &&
+           (__u64)a->bo_offset + (__u64)a->pitch * a->height <= size;
+}
+
 /* A hint alone does not prove the write targets this allocation. */
 static inline int MsmExplicitProducer(const struct topazgpu_alloc *a, __u32 handle,
                                       __u64 size, __u32 write, int pinned, int untracked)
 {
-    return write && !pinned && !untracked && a->magic == TOPAZGPU_ALLOC_MAGIC &&
-           a->bo == handle && (a->flags & (TOPAZGPU_ALLOC_F_PRIMARY | TOPAZGPU_ALLOC_F_PRESENT)) &&
-           a->width && a->height && a->pitch &&
-           (__u64)a->bo_offset + (__u64)a->pitch * a->height <= size;
+    return write && !pinned && !untracked && MsmPresentImage(a, handle, size);
 }

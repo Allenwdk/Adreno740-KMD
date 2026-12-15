@@ -4,6 +4,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include "../src/a740_sched.h"
+#include "../src/a740_preempt.h"
 #include "../mdp_scanout.h"
 
 /* Minimal doubly-linked list matching Windows LIST_ENTRY for ASan/UBSan verification */
@@ -835,7 +836,22 @@ static void test_mem_stats_escape_validation(void) {
     printf("[PASS] test_mem_stats_escape_validation\n");
 }
 
+static void test_bin_markers(void)
+{
+    uint32_t ring[16] = {0};
+    uint64_t address = UINT64_C(0x0001ff80003000ac);
+    A740WriteIbMarker(ring, 15u, 14u, address, 239u);
+    assert(ring[14] == A740Pm4Type7(A740_CP_MEM_WRITE, 3u));
+    assert(ring[15] == 0x003000acu && ring[0] == 0x1ff80u && ring[1] == 239u);
+    assert(!ring[13] && !ring[2]);
+    A740WriteIbMarker(ring, 15u, 14u + A740_IB_MARKER_DWORDS, address, 0u);
+    assert(ring[2] == ring[14] && ring[3] == ring[15] && ring[4] == ring[0]);
+    assert(ring[1] == 239u && !ring[5] && !ring[6]);
+    puts("[PASS] test_bin_markers");
+}
+
 int main(void) {
+    test_bin_markers();
     test_reserved_preempt_asid();
     test_preempt_progress_and_bv_crossing();
     test_dcvs_wake_boost_policy();
@@ -849,6 +865,6 @@ int main(void) {
     test_preempt_entry_progress_guard();
     test_mainline_hangcheck_progress_policy();
     test_mem_stats_escape_validation();
-    printf("ALL 13 mainline_perf + LLCC + GMU BW/ACD + SSPP + PREEMPT + HANGCHECK + MEM_STATS HOST SUITES PASSED!\n");
+    printf("ALL 14 mainline_perf + LLCC + GMU BW/ACD + SSPP + PREEMPT + HANGCHECK + MEM_STATS HOST SUITES PASSED!\n");
     return 0;
 }

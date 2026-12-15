@@ -1,8 +1,8 @@
 /*
  * eng.c - Async WDDM 2.4 Paging, Blt/Fill & 120 Hz Scanout Worker Engine (Adreno 740 KMD)
- * Genuine hardware fence synchronization (zero artificial busy-sleep hacks).
  */
 #include "adreno740.h"
+#include "a740_busy.h"
 #include "eng_blt_fast.h"
 
 typedef struct _ENG_ITEM {
@@ -10,16 +10,16 @@ typedef struct _ENG_ITEM {
     LARGE_INTEGER SubmitQpc;
     ULONG         NodeOrdinal;
     ULONG         Fence;
-    ULONG         HwFence;
-    ULONG         OwnerPid;
     ULONG         Bytes;
     ULONG         Prio;
     BOOLEAN       IsPaging;
     BOOLEAN       IsPreempt;
     BOOLEAN       IsStatic;
-    BOOLEAN       IsCritical;
+    A740_TELEMETRY Telemetry;
     UCHAR         Cmds[1];
 } ENG_ITEM;
+
+C_ASSERT(FIELD_OFFSET(ENG_ITEM, Cmds) % TYPE_ALIGNMENT(A740_CMD) == 0);
 
 static LIST_ENTRY       g_NodeQueues[A740_NUM_NODES];
 static ULONG            g_NodeHighPrioCount[A740_NUM_NODES];
@@ -27,8 +27,6 @@ static KSPIN_LOCK       g_QueueLock;
 static KEVENT           g_Kick;
 static KEVENT           g_Stop;
 static KEVENT           g_PerfWake;
-static KEVENT           g_PerfTimerEvent;
-static PEX_TIMER        g_PerfTimer = NULL;
 static PKTHREAD         g_Thread = NULL;
 
 #define ENG_BLT_HELPERS 3u
@@ -54,21 +52,10 @@ static PKTHREAD         g_BltWorkers[ENG_BLT_HELPERS];
 static ULONG            g_BltWorkerCount = 0u;
 static ENG_BLT_JOB      g_BltJob;
 
-static EXT_CALLBACK EngPerfTimerCb;
-static VOID EngPerfTimerCb(PEX_TIMER Timer, PVOID Context)
-{
-    UNREFERENCED_PARAMETER(Timer);
-    UNREFERENCED_PARAMETER(Context);
-    KeSetEvent(&g_PerfTimerEvent, IO_NO_INCREMENT, FALSE);
-}
 static A740_FENCE_DONE  g_Done = NULL;
 static PVOID            g_DoneCtx = NULL;
 static volatile LONG    g_ScanKick = 0;
 static volatile LONG    g_FStatePending = -1;
-static volatile LONG    g_AbortStall = 0;
-static volatile LONG    g_QueueDepth = 0;
-static volatile LONG    g_RealWorkPending = 0;
-static LONGLONG         g_PerfLastDoneQpc = 0LL;
 static ENG_ITEM         g_PreemptSlots[8];
 static ENG_ITEM         g_RenderSlots[32];
 
@@ -130,12 +117,6 @@ static VOID PurgeNodeNonPreemptLocked(ULONG Node, PLIST_ENTRY ToFree)
         ENG_ITEM *q = CONTAINING_RECORD(cur, ENG_ITEM, Link);
         if (!q->IsPreempt) {
             RemoveEntryList(cur);
-            InterlockedDecrement(&g_QueueDepth);
-            if (q->IsPaging || q->Bytes != 0u || q->Prio == 0u) {
-                if (InterlockedDecrement(&g_RealWorkPending) < 0) {
-                    InterlockedExchange(&g_RealWorkPending, 0);
-                }
-            }
             if (q->Prio == 0u && g_NodeHighPrioCount[Node] > 0u) {
                 g_NodeHighPrioCount[Node]--;
             }
@@ -260,7 +241,7 @@ static VOID Blt(const A740_CMD *C)
         if (srcSizeH < srcMaxH) srcMaxH = srcSizeH;
 
         for (i = 0; i < n; i++) {
-            const RECT *rr = C->NumRects ? &C->Rects[i] : &C->DstRect;
+            const RECT *rr = C->NumRects ? &C->Payload.Rects[i] : &C->DstRect;
             LONGLONG left = rr->left, top = rr->top, right = rr->right, bottom = rr->bottom;
             LONGLONG w, h;
 
@@ -336,7 +317,7 @@ static VOID Blt(const A740_CMD *C)
             }
         }
     }
-    DispPresentRects(C->Dst, d, C->NumRects ? C->Rects : &C->DstRect, n);
+    DispPresentRects(C->Dst, d, C->NumRects ? C->Payload.Rects : &C->DstRect, n);
     GartUnmapVa(s, ms);
     GartUnmapVa(d, md);
 }
@@ -364,7 +345,7 @@ static VOID Fill(const A740_CMD *C)
         if (dstSizeH < dstMaxH) dstMaxH = dstSizeH;
 
         for (i = 0; i < n; i++) {
-            RECT r = C->NumRects ? C->Rects[i] : C->DstRect;
+            RECT r = C->NumRects ? C->Payload.Rects[i] : C->DstRect;
             if (r.left < 0) r.left = 0;
             if (r.top < 0) r.top = 0;
             if (r.right > dstMaxW) r.right = dstMaxW;
@@ -377,23 +358,43 @@ static VOID Fill(const A740_CMD *C)
             }
         }
     }
-    DispPresentRects(C->Dst, d, C->NumRects ? C->Rects : &C->DstRect, n);
+    DispPresentRects(C->Dst, d, C->NumRects ? C->Payload.Rects : &C->DstRect, n);
     GartUnmapVa(d, md);
 }
 
 static VOID PagingFill(const A740_CMD *C)
 {
-    PULONG d = (PULONG)AllocPixels(C->Dst);
+    A740_BO *pinnedBo = NULL;
+    PULONG d = NULL;
     SIZE_T i, n = C->Bytes / 4u;
 
-    if (d == NULL || C->Dst == NULL) {
+    if (C->Dst == NULL) {
         return;
+    }
+    if (C->Dst->Bo != NULL) {
+        if ((ULONGLONG)C->Dst->Desc.bo_offset >= (ULONGLONG)C->Dst->Bo->Size) {
+            return;
+        }
+        PVOID kva = MsmBoPinKernelVa(C->Dst->Bo);
+        if (kva == NULL) {
+            return;
+        }
+        pinnedBo = C->Dst->Bo;
+        d = (PULONG)((PUCHAR)kva + C->Dst->Desc.bo_offset);
+    } else {
+        d = (PULONG)AllocPixels(C->Dst);
+        if (d == NULL) {
+            return;
+        }
     }
     if (n * 4u > C->Dst->Size) {
         n = C->Dst->Size / 4u;
     }
     for (i = 0; i < n; i++) {
         d[i] = C->Color;
+    }
+    if (pinnedBo != NULL) {
+        MsmBoUnpinKernelVa(pinnedBo);
     }
 }
 
@@ -419,14 +420,63 @@ static VOID Execute(const ENG_ITEM *It)
     }
 }
 
+/* A TELM packet covers work submitted through the private GEM escape.
+ * Count the time already visible on Node 0, including any live fence
+ * wait. Only the measured, unreported part needs a timer. */
+static VOID EngReportTelemetry(const ENG_ITEM *Item, LONGLONG LastDoneQpc, PEX_TIMER Timer)
+{
+    ULONG budget = HwClaimTelemetryUs(Item->Telemetry, &g_PerfWake);
+    if (budget == 0u) return;
+
+    LARGE_INTEGER freq;
+    LONGLONG now = KeQueryPerformanceCounter(&freq).QuadPart;
+    LONGLONG start = max(LastDoneQpc, Item->SubmitQpc.QuadPart);
+    ULONGLONG counted = (ULONGLONG)(now - start) * 1000000ULL / (ULONGLONG)freq.QuadPart;
+    ULONG remaining = A740BusyUnusedUs(budget, counted);
+    if (remaining == 0u) return;
+
+    LONG adjustment = (LONG)remaining;
+    if (remaining >= A740_TELEMETRY_MIN_TIMER_US && !KeReadStateEvent(&g_PerfWake) &&
+        !KeReadStateEvent(&g_Kick)) {
+        /* Wait on the timer itself. No stale callback can signal the
+         * next packet after a concurrent flip cancels this one. */
+        PVOID objects[] = { &g_PerfWake, &g_Kick, Timer };
+        ExSetTimer(Timer, -((LONGLONG)remaining * 10LL), 0LL, NULL);
+        (void)KeWaitForMultipleObjects(RTL_NUMBER_OF(objects), objects, WaitAny,
+                                       Executive, KernelMode, FALSE, NULL, NULL);
+        (void)ExCancelTimer(Timer, NULL);
+        LONGLONG end = KeQueryPerformanceCounter(NULL).QuadPart;
+        ULONGLONG spent = (ULONGLONG)(end - now) * 1000000ULL / (ULONGLONG)freq.QuadPart;
+        adjustment -= (LONG)min(spent, (ULONGLONG)remaining + A740_PID_MAX_ADVANCE_US);
+    }
+    if (adjustment != 0) HwAdjustTelemetryUs(Item->Telemetry, adjustment);
+}
+
+/* The sole consumer resets the wake events under the queue lock before
+ * checking work. Producers either win this check or signal the armed wait.
+ * The worker always drains all queues and handles scanout and power before
+ * returning to its outer wait, including when the timer consumes a kick. */
+static BOOLEAN EngArmTelemetryLocked(const ENG_ITEM *Item)
+{
+    if (Item->IsPreempt || Item->Prio == 0u ||
+        !A740IsTelemetry(Item->NodeOrdinal, Item->Bytes, Item->IsPaging, Item->Telemetry.Pid))
+        return FALSE;
+    KeResetEvent(&g_PerfWake);
+    KeResetEvent(&g_Kick);
+    return AllQueuesEmptyLocked() && !KeReadStateEvent(&g_Stop) &&
+           InterlockedCompareExchange(&g_ScanKick, 0, 0) == 0 &&
+           InterlockedCompareExchange(&g_FStatePending, 0, 0) < 0;
+}
+
 static KSTART_ROUTINE EngThread;
 static VOID EngThread(PVOID Ctx)
 {
     PVOID objs[2] = { &g_Kick, &g_Stop };
+    PEX_TIMER timer = (PEX_TIMER)Ctx;
+    LONGLONG lastDoneQpc = KeQueryPerformanceCounter(NULL).QuadPart;
     KIRQL irql;
     NTSTATUS st;
 
-    UNREFERENCED_PARAMETER(Ctx);
     KeSetPriorityThread(KeGetCurrentThread(), LOW_REALTIME_PRIORITY);
     if (KeQueryActiveProcessorCountEx(ALL_PROCESSOR_GROUPS) >= 8u) {
         KeSetSystemAffinityThreadEx((KAFFINITY)0xF8u); /* SM8550 Gold (A715/A710) + Prime (X3) */
@@ -437,119 +487,22 @@ static VOID EngThread(PVOID Ctx)
             ENG_ITEM *it = NULL;
             KeAcquireSpinLock(&g_QueueLock, &irql);
             it = DequeueHighestPrioLocked();
-            if (it != NULL) {
-                InterlockedDecrement(&g_QueueDepth);
-            }
+            BOOLEAN report = it != NULL && EngArmTelemetryLocked(it);
             KeReleaseSpinLock(&g_QueueLock, irql);
             if (it == NULL) {
                 break;
             }
             if (it->IsPreempt) {
-                ULONG fence = it->Fence;
-                ULONG node = it->NodeOrdinal;
-                BOOLEAN wasStatic = it->IsStatic;
                 HwTriggerPreempt(0u);
-                KeAcquireSpinLock(&g_QueueLock, &irql);
-                if (wasStatic) {
-                    it->IsStatic = FALSE;
-                }
-                if (InterlockedDecrement(&g_RealWorkPending) <= 0) {
-                    InterlockedExchange(&g_RealWorkPending, 0);
-                    InterlockedExchange(&g_AbortStall, 0);
-                } else if (AllQueuesEmptyLocked()) {
-                    InterlockedExchange(&g_AbortStall, 0);
-                }
-                KeReleaseSpinLock(&g_QueueLock, irql);
-                if (!wasStatic) {
-                    ExFreePoolWithTag(it, A740_POOL_TAG);
-                }
-                g_Done(g_DoneCtx, node, fence, TRUE);
-                continue;
+            } else if (report) {
+                EngReportTelemetry(it, lastDoneQpc, timer);
+            } else {
+                Execute(it);
             }
-            BOOLEAN isRealWork = (BOOLEAN)(it->IsPaging || it->Bytes != 0u || it->Prio == 0u);
-            Execute(it);
-            if (isRealWork) {
-                if (InterlockedDecrement(&g_RealWorkPending) <= 0) {
-                    InterlockedExchange(&g_RealWorkPending, 0);
-                    InterlockedExchange(&g_AbortStall, 0);
-                }
+            g_Done(g_DoneCtx, it->NodeOrdinal, it->Fence, it->IsPreempt);
+            if (it->NodeOrdinal == A740_NODE_3D) {
+                lastDoneQpc = KeQueryPerformanceCounter(NULL).QuadPart;
             }
-            /* Synchronize on genuine in-flight Adreno 740 hardware fence via GIC_SPI 300 IRQ
-             * and account exact per-PID GMU hardware GPU busy cycles (plus orphan non-D3D11
-             * Vulkan/OpenGL/D3D12 busy cycles) on Node 0 (3D) telemetry submits for Task Manager.
-             * Any real Blt/Flip/Paging/Scanout/Preempt immediately wakes g_PerfWake (<5 us) and
-             * refunds any unspent microseconds so zero GPU busy time is lost under high-FPS Flip. */
-            if (!isRealWork &&
-                InterlockedCompareExchange(&g_RealWorkPending, 0, 0) == 0 &&
-                InterlockedCompareExchange(&g_ScanKick, 0, 0) == 0 &&
-                InterlockedCompareExchange(&g_QueueDepth, 0, 0) == 0) {
-                /* High-resolution closed-loop GMU busy-cycle pacing for Task Manager Node 0:
-                 *   1. Never sleep while another Node 0 item is already queued (g_QueueDepth > 0)
-                 *      so concurrent D3D11/DWM/browser submissions cannot back up behind telemetry.
-                 *   2. Cap each pacing slice at 3000 us and coalesce <400 us slivers.
-                 *   3. Use EX_TIMER_HIGH_RESOLUTION and strictly debit any timer oversleep
-                 *      (actualUs > remUs) via HwDebitPidBusyUs() so DXGK Node 0 utilization
-                 *      tracks real GMU busyCycles 1:1 instead of inflating on coarse timer ticks. */
-                LARGE_INTEGER freq = { 0 };
-                LARGE_INTEGER now = KeQueryPerformanceCounter(&freq);
-                ULONG budgetUs = HwTakePidBusyUs(it->OwnerPid, it->IsCritical, 3000u);
-                if (budgetUs > 0u && freq.QuadPart > 0) {
-                    LONGLONG activeStart = (g_PerfLastDoneQpc > it->SubmitQpc.QuadPart)
-                        ? g_PerfLastDoneQpc : it->SubmitQpc.QuadPart;
-                    ULONGLONG countedUs = (now.QuadPart > activeStart)
-                        ? (((ULONGLONG)(now.QuadPart - activeStart) * 1000000ULL) / (ULONGLONG)freq.QuadPart)
-                        : 0ULL;
-                    if ((ULONGLONG)budgetUs > countedUs) {
-                        ULONGLONG remUs = (ULONGLONG)budgetUs - countedUs;
-                        if (remUs < 400ULL) {
-                            HwRefundPidBusyUs(it->OwnerPid, (ULONG)remUs);
-                        } else {
-                            BOOLEAN canWait = FALSE;
-                            KeAcquireSpinLock(&g_QueueLock, &irql);
-                            if (InterlockedCompareExchange(&g_RealWorkPending, 0, 0) == 0 &&
-                                InterlockedCompareExchange(&g_ScanKick, 0, 0) == 0 &&
-                                InterlockedCompareExchange(&g_QueueDepth, 0, 0) == 0) {
-                                KeResetEvent(&g_PerfWake);
-                                canWait = TRUE;
-                            }
-                            KeReleaseSpinLock(&g_QueueLock, irql);
-                            if (canWait) {
-                                LARGE_INTEGER waitStart = KeQueryPerformanceCounter(NULL);
-                                if (g_PerfTimer != NULL) {
-                                    EXT_SET_PARAMETERS tp;
-                                    ExInitializeSetTimerParameters(&tp);
-                                    tp.NoWakeTolerance = 0;
-                                    KeResetEvent(&g_PerfTimerEvent);
-                                    ExSetTimer(g_PerfTimer, -((LONGLONG)remUs * 10LL), 0LL, &tp);
-                                    PVOID waitObjs[3] = { &g_Stop, &g_PerfWake, &g_PerfTimerEvent };
-                                    (void)KeWaitForMultipleObjects(3, waitObjs, WaitAny, Executive, KernelMode, FALSE, NULL, NULL);
-                                    (void)ExCancelTimer(g_PerfTimer, NULL);
-                                } else {
-                                    PVOID waitObjs[2] = { &g_Stop, &g_PerfWake };
-                                    LARGE_INTEGER delay;
-                                    delay.QuadPart = -((LONGLONG)remUs * 10LL);
-                                    (void)KeWaitForMultipleObjects(2, waitObjs, WaitAny, Executive, KernelMode, FALSE, &delay, NULL);
-                                }
-                                LARGE_INTEGER waitEnd = KeQueryPerformanceCounter(NULL);
-                                ULONGLONG actualUs = (waitEnd.QuadPart > waitStart.QuadPart)
-                                    ? (((ULONGLONG)(waitEnd.QuadPart - waitStart.QuadPart) * 1000000ULL) / (ULONGLONG)freq.QuadPart)
-                                    : 0ULL;
-                                if (actualUs + 50ULL < remUs) {
-                                    HwRefundPidBusyUs(it->OwnerPid, (ULONG)(remUs - actualUs));
-                                } else if (actualUs > remUs + 50ULL) {
-                                    ULONGLONG ov = actualUs - remUs;
-                                    if (ov > 60000ULL) ov = 60000ULL;
-                                    HwDebitPidBusyUs(it->OwnerPid, (ULONG)ov);
-                                }
-                            } else {
-                                HwRefundPidBusyUs(it->OwnerPid, (ULONG)remUs);
-                            }
-                        }
-                    }
-                }
-                g_PerfLastDoneQpc = KeQueryPerformanceCounter(NULL).QuadPart;
-            }
-            g_Done(g_DoneCtx, it->NodeOrdinal, it->Fence, FALSE);
             if (it->IsStatic) {
                 KeAcquireSpinLock(&g_QueueLock, &irql);
                 it->IsStatic = FALSE;
@@ -571,6 +524,7 @@ static VOID EngThread(PVOID Ctx)
             break;
         }
     }
+    ExDeleteTimer(timer, TRUE, TRUE, NULL);
     PsTerminateSystemThread(STATUS_SUCCESS);
 }
 
@@ -590,23 +544,12 @@ NTSTATUS EngStart(A740_FENCE_DONE Done, PVOID Ctx)
     KeInitializeEvent(&g_Kick, SynchronizationEvent, FALSE);
     KeInitializeEvent(&g_Stop, NotificationEvent, FALSE);
     KeInitializeEvent(&g_PerfWake, NotificationEvent, FALSE);
-    KeInitializeEvent(&g_PerfTimerEvent, NotificationEvent, FALSE);
-    if (g_PerfTimer == NULL) {
-        /* EX_TIMER_HIGH_RESOLUTION and EX_TIMER_NO_WAKE are mutually exclusive per WDK
-         * ExAllocateTimer documentation (combining both fails with NULL or bugchecks). */
-        g_PerfTimer = ExAllocateTimer(EngPerfTimerCb, NULL, EX_TIMER_HIGH_RESOLUTION);
-        if (g_PerfTimer == NULL) {
-            LogPrint("eng: ExAllocateTimer(EX_TIMER_HIGH_RESOLUTION) failed\n");
-        }
-    }
+    PEX_TIMER timer = ExAllocateTimer(NULL, NULL, EX_TIMER_HIGH_RESOLUTION);
+    if (timer == NULL) return STATUS_INSUFFICIENT_RESOURCES;
     g_Done = Done;
     g_DoneCtx = Ctx;
     g_ScanKick = 0;
     g_FStatePending = -1;
-    g_AbortStall = 0;
-    g_QueueDepth = 0;
-    g_RealWorkPending = 0;
-    g_PerfLastDoneQpc = KeQueryPerformanceCounter(NULL).QuadPart;
     RtlZeroMemory(g_PreemptSlots, sizeof(g_PreemptSlots));
     RtlZeroMemory(g_RenderSlots, sizeof(g_RenderSlots));
     KeInitializeEvent(&g_BltStop, NotificationEvent, FALSE);
@@ -631,7 +574,18 @@ NTSTATUS EngStart(A740_FENCE_DONE Done, PVOID Ctx)
             break;
         }
     }
-    st = PsCreateSystemThread(&th, THREAD_ALL_ACCESS, NULL, NULL, NULL, EngThread, NULL);
+    st = PsCreateSystemThread(&th, THREAD_ALL_ACCESS, NULL, NULL, NULL, EngThread, timer);
+    if (NT_SUCCESS(st)) {
+        st = ObReferenceObjectByHandle(th, SYNCHRONIZE, *PsThreadType, KernelMode, (PVOID *)&g_Thread, NULL);
+        if (!NT_SUCCESS(st)) {
+            KeSetEvent(&g_Stop, IO_NO_INCREMENT, FALSE);
+            (void)ZwWaitForSingleObject(th, FALSE, NULL);
+            g_Thread = NULL;
+        }
+        ZwClose(th);
+    } else {
+        ExDeleteTimer(timer, TRUE, TRUE, NULL);
+    }
     if (!NT_SUCCESS(st)) {
         KeSetEvent(&g_BltStop, IO_NO_INCREMENT, FALSE);
         for (ULONG k = 0u; k < g_BltWorkerCount; k++) {
@@ -642,16 +596,6 @@ NTSTATUS EngStart(A740_FENCE_DONE Done, PVOID Ctx)
             }
         }
         g_BltWorkerCount = 0u;
-        if (g_PerfTimer != NULL) {
-            ExDeleteTimer(g_PerfTimer, TRUE, TRUE, NULL);
-            g_PerfTimer = NULL;
-        }
-        return st;
-    }
-    st = ObReferenceObjectByHandle(th, SYNCHRONIZE, *PsThreadType, KernelMode, (PVOID *)&g_Thread, NULL);
-    ZwClose(th);
-    if (!NT_SUCCESS(st)) {
-        g_Thread = NULL;
     }
     return st;
 }
@@ -661,9 +605,8 @@ VOID EngStop(VOID)
     if (g_Thread == NULL) {
         return;
     }
-    InterlockedExchange(&g_AbortStall, 1);
-    KeSetEvent(&g_PerfWake, IO_NO_INCREMENT, FALSE);
     KeSetEvent(&g_Stop, IO_NO_INCREMENT, FALSE);
+    KeSetEvent(&g_PerfWake, IO_NO_INCREMENT, FALSE);
     KeWaitForSingleObject(g_Thread, Executive, KernelMode, FALSE, NULL);
     ObDereferenceObject(g_Thread);
     g_Thread = NULL;
@@ -677,10 +620,6 @@ VOID EngStop(VOID)
         }
     }
     g_BltWorkerCount = 0u;
-    if (g_PerfTimer != NULL) {
-        ExDeleteTimer(g_PerfTimer, TRUE, TRUE, NULL);
-        g_PerfTimer = NULL;
-    }
     for (ULONG n = 0; n < A740_NUM_NODES; n++) {
         while (!IsListEmpty(&g_NodeQueues[n])) {
             ENG_ITEM *it = CONTAINING_RECORD(RemoveHeadList(&g_NodeQueues[n]), ENG_ITEM, Link);
@@ -692,27 +631,39 @@ VOID EngStop(VOID)
         }
         g_NodeHighPrioCount[n] = 0u;
     }
-    g_QueueDepth = 0;
-    g_RealWorkPending = 0;
-    g_AbortStall = 0;
     g_FStatePending = -1;
 }
 
+static VOID EngEnqueueLocked(ENG_ITEM *Item, ULONG Node, ULONG Bytes, ULONG Fence,
+                             BOOLEAN IsPaging, ULONG Ring, A740_TELEMETRY Sample)
+{
+    Item->SubmitQpc = KeQueryPerformanceCounter(NULL);
+    Item->NodeOrdinal = Node;
+    Item->Fence = Fence;
+    Item->Telemetry = Sample;
+    Item->Bytes = Bytes;
+    Item->Prio = Ring;
+    Item->IsPaging = IsPaging;
+    Item->IsPreempt = FALSE;
+    InsertTailList(&g_NodeQueues[Node], &Item->Link);
+    if (Ring == 0u) g_NodeHighPrioCount[Node]++;
+    /* A concurrent TELM (e.g. DWM) cancels timer catch-up, but must not
+     * truncate the running shader's fence. All real packets interrupt both. */
+    if (Ring == 0u || !A740IsTelemetry(Node, Bytes, IsPaging, Sample.Pid))
+        KeSetEvent(&g_PerfWake, IO_NO_INCREMENT, FALSE);
+    KeSetEvent(&g_Kick, IO_NO_INCREMENT, FALSE);
+}
+
 NTSTATUS EngSubmitNodePrioEx(ULONG NodeOrdinal, const VOID *Cmds, ULONG Bytes, ULONG Fence,
-                             BOOLEAN IsPaging, ULONG Prio, ULONG OwnerPid, BOOLEAN IsCritical)
+                             BOOLEAN IsPaging, ULONG Prio, A740_TELEMETRY Sample)
 {
     ENG_ITEM *it = NULL;
     KIRQL irql;
     ULONG node = (NodeOrdinal < A740_NUM_NODES) ? NodeOrdinal : 0u;
     ULONG ring = A740SchedClampPrio(IsPaging ? 0u : Prio);
-    BOOLEAN isRealWork = (BOOLEAN)(IsPaging || Bytes != 0u || ring == 0u);
-    LARGE_INTEGER subQpc = KeQueryPerformanceCounter(NULL);
 
     if (g_Thread == NULL) {
         return STATUS_DEVICE_NOT_READY;
-    }
-    if (isRealWork) {
-        InterlockedExchange(&g_AbortStall, 1);
     }
     if (Bytes == 0u) {
         KeAcquireSpinLock(&g_QueueLock, &irql);
@@ -720,73 +671,29 @@ NTSTATUS EngSubmitNodePrioEx(ULONG NodeOrdinal, const VOID *Cmds, ULONG Bytes, U
             if (!g_RenderSlots[i].IsStatic) {
                 it = &g_RenderSlots[i];
                 it->IsStatic = TRUE;
+                EngEnqueueLocked(it, node, Bytes, Fence, IsPaging, ring, Sample);
                 break;
             }
         }
-        if (it != NULL) {
-            it->SubmitQpc = subQpc;
-            it->NodeOrdinal = node;
-            it->Fence = Fence;
-            it->HwFence = 0u;
-            it->OwnerPid = OwnerPid;
-            it->Bytes = 0u;
-            it->Prio = ring;
-            it->IsPaging = IsPaging;
-            it->IsPreempt = FALSE;
-            it->IsCritical = IsCritical;
-            InsertTailList(&g_NodeQueues[node], &it->Link);
-            if (ring == 0u) {
-                g_NodeHighPrioCount[node]++;
-            }
-            InterlockedIncrement(&g_QueueDepth);
-            if (isRealWork) {
-                InterlockedIncrement(&g_RealWorkPending);
-                KeSetEvent(&g_PerfWake, IO_NO_INCREMENT, FALSE);
-            }
-            KeReleaseSpinLock(&g_QueueLock, irql);
-            KeSetEvent(&g_Kick, IO_NO_INCREMENT, FALSE);
-            return STATUS_SUCCESS;
-        }
         KeReleaseSpinLock(&g_QueueLock, irql);
     }
-    it = (ENG_ITEM *)ExAllocatePool2(POOL_FLAG_NON_PAGED,
-                                     FIELD_OFFSET(ENG_ITEM, Cmds) + (SIZE_T)Bytes + 1u,
-                                     A740_POOL_TAG);
     if (it == NULL) {
-        return STATUS_NO_MEMORY;
+        it = (ENG_ITEM *)ExAllocatePool2(POOL_FLAG_NON_PAGED,
+                                         sizeof(*it) + (SIZE_T)Bytes,
+                                         A740_POOL_TAG);
+        if (it == NULL) return STATUS_NO_MEMORY;
+        if (Bytes != 0u) RtlCopyMemory(it->Cmds, Cmds, Bytes);
+        KeAcquireSpinLock(&g_QueueLock, &irql);
+        EngEnqueueLocked(it, node, Bytes, Fence, IsPaging, ring, Sample);
+        KeReleaseSpinLock(&g_QueueLock, irql);
     }
-    it->SubmitQpc = subQpc;
-    it->NodeOrdinal = node;
-    it->Fence = Fence;
-    it->HwFence = 0u;
-    it->OwnerPid = OwnerPid;
-    it->Bytes = Bytes;
-    it->Prio = ring;
-    it->IsPaging = IsPaging;
-    it->IsPreempt = FALSE;
-    it->IsStatic = FALSE;
-    it->IsCritical = IsCritical;
-    if (Bytes != 0u && Cmds != NULL) {
-        RtlCopyMemory(it->Cmds, Cmds, Bytes);
-    }
-    KeAcquireSpinLock(&g_QueueLock, &irql);
-    InsertTailList(&g_NodeQueues[node], &it->Link);
-    if (ring == 0u) {
-        g_NodeHighPrioCount[node]++;
-    }
-    InterlockedIncrement(&g_QueueDepth);
-    if (isRealWork) {
-        InterlockedIncrement(&g_RealWorkPending);
-        KeSetEvent(&g_PerfWake, IO_NO_INCREMENT, FALSE);
-    }
-    KeReleaseSpinLock(&g_QueueLock, irql);
-    KeSetEvent(&g_Kick, IO_NO_INCREMENT, FALSE);
     return STATUS_SUCCESS;
 }
 
 NTSTATUS EngSubmitNodePrio(ULONG NodeOrdinal, const VOID *Cmds, ULONG Bytes, ULONG Fence, BOOLEAN IsPaging, ULONG Prio)
 {
-    return EngSubmitNodePrioEx(NodeOrdinal, Cmds, Bytes, Fence, IsPaging, Prio, 0u, FALSE);
+    A740_TELEMETRY empty = { 0 };
+    return EngSubmitNodePrioEx(NodeOrdinal, Cmds, Bytes, Fence, IsPaging, Prio, empty);
 }
 
 NTSTATUS EngSubmit(const VOID *Cmds, ULONG Bytes, ULONG Fence, BOOLEAN IsPaging)
@@ -805,7 +712,6 @@ NTSTATUS EngPreemptNode(ULONG NodeOrdinal, ULONG PreemptFence)
         return STATUS_DEVICE_NOT_READY;
     }
     InitializeListHead(&toFree);
-    InterlockedExchange(&g_AbortStall, 1);
     KeAcquireSpinLock(&g_QueueLock, &irql);
     for (ULONG i = 0; i < RTL_NUMBER_OF(g_PreemptSlots); i++) {
         if (!g_PreemptSlots[i].IsStatic) {
@@ -828,8 +734,6 @@ NTSTATUS EngPreemptNode(ULONG NodeOrdinal, ULONG PreemptFence)
         it->IsPreempt = TRUE;
         InsertTailList(&g_NodeQueues[node], &it->Link);
         g_NodeHighPrioCount[node]++;
-        InterlockedIncrement(&g_QueueDepth);
-        InterlockedIncrement(&g_RealWorkPending);
         KeSetEvent(&g_PerfWake, IO_NO_INCREMENT, FALSE);
         KeReleaseSpinLock(&g_QueueLock, irql);
         FreePurgedList(&toFree);
@@ -853,8 +757,6 @@ NTSTATUS EngPreemptNode(ULONG NodeOrdinal, ULONG PreemptFence)
     PurgeNodeNonPreemptLocked(node, &toFree);
     InsertTailList(&g_NodeQueues[node], &it->Link);
     g_NodeHighPrioCount[node]++;
-    InterlockedIncrement(&g_QueueDepth);
-    InterlockedIncrement(&g_RealWorkPending);
     KeSetEvent(&g_PerfWake, IO_NO_INCREMENT, FALSE);
     KeReleaseSpinLock(&g_QueueLock, irql);
     FreePurgedList(&toFree);
@@ -871,8 +773,8 @@ VOID EngPurgeNode(ULONG NodeOrdinal)
         return;
     }
     InitializeListHead(&toFree);
-    InterlockedExchange(&g_AbortStall, 1);
     KeAcquireSpinLock(&g_QueueLock, &irql);
+    KeSetEvent(&g_PerfWake, IO_NO_INCREMENT, FALSE);
     if (NodeOrdinal < A740_NUM_NODES) {
         PurgeNodeNonPreemptLocked(NodeOrdinal, &toFree);
     } else {
@@ -882,6 +784,11 @@ VOID EngPurgeNode(ULONG NodeOrdinal)
     }
     KeReleaseSpinLock(&g_QueueLock, irql);
     FreePurgedList(&toFree);
+}
+
+VOID EngInterruptTelemetry(VOID)
+{
+    if (g_Thread != NULL) KeSetEvent(&g_PerfWake, IO_NO_INCREMENT, FALSE);
 }
 
 VOID EngKickScanout(VOID)
@@ -900,6 +807,7 @@ VOID EngNotifyFState(UINT FState)
     }
     if (g_Thread != NULL) {
         InterlockedExchange(&g_FStatePending, (LONG)FState);
+        KeSetEvent(&g_PerfWake, IO_NO_INCREMENT, FALSE);
         KeSetEvent(&g_Kick, IO_NO_INCREMENT, FALSE);
     }
 }

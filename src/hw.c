@@ -11,6 +11,9 @@
 #include "a740_busy.h"
 #include "a740_idle_wait.h"
 #include "a740_smc_policy.h"
+#ifdef ADRENO_TARGET_UKE
+#include "disp_vblank.h"
+#endif
 
 /* Physical MMIO & carveout bases */
 #define PA_GCC            0x00100000ULL
@@ -149,6 +152,7 @@
 #define GMU_SYS_BUS_CONFIG         0x1303CU
 #define GMU_CM3_SYSRESET           0x14000U
 #define GMU_CM3_BOOT_CONFIG        0x14004U
+#define GMU_GPU_BUSY_XO_LO          ((0x1F844u - 0x1A800u) * 4u)
 #define GMU_CM3_FW_BUSY            0x14068U
 #define GMU_CM3_FW_INIT_RESULT     0x14070U
 #define GMU_CM3_CFG                0x140B4U
@@ -200,6 +204,10 @@
 #define MEMPTRS_OFF_FENCE_BR       4U  /* (+0x10) */
 #define MEMPTRS_OFF_FENCE_BV       6U  /* (+0x18) */
 #define MEMPTRS_OFF_TTBR0_LO       8U  /* (+0x20) [8]=TTBR0_LO [9]=TTBR0_HI [10]=CTX_SEQNO */
+#define MEMPTRS_OFF_ACTIVE_IB      11U /* BR submission sequence between prologue and epilogue */
+C_ASSERT(MEMPTRS_OFF_ACTIVE_IB < MEMPTRS_RING_DW);
+C_ASSERT(A740_PREEMPT_RECORD_SIZE <= A740_PREEMPT_REC_STRIDE);
+C_ASSERT(A740_PREEMPT_RECORD_SIZE % PAGE_SIZE == 0u);
 #define MEMPTRS_RING(r)            ((r) * MEMPTRS_RING_DW)
 
 /* Hardware globals guarded by g_HwLock (lock order: g_HwLock -> g_DcvsLock -> g_TlbLock) */
@@ -239,7 +247,13 @@ static BOOLEAN g_Cb0SafeFree = TRUE;
 static BOOLEAN g_SplitPagetables = TRUE;
 static volatile LONG g_QueueGeneration;
 static ULONG g_ActiveRings = 1u; /* 4 when split TTBR1 + preempt records active, else 1 */
-static BOOLEAN g_PreemptSelfTestFailed = FALSE;
+/* Changed only while CP and its IRQ source are offline. Preserve a
+ * downgrade through TDR and sleep for the lifetime of this driver. */
+#ifdef ADRENO_TARGET_UKE
+static A740_SWITCH_MODE g_SwitchMode = A740_SWITCH_BIN;
+#else
+static A740_SWITCH_MODE g_SwitchMode = A740_SWITCH_RING;
+#endif
 static BOOLEAN g_DisableHw3D = FALSE;
 
 VOID HwSetDisableHw3D(BOOLEAN Disable) { g_DisableHw3D = Disable; }
@@ -270,11 +284,15 @@ static struct {
     ULONG Src;
     ULONG Dst;
     ULONG RecWptr;
+    ULONG EntryIb;
+    ULONG EntryRemaining;
     BOOLEAN StopRepairTried;
     ULONG IdleRing;
     ULONG IdleWptr;
     LONGLONG IdleSince;
     LONGLONG Started;
+    LONGLONG Ring0Queued;
+    A740_RING_WAITS Ring0Waits;
 } g_Preempt;
 static LONGLONG g_QpcFrequency;
 #define A740_PREEMPT_IDLE_TIMEOUT_MS 20u
@@ -989,6 +1007,169 @@ static ULONG FindArcIdx(const CMD_DB_ARC *arc, USHORT minVlvl)
     }
     return 0;
 }
+
+#ifdef ADRENO_TARGET_UKE
+/* Arbitrated RPMh client interface to uke-soc-arb.sys (ABI v1) so Adreno732 never races
+ * uke-soc-arb on shared APPS RSC drv-2 (0x17A20000) TCS0/IRQ registers. */
+#define A740_UKE_ARB_IF_VERSION 1u
+
+typedef UINT32 A740_UKE_ARB_CLIENT;
+typedef NTSTATUS (*PFN_A740_UKE_ARB_REGISTER_CLIENT)(
+    PVOID Context, const GUID *ClientGuid, const char *ClientName,
+    UINT32 RequestedVersion, A740_UKE_ARB_CLIENT *OutClient);
+typedef NTSTATUS (*PFN_A740_UKE_ARB_UNREGISTER_CLIENT)(
+    PVOID Context, A740_UKE_ARB_CLIENT Client, BOOLEAN DmaConfirmedStopped);
+typedef NTSTATUS (*PFN_A740_UKE_ARB_VOTE_ARC)(
+    PVOID Context, A740_UKE_ARB_CLIENT Client, const char *ArcName, UINT32 MinVlvl);
+
+typedef struct _A740_UKE_ARB_INTERFACE {
+    INTERFACE                         InterfaceHeader;
+    PFN_A740_UKE_ARB_REGISTER_CLIENT  RegisterClient;
+    PFN_A740_UKE_ARB_UNREGISTER_CLIENT UnregisterClient;
+    PVOID                             VoteVrm;
+    PFN_A740_UKE_ARB_VOTE_ARC         VoteArc;
+    PVOID                             VoteBcm;
+    PVOID                             CmdDbLookup;
+    PVOID                             VoteVrmByAddr;
+    PVOID                             VoteArcHlvlByAddr;
+    PVOID                             VoteBcmByAddr;
+    PVOID                             SmmuAcquire;
+    PVOID                             SmmuBindExtraSid;
+    PVOID                             SmmuRelease;
+    PVOID                             SmmuTlbiSync;
+    PVOID                             ClkVote;
+    PVOID                             QmpSend;
+    PVOID                             Tcsr3Lock;
+    PVOID                             Tcsr3Unlock;
+    PVOID                             GetStats;
+} A740_UKE_ARB_INTERFACE;
+C_ASSERT(sizeof(A740_UKE_ARB_INTERFACE) == 176);
+
+static const GUID kGuidUkeDevIfSocArb = {
+    0x554B4501u, 0x534Fu, 0x4341u, { 0x52u, 0x42u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x01u }
+};
+static const GUID kGuidUkeSocArbIf = {
+    0x554B4501u, 0x534Fu, 0x4341u, { 0x52u, 0x42u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x10u }
+};
+static const GUID kGuidUkeClientAdreno = {
+    0x554B4503u, 0x4144u, 0x5245u, { 0x4Eu, 0x4Fu, 0x37u, 0x33u, 0x32u, 0x00u, 0x00u, 0x01u }
+};
+
+typedef struct _A740_UKE_ARB_CLIENT_CTX {
+    PFILE_OBJECT           FileObj;
+    PDEVICE_OBJECT         TargetDev;
+    A740_UKE_ARB_INTERFACE If;
+    A740_UKE_ARB_CLIENT    Client;
+    BOOLEAN                Connected;
+} A740_UKE_ARB_CLIENT_CTX;
+
+static A740_UKE_ARB_CLIENT_CTX g_UkeArb = { 0 };
+
+static NTSTATUS UkeArbQueryInterface(PDEVICE_OBJECT TargetDev, A740_UKE_ARB_INTERFACE *OutIf)
+{
+    KEVENT ev;
+    IO_STATUS_BLOCK iosb;
+    PIRP irp;
+    PIO_STACK_LOCATION sp;
+    NTSTATUS st;
+
+    KeInitializeEvent(&ev, NotificationEvent, FALSE);
+    RtlZeroMemory(&iosb, sizeof(iosb));
+    irp = IoBuildSynchronousFsdRequest(IRP_MJ_PNP, TargetDev, NULL, 0u, NULL, &ev, &iosb);
+    if (irp == NULL) return STATUS_INSUFFICIENT_RESOURCES;
+
+    irp->IoStatus.Status = STATUS_NOT_SUPPORTED;
+    sp = IoGetNextIrpStackLocation(irp);
+    sp->MajorFunction = IRP_MJ_PNP;
+    sp->MinorFunction = IRP_MN_QUERY_INTERFACE;
+    sp->Parameters.QueryInterface.InterfaceType = &kGuidUkeSocArbIf;
+    sp->Parameters.QueryInterface.Size = (USHORT)sizeof(*OutIf);
+    sp->Parameters.QueryInterface.Version = (USHORT)A740_UKE_ARB_IF_VERSION;
+    sp->Parameters.QueryInterface.Interface = (PINTERFACE)OutIf;
+    sp->Parameters.QueryInterface.InterfaceSpecificData = NULL;
+
+    st = IoCallDriver(TargetDev, irp);
+    if (st == STATUS_PENDING) {
+        (void)KeWaitForSingleObject(&ev, Executive, KernelMode, FALSE, NULL);
+        st = iosb.Status;
+    }
+    return st;
+}
+
+static VOID UkeArbDisconnectLocked(VOID)
+{
+    if (!g_UkeArb.Connected) return;
+    if (g_UkeArb.If.UnregisterClient != NULL && g_UkeArb.Client != 0u) {
+        (void)g_UkeArb.If.UnregisterClient(g_UkeArb.If.InterfaceHeader.Context, g_UkeArb.Client, TRUE);
+    }
+    if (g_UkeArb.If.InterfaceHeader.InterfaceDereference != NULL) {
+        g_UkeArb.If.InterfaceHeader.InterfaceDereference(g_UkeArb.If.InterfaceHeader.Context);
+    }
+    if (g_UkeArb.FileObj != NULL) {
+        ObDereferenceObject(g_UkeArb.FileObj);
+    }
+    RtlZeroMemory(&g_UkeArb, sizeof(g_UkeArb));
+}
+
+static NTSTATUS UkeArbConnectLocked(ULONG MaxWaitMs)
+{
+    ULONG waited = 0u;
+    if (g_UkeArb.Connected) return STATUS_SUCCESS;
+    for (;;) {
+        PZZWSTR symList = NULL;
+        NTSTATUS st = IoGetDeviceInterfaces(&kGuidUkeDevIfSocArb, NULL, 0u, &symList);
+        if (NT_SUCCESS(st) && symList != NULL && symList[0] != L'\0') {
+            UNICODE_STRING symName;
+            PFILE_OBJECT fileObj = NULL;
+            PDEVICE_OBJECT targetDev = NULL;
+            RtlInitUnicodeString(&symName, symList);
+            st = IoGetDeviceObjectPointer(&symName, FILE_READ_DATA | FILE_WRITE_DATA, &fileObj, &targetDev);
+            ExFreePool(symList);
+            if (NT_SUCCESS(st)) {
+                A740_UKE_ARB_INTERFACE arbIf;
+                RtlZeroMemory(&arbIf, sizeof(arbIf));
+                st = UkeArbQueryInterface(targetDev, &arbIf);
+                if (NT_SUCCESS(st) && arbIf.RegisterClient != NULL && arbIf.VoteArc != NULL) {
+                    A740_UKE_ARB_CLIENT cid = 0u;
+                    st = arbIf.RegisterClient(arbIf.InterfaceHeader.Context, &kGuidUkeClientAdreno,
+                                              "Adreno732", A740_UKE_ARB_IF_VERSION, &cid);
+                    if (NT_SUCCESS(st) && cid != 0u) {
+                        g_UkeArb.FileObj = fileObj;
+                        g_UkeArb.TargetDev = targetDev;
+                        g_UkeArb.If = arbIf;
+                        g_UkeArb.Client = cid;
+                        g_UkeArb.Connected = TRUE;
+                        return STATUS_SUCCESS;
+                    }
+                    if (arbIf.InterfaceHeader.InterfaceDereference != NULL) {
+                        arbIf.InterfaceHeader.InterfaceDereference(arbIf.InterfaceHeader.Context);
+                    }
+                }
+                ObDereferenceObject(fileObj);
+                if (st != STATUS_DEVICE_NOT_READY && waited >= MaxWaitMs) return st;
+            }
+        } else {
+            if (symList != NULL) ExFreePool(symList);
+            return STATUS_OBJECT_NAME_NOT_FOUND;
+        }
+        if (waited >= MaxWaitMs) return STATUS_DEVICE_NOT_READY;
+        SleepMs(10u);
+        waited += 10u;
+    }
+}
+
+static NTSTATUS UkeArbVoteArcLocked(const char *ArcName, ULONG MinVlvl)
+{
+    NTSTATUS st = STATUS_DEVICE_NOT_READY;
+    if (!g_UkeArb.Connected || g_UkeArb.If.VoteArc == NULL) return STATUS_DEVICE_NOT_READY;
+    for (ULONG waited = 0u; waited <= 500u; waited += 10u) {
+        st = g_UkeArb.If.VoteArc(g_UkeArb.If.InterfaceHeader.Context, g_UkeArb.Client, ArcName, MinVlvl);
+        if (st != STATUS_DEVICE_NOT_READY) break;
+        SleepMs(10u);
+    }
+    return st;
+}
+#endif
 
 #define RSC_TCS_OFF 0xD00U
 static BOOLEAN WaitTcs(ULONG off, ULONG mask, ULONG want, ULONG maxMs)
@@ -1946,7 +2127,9 @@ static BOOLEAN BootPowerAndGmuLocked(PUCHAR fwBuf)
     ULONG hfiMsg[160];
 
     g_CmdDb  = MapIo(PA_CMD_DB, SZ_CMD_DB);
+#ifndef ADRENO_TARGET_UKE
     g_Rsc    = MapIo(PA_APPS_RSC_DRV2, SZ_APPS_RSC_DRV2);
+#endif
     g_Gcc    = MapIo(PA_GCC, SZ_GCC);
     g_Gpucc  = MapIo(PA_GPUCC, SZ_GPUCC);
     if (!g_CmdDb || !g_Gcc || !g_Gpucc) return FALSE;
@@ -1956,20 +2139,48 @@ static BOOLEAN BootPowerAndGmuLocked(PUCHAR fwBuf)
         return FALSE;
     }
 
+#ifdef ADRENO_TARGET_UKE
+    {
+        NTSTATUS arbSt = UkeArbConnectLocked(500u);
+        if (NT_SUCCESS(arbSt)) {
+            NTSTATUS sCx = UkeArbVoteArcLocked("cx.lvl", 0x100u);
+            NTSTATUS sMx = UkeArbVoteArcLocked("mx.lvl", 0x100u);
+            NTSTATUS sMxc = UkeArbVoteArcLocked("mxc.lvl", 0x100u);
+            if (sMxc == STATUS_OBJECT_NAME_NOT_FOUND) {
+                sMxc = UkeArbVoteArcLocked("gmxc.lvl", 0x100u);
+            }
+            NTSTATUS sGfx = UkeArbVoteArcLocked("gfx.lvl", 0x0C0u);
+            LogPrint("hw: uke-soc-arb ARC votes cx=%08x mx=%08x mxc=%08x gfx=%08x\n",
+                     sCx, sMx, sMxc, sGfx);
+            SleepMs(2u);
+        } else if (arbSt == STATUS_OBJECT_NAME_NOT_FOUND) {
+            /* Fallback only when uke-soc-arb is not installed on the system. */
+            g_Rsc = MapIo(PA_APPS_RSC_DRV2, SZ_APPS_RSC_DRV2);
+            if (g_Rsc != NULL) {
+                LogPrint("hw: uke-soc-arb absent, falling back to direct RSC drv-2\n");
+                if (CmdDbLookupArc("cx.lvl", &cx) && cx.Addr)   (void)RpmhWriteTcs0(cx.Addr, FindArcIdx(&cx, 0x100u));
+                if (CmdDbLookupArc("mx.lvl", &mx) && mx.Addr)   (void)RpmhWriteTcs0(mx.Addr, FindArcIdx(&mx, 0x100u));
+                if ((!CmdDbLookupArc("mxc.lvl", &mxc) || mxc.Addr == 0u) && !CmdDbLookupArc("gmxc.lvl", &mxc)) {
+                    RtlZeroMemory(&mxc, sizeof(mxc));
+                }
+                if (mxc.Addr != 0u) (void)RpmhWriteTcs0(mxc.Addr, FindArcIdx(&mxc, 0x100u));
+                if (CmdDbLookupArc("gfx.lvl", &gfx) && gfx.Addr)(void)RpmhWriteTcs0(gfx.Addr, FindArcIdx(&gfx, 0x0C0u));
+                SleepMs(2u);
+            }
+        } else {
+            LogPrint("hw: uke-soc-arb connect failed st=%08x (skipping unarbitrated RSC write)\n", arbSt);
+            return FALSE;
+        }
+    }
+#else
     if (g_Rsc != NULL) {
         if (CmdDbLookupArc("cx.lvl", &cx) && cx.Addr)   (void)RpmhWriteTcs0(cx.Addr, FindArcIdx(&cx, 0x100u));
         if (CmdDbLookupArc("mx.lvl", &mx) && mx.Addr)   (void)RpmhWriteTcs0(mx.Addr, FindArcIdx(&mx, 0x100u));
-#ifdef ADRENO_TARGET_UKE
-        if ((!CmdDbLookupArc("mxc.lvl", &mxc) || mxc.Addr == 0u) && !CmdDbLookupArc("gmxc.lvl", &mxc)) {
-            RtlZeroMemory(&mxc, sizeof(mxc));
-        }
-        if (mxc.Addr != 0u) (void)RpmhWriteTcs0(mxc.Addr, FindArcIdx(&mxc, 0x100u));
-#else
         if (CmdDbLookupArc("mxc.lvl", &mxc) && mxc.Addr)(void)RpmhWriteTcs0(mxc.Addr, FindArcIdx(&mxc, 0x100u));
-#endif
         if (CmdDbLookupArc("gfx.lvl", &gfx) && gfx.Addr)(void)RpmhWriteTcs0(gfx.Addr, FindArcIdx(&gfx, 0x0C0u));
         SleepMs(2u);
     }
+#endif
 
     if (!EnableBranch(g_Gcc, GCC_GPU_CFG_AHB_CBCR, TRUE, FALSE)) return FALSE;
     if ((R32(g_Gcc, GCC_APCS_GPLL_ENA_VOTE) & 1u) == 0u) {
@@ -2697,6 +2908,10 @@ static BOOLEAN ProgramA740AndStartCpLocked(PUCHAR fwBuf)
     g_Preempt.Src = A740_NO_RING;
     g_Preempt.Dst = A740_NO_RING;
     g_Preempt.RecWptr = 0u;
+    g_Preempt.EntryIb = 0u;
+    g_Preempt.EntryRemaining = 0u;
+    g_Preempt.Ring0Queued = 0;
+    RtlZeroMemory(&g_Preempt.Ring0Waits, sizeof(g_Preempt.Ring0Waits));
     InterlockedExchange64(&g_PreemptDeadlineQpc, 0);
     InterlockedExchange(&g_PreemptState, A740_PREEMPT_NONE);
     /* Exact mainline a7xx_patch_pwrup_reglist() (a6xx_gpu.c:809-879):
@@ -2959,9 +3174,9 @@ zap_done:
             StallUs(100u);
         }
         if ((KgslR32(0x0806u) & KGSL_RING_MASK) != r0Wptr) {
-            LogPrint("hw: a7xx_preempt_start timeout rptr=%x want=%x status=%x cpInt=%x prot=%x -> single-ring fallback\n",
+            LogPrint("hw: a7xx_preempt_start timeout rptr=%x want=%x status=%x cpInt=%x prot=%x\n",
                      KgslR32(0x0806u), r0Wptr, KgslR32(0x0210u), KgslR32(0x0823u), KgslR32(0x0824u));
-            g_PreemptSelfTestFailed = TRUE;
+            g_SwitchMode = A740SwitchFallback(g_SwitchMode);
             return FALSE;
         }
         g_RingWptr[0] = r0Wptr;
@@ -2970,8 +3185,8 @@ zap_done:
         g_PreemptRecVa[0]->wptr = r0Wptr;
 
         /* 20ms live hardware preemption self-test (RING[0] -> RING[2] -> RING[1] with real NOP IB1 -> RING[2]):
-         * Verifies ring-level CP_CONTEXT_SWITCH_CNTL + RING[1] protected IB1 execution on this silicon before
-         * handing GPU to Windows; falls back cleanly to single-ring if anything stalls or faults! */
+         * Verifies the selected CP_CONTEXT_SWITCH_CNTL + RING[1] protected IB1 execution on this silicon before
+         * handing GPU to Windows; retry a coarser mode after reset on a failed switch. */
         volatile ULONG *r2va = g_RingVa[2];
         ULONG r2Wptr = 0u;
         ULONGLONG vaBrFence2 = vaMemptrs + (MEMPTRS_RING(2u) + MEMPTRS_OFF_FENCE_BR) * 4ULL;
@@ -3007,7 +3222,7 @@ zap_done:
         KgslW32(REG_A7XX_CP_CONTEXT_SWITCH_PRIV_NON_SECURE_RESTORE_LO, (ULONG)rec2Iova);
         KgslW32(REG_A7XX_CP_CONTEXT_SWITCH_PRIV_NON_SECURE_RESTORE_HI, (ULONG)(rec2Iova >> 32));
         DmbSy();
-        ULONG testCntl = A7XX_CP_CTX_SW_CNTL_LEVEL_RING | A7XX_CP_CTX_SW_CNTL_STOP;
+        ULONG testCntl = A740SwitchControl(g_SwitchMode);
         KgslW32(REG_A7XX_CP_CONTEXT_SWITCH_CNTL, testCntl);
         DmbSy();
 
@@ -3026,12 +3241,12 @@ zap_done:
             StallUs(100u);
         }
         if (!swOk || KgslR32(0x0823u) != 0u || KgslR32(0x0824u) != 0u) {
-            LogPrint("hw: 4-ring HW preemption SELF-TEST(0->2) FAILED (cntl=0x%x int0=0x%x rbbm=0x%x cpInt=0x%x hwFault=0x%x prot=0x%x rptr=0x%x f2=%u) -> single-ring fallback!\n",
+            LogPrint("hw: 4-ring HW preemption SELF-TEST(0->2) FAILED (cntl=0x%x int0=0x%x rbbm=0x%x cpInt=0x%x hwFault=0x%x prot=0x%x rptr=0x%x f2=%u)\n",
                      KgslR32(REG_A7XX_CP_CONTEXT_SWITCH_CNTL), KgslR32(0x0201u), KgslR32(0x0210u),
                      KgslR32(0x0823u), KgslR32(0x0821u), KgslR32(0x0824u), KgslR32(0x0806u),
                      g_MemptrsVa[MEMPTRS_RING(2u) + MEMPTRS_OFF_FENCE_BR]);
             KgslW32(REG_A7XX_CP_CONTEXT_SWITCH_CNTL, 0u);
-            g_PreemptSelfTestFailed = TRUE;
+            g_SwitchMode = A740SwitchFallback(g_SwitchMode);
             return FALSE;
         }
         g_RingWptr[2] = r2Wptr;
@@ -3105,12 +3320,12 @@ zap_done:
             StallUs(100u);
         }
         if (!sw1Ok || KgslR32(0x0823u) != 0u || KgslR32(0x0824u) != 0u) {
-            LogPrint("hw: 4-ring HW preemption SELF-TEST(2->1+IB1) FAILED (cntl=0x%x int0=0x%x rbbm=0x%x cpInt=0x%x prot=0x%x rptr=0x%x want=0x%x f1=%u) -> single-ring fallback!\n",
+            LogPrint("hw: 4-ring HW preemption SELF-TEST(2->1+IB1) FAILED (cntl=0x%x int0=0x%x rbbm=0x%x cpInt=0x%x prot=0x%x rptr=0x%x want=0x%x f1=%u)\n",
                      KgslR32(REG_A7XX_CP_CONTEXT_SWITCH_CNTL), KgslR32(0x0201u), KgslR32(0x0210u),
                      KgslR32(0x0823u), KgslR32(0x0824u), KgslR32(0x0806u), r1Wptr,
                      g_MemptrsVa[MEMPTRS_RING(1u) + MEMPTRS_OFF_FENCE_BR]);
             KgslW32(REG_A7XX_CP_CONTEXT_SWITCH_CNTL, 0u);
-            g_PreemptSelfTestFailed = TRUE;
+            g_SwitchMode = A740SwitchFallback(g_SwitchMode);
             return FALSE;
         }
         g_RingWptr[1] = r1Wptr;
@@ -3151,10 +3366,10 @@ zap_done:
             StallUs(100u);
         }
         if (!swBackOk || KgslR32(0x0823u) != 0u) {
-            LogPrint("hw: 4-ring HW preemption SELF-TEST(1->2) FAILED (cntl=0x%x cpInt=0x%x rptr=0x%x) -> single-ring fallback!\n",
+            LogPrint("hw: 4-ring HW preemption SELF-TEST(1->2) FAILED (cntl=0x%x cpInt=0x%x rptr=0x%x)\n",
                      KgslR32(REG_A7XX_CP_CONTEXT_SWITCH_CNTL), KgslR32(0x0823u), KgslR32(0x0806u));
             KgslW32(REG_A7XX_CP_CONTEXT_SWITCH_CNTL, 0u);
-            g_PreemptSelfTestFailed = TRUE;
+            g_SwitchMode = A740SwitchFallback(g_SwitchMode);
             return FALSE;
         }
         g_RingWptr[2] = r2Wptr;
@@ -3198,10 +3413,10 @@ zap_done:
             StallUs(100u);
         }
         if (!sw0Ok || KgslR32(0x0823u) != 0u) {
-            LogPrint("hw: 4-ring HW preemption SELF-TEST(2->0) FAILED (cntl=0x%x cpInt=0x%x rptr=0x%x) -> single-ring fallback!\n",
+            LogPrint("hw: 4-ring HW preemption SELF-TEST(2->0) FAILED (cntl=0x%x cpInt=0x%x rptr=0x%x)\n",
                      KgslR32(REG_A7XX_CP_CONTEXT_SWITCH_CNTL), KgslR32(0x0823u), KgslR32(0x0806u));
             KgslW32(REG_A7XX_CP_CONTEXT_SWITCH_CNTL, 0u);
-            g_PreemptSelfTestFailed = TRUE;
+            g_SwitchMode = A740SwitchFallback(g_SwitchMode);
             return FALSE;
         }
         g_RingWptr[0] = r0Wptr;
@@ -3213,12 +3428,12 @@ zap_done:
             !Cb0TlbInvalidateAsid(A740_ASID_PREEMPT_TEST)) {
             LogPrint("hw: preemption TTBR0 verification failed (test=%u restore=%u)\n",
                      testReadback == testTtbr0 ? 1u : 0u, restored == initDefTtbr0 ? 1u : 0u);
-            g_PreemptSelfTestFailed = TRUE;
+            g_SwitchMode = A740SwitchFallback(g_SwitchMode);
             return FALSE;
         }
-        LogPrint("hw: 4-ring HW preemption SELF-TEST PASSED (0->2->1+IB1->2->0 in %uus, cntl=0x%x, int0=0x%x, r0=%u r1=%u r2=%u smmuSwAsid=%u)\n",
+        LogPrint("hw: 4-ring HW preemption SELF-TEST PASSED (0->2->1+IB1->2->0 in %uus, cntl=0x%x, int0=0x%x, r0=%u r1=%u r2=%u smmuSwAsid=%u request=0x%x)\n",
                  waitUs, KgslR32(REG_A7XX_CP_CONTEXT_SWITCH_CNTL), KgslR32(0x0201u),
-                 r0Wptr, r1Wptr, r2Wptr, (ULONG)(testReadback >> 48));
+                 r0Wptr, r1Wptr, r2Wptr, (ULONG)(testReadback >> 48), testCntl);
         baseFence = 4u;
     } else {
         /* Single-ring mode: disable ringbuffer protected mode ONCE at boot (mainline a7xx_preempt_start
@@ -3352,6 +3567,7 @@ static VOID HwQuiesceRuntimeLocked(A740_IRQ_SHUTDOWN *Snapshot)
             LogPrint("hw: RBBM synchronized close st=0x%08x (drained mask writers)\n", status);
         }
     }
+    EngInterruptTelemetry();
     HwWaitRuntimeUsersLocked();
     g_KeepaliveRef = 0;
 }
@@ -3399,6 +3615,7 @@ static BOOLEAN           g_HwMemRundownArmed = FALSE;
 
 static __inline BOOLEAN HwAcquireMemRef(VOID)
 {
+    NT_ASSERT(KeGetCurrentIrql() <= DISPATCH_LEVEL);
     return (g_HwMemRundownInit && ExAcquireRundownProtection(&g_HwMemRundown)) ? TRUE : FALSE;
 }
 
@@ -3534,6 +3751,9 @@ static VOID HwStopLockedEx(BOOLEAN PreserveUserAs)
     UnmapIo(&g_Rscc, SZ_RSCC);     UnmapIo(&g_CxMisc, SZ_CX_MISC);
     UnmapIo(&g_Gpucc, SZ_GPUCC);   UnmapIo(&g_Gcc, SZ_GCC);
     UnmapIo(&g_Rsc, SZ_APPS_RSC_DRV2); UnmapIo(&g_CmdDb, SZ_CMD_DB);
+#ifdef ADRENO_TARGET_UKE
+    UkeArbDisconnectLocked();
+#endif
     UnmapIo(&g_Tsens2, SZ_TSENS2);     UnmapIo(&g_Gicd, SZ_GICD);
     UnmapIo(&g_Llcc0, A740_SZ_LLCC_MMIO);
     g_LlccBanks[0] = NULL;
@@ -3673,7 +3893,7 @@ static BOOLEAN HwOpenRuntimeIrqsSyncCb(PVOID Context);
 static ULONG g_GicGpuSavedPrio = 0x50u;
 #endif
 
-static BOOLEAN HwStartLocked(VOID)
+static BOOLEAN HwStartAttemptLocked(VOID)
 {
     PUCHAR fwBuf = NULL;
     ULONG sqeLen = 0, sqePayload;
@@ -3681,6 +3901,7 @@ static BOOLEAN HwStartLocked(VOID)
     ULONGLONG ecatsPa = 0ULL;
 
     if (g_HwReady) return TRUE;
+    const BOOLEAN retained = g_DefaultAs != NULL;
     g_CpHalted = FALSE;
     g_Cb0SafeFree = TRUE;
     fwBuf = (PUCHAR)ExAllocatePool2(POOL_FLAG_NON_PAGED, 131072u, A740_POOL_TAG);
@@ -3735,7 +3956,7 @@ static BOOLEAN HwStartLocked(VOID)
     g_PwrupVa     = g_SysPoolVa + (33u * PAGE_SIZE) / 4u;
     g_PostambleVa = g_SysPoolVa + (35u * PAGE_SIZE) / 4u;
 
-    /* Allocate 4 real hardware preemption records (non-contiguous MDLs: 4192 KiB A740 / 2196 KiB A732) */
+    /* The firmware saves per-ring state, including GMEM, in these MDLs. */
     BOOLEAN preemptAllocOk = TRUE;
     for (ULONG r = 0; r < A740_NR_RINGS; r++) {
         PHYSICAL_ADDRESS lo = { 0 }, hi, skip = { 0 };
@@ -3778,7 +3999,7 @@ static BOOLEAN HwStartLocked(VOID)
 
     /* Hardware-verify TTBR1 translation via QTB ECATS; gracefully fall back to legacy TTBR0 if needed */
     if (QtbEcatsVerifyLocked(A740_TTBR1_BASE + A740_OFF_SQE, g_SqePoolPa, &ecatsPa)) {
-        g_ActiveRings = (preemptAllocOk && !g_PreemptSelfTestFailed) ? A740_NR_RINGS : 1u;
+        g_ActiveRings = (preemptAllocOk && g_SwitchMode != A740_SWITCH_SINGLE) ? A740_NR_RINGS : 1u;
         LogPrint("hw: QTB ECATS TTBR1 SPLIT MATCH PA=%llx (TCR=0x%08x, per-process TTBR0 active, hw_rings=%u)\n",
                  g_SqePoolPa, A740_SMMU_TCR_SPLIT_39B, g_ActiveRings);
     } else {
@@ -3821,18 +4042,12 @@ static BOOLEAN HwStartLocked(VOID)
     }
     DmbSy();
 
-    {
-        BOOLEAN wasPreemptDisabled = g_PreemptSelfTestFailed;
-        if (!ProgramA740AndStartCpLocked(fwBuf)) {
-            if (!wasPreemptDisabled && g_PreemptSelfTestFailed) {
-                /* Preemption self-test failed: cleanly reset GMU+CP preserving user AS and retry in single-ring mode */
-                HwStopLockedEx(TRUE);
-                ExFreePoolWithTag(fwBuf, A740_POOL_TAG);
-                return HwStartLocked();
-            }
-            goto fail;
-        }
-    }
+    if (!ProgramA740AndStartCpLocked(fwBuf)) goto fail;
+
+    /* The old rings are quiesced. Reset the software stamps before
+     * publishing readiness. A submit completing on the new rings must
+     * never have its producer or scanout fence cleared by this reset. */
+    if (retained) MsmResetSubmissionState();
 
     KeWaitForSingleObject(&g_DcvsLock, Executive, KernelMode, FALSE, NULL);
     if (!g_HwMemRundownInit) {
@@ -3869,9 +4084,23 @@ static BOOLEAN HwStartLocked(VOID)
     }
 
 fail:
-    if (!ok) HwStopLocked();
+    if (!ok) HwStopLockedEx(retained);
     ExFreePoolWithTag(fwBuf, A740_POOL_TAG);
     return ok;
+}
+
+static BOOLEAN HwStartLocked(VOID)
+{
+    /* A failed CP switch test downgrades exactly once per attempt. Never
+     * retry other failures or restart with a live translation context. */
+    for (;;) {
+        A740_SWITCH_MODE attempted = g_SwitchMode;
+        if (HwStartAttemptLocked()) return TRUE;
+        if (attempted == g_SwitchMode || !g_Cb0SafeFree) return FALSE;
+        NT_ASSERT(g_SwitchMode == A740SwitchFallback(attempted));
+        LogPrint("hw: preemption self-test fallback 0x%x -> 0x%x after reset\n",
+                 A740SwitchControl(attempted), A740SwitchControl(g_SwitchMode));
+    }
 }
 
 static DXGKRNL_INTERFACE g_DxgkSync;
@@ -3924,6 +4153,7 @@ static VOID HwDcvsWake(VOID)
 VOID HwBeginStop(VOID)
 {
     InterlockedExchange(&g_HwStopping, 1);
+    EngInterruptTelemetry();
     HwDcvsWake();
     KeWaitForSingleObject(&g_HwLock, Executive, KernelMode, FALSE, NULL);
     KeReleaseMutex(&g_HwLock, FALSE);
@@ -4011,10 +4241,10 @@ typedef struct _A740_PID_BUSY {
     LONG     PendingBusyUs;
     LONGLONG FirstSubmitQpc;
     LONGLONG LastSubmitQpc;
-    LONGLONG LastDrainQpc;
     ULONG    LastFence;
 } A740_PID_BUSY;
 
+#define A740_PID_BUSY_SLOTS 32u
 #define A740_FENCE_ACCT_SLOTS 128u
 
 static KSPIN_LOCK       g_BusyAcctLock;
@@ -4080,7 +4310,7 @@ VOID HwInit(VOID)
     g_BusyAcctInit = TRUE;
 }
 
-/* Read-only GIC distributor diagnostics. */
+/* Non-destructive GIC distributor samples. */
 static VOID HwReadGicSpiState(ULONG IntId, PULONG En, PULONG Pend, PULONG Act)
 {
     ULONG reg, bit;
@@ -4113,6 +4343,87 @@ static VOID HwReadGicSpiDetail(ULONG IntId, PULONG Ctlr, PULONG Grp, PULONG Prio
         *Router = ((ULONGLONG)hi << 32) | (ULONGLONG)lo;
     }
 }
+
+#ifdef ADRENO_TARGET_UKE
+/* SM7675 routes KGSL and MDSS as two exclusive level interrupts. Only
+ * release a latched pending bit with the peripheral masked. Windows owns
+ * the enable, active state, group, priority, trigger mode and affinity. */
+#define UKE_GICD_ICPENDR 0x0280u
+#define UKE_GICD_CTLR_RWP (1u << 31)
+
+static BOOLEAN HwStalledSpi(const A740_IRQ_SAMPLE *Sample)
+{
+    return Sample->Enabled && Sample->Pending && !Sample->Active &&
+           Sample->Group == 1u && Sample->Config == 0u &&
+           !(Sample->Ctlr & UKE_GICD_CTLR_RWP);
+}
+
+static VOID HwSampleSpi(ULONG IntId, A740_IRQ_SAMPLE *Sample)
+{
+    HwReadGicSpiState(IntId, &Sample->Enabled, &Sample->Pending, &Sample->Active);
+    HwReadGicSpiDetail(IntId, &Sample->Ctlr, &Sample->Group, &Sample->Priority,
+                       &Sample->Config, &Sample->Router);
+}
+
+/* The owner has confirmed a lost IRQ, masked the source and flushed the
+ * mask write. Re-sample after the mask, since an ISR or deassertion may
+ * already have retired it. A level still asserted must remain pending. */
+static NTSTATUS HwClearMaskedSpi(ULONG IntId)
+{
+    NT_ASSERT(IntId == A740_GIC_INTID_GPU || IntId == A740_GIC_INTID_MDSS);
+    A740_IRQ_SAMPLE s;
+    DsbSy();
+    HwSampleSpi(IntId, &s);
+    if (!HwStalledSpi(&s)) return STATUS_NOT_FOUND;
+    W32(g_Gicd, UKE_GICD_ICPENDR + (IntId >> 5) * 4u, 1u << (IntId & 31u));
+    DsbSy();
+    HwReadGicSpiState(IntId, &s.Enabled, &s.Pending, &s.Active);
+    return s.Enabled && !s.Pending && !s.Active ? STATUS_SUCCESS : STATUS_DEVICE_BUSY;
+}
+
+BOOLEAN HwDpuIrqPending(VOID)
+{
+    A740_IRQ_SAMPLE s;
+    if (!HwEnterRuntime()) return FALSE;
+    HwSampleSpi(A740_GIC_INTID_MDSS, &s);
+    HwLeaveRuntime();
+    return HwStalledSpi(&s);
+}
+
+NTSTATUS HwClearStaleDpuPending(VOID)
+{
+    if (!HwEnterRuntime()) return STATUS_DEVICE_NOT_READY;
+    NTSTATUS st = HwClearMaskedSpi(A740_GIC_INTID_MDSS);
+    HwLeaveRuntime();
+    return st;
+}
+
+ULONG HwActiveLines(VOID)
+{
+    ULONG gpu, mdss;
+    if (!HwEnterRuntime()) return A740_IRQ_UNKNOWN;
+    HwReadGicSpiState(A740_GIC_INTID_MDSS, NULL, NULL, &mdss);
+    HwReadGicSpiState(A740_GIC_INTID_GPU, NULL, NULL, &gpu);
+    HwLeaveRuntime();
+    return (gpu ? A740_IRQ_KGSL : 0u) | (mdss ? A740_IRQ_DPU : 0u);
+}
+
+/* Sample only on producer transitions, after releasing the display locks. */
+VOID HwLogDpuIrqState(VOID)
+{
+    A740_IRQ_SAMPLE sample;
+    if (!HwEnterRuntime()) return;
+    if (g_Gicd == NULL) {
+        HwLeaveRuntime();
+        return;
+    }
+    HwSampleSpi(A740_GIC_INTID_MDSS, &sample);
+    HwLeaveRuntime();
+    LogPrint("disp: MDSS GIC en=%u pend=%u active=%u group=%u prio=0x%x cfg=%u router=0x%llx\n",
+             sample.Enabled, sample.Pending, sample.Active, sample.Group, sample.Priority,
+             sample.Config, sample.Router);
+}
+#endif
 
 static VOID HwSampleIrqDirql(A740_IRQ_SAMPLE *Sample)
 {
@@ -4326,10 +4637,13 @@ static VOID HwSetRingEntryDirql(ULONG Ring, ULONG Rptr)
 {
     g_RingEntryRptr = Rptr & KGSL_RING_MASK;
     g_RingEntryDone = g_MemptrsVa[MEMPTRS_RING(Ring) + MEMPTRS_OFF_FENCE_BR];
+    g_Preempt.EntryIb = g_MemptrsVa[MEMPTRS_RING(Ring) + MEMPTRS_OFF_ACTIVE_IB];
+    g_Preempt.EntryRemaining = g_Preempt.EntryIb ? KgslR32(A740_CP_IB1_REM_SIZE) : 0u;
     /* SYNC|BR (2) + optional SMMU update (33) + pseudo/amble (17)
      * plus one dword to ensure SQE moved past the complete prologue. */
     g_RingEntryDwords = g_RingVa[Ring][(Rptr + 2u) & KGSL_RING_MASK] ==
-                        Pm4Type7(A740_CP_SET_PSEUDO_REG, 12u) ? 20u : 54u;
+                        Pm4Type7(A740_CP_SET_PSEUDO_REG, 12u) ?
+                        A740_PREEMPT_MIN_DW_PLAIN : A740_PREEMPT_MIN_DW_SMMU;
 }
 
 static BOOLEAN HwSafeYieldBoundaryDirql(ULONG Ring, BOOLEAN WaitBriefly)
@@ -4355,7 +4669,8 @@ static ULONG HwPickNextRingDirql(VOID)
         ULONG rptr = (r == g_CurRing)
                      ? (KgslR32(A740_CP_RB_RPTR) & KGSL_RING_MASK)
                      : (g_MemptrsVa[MEMPTRS_RING(r) + MEMPTRS_OFF_RPTR] & KGSL_RING_MASK);
-        BOOLEAN empty = (g_RingWptr[r] == rptr);
+        BOOLEAN empty = (g_RingWptr[r] == rptr &&
+                         !g_MemptrsVa[MEMPTRS_RING(r) + MEMPTRS_OFF_ACTIVE_IB]);
         if (!empty && r == g_CurRing) {
             ULONG done = g_MemptrsVa[MEMPTRS_RING(r) + MEMPTRS_OFF_FENCE_BR];
             empty = ((LONG)(done - g_RingSubmittedFence[r]) >= 0);
@@ -4396,6 +4711,10 @@ static BOOLEAN HwCheckPreemptDirql(ULONG Generation, A740_TRACE_SOURCE Source)
     }
 
     if (result == A740_SWITCH_COMPLETE) {
+        if (dst == 0u && g_Preempt.Ring0Queued)
+            A740RingWaitEnd(&g_Preempt.Ring0Waits, &g_Preempt.Ring0Queued,
+                            KeQueryPerformanceCounter(NULL).QuadPart, g_QpcFrequency,
+                            g_MemptrsVa[MEMPTRS_RING(g_Preempt.Src) + MEMPTRS_OFF_ACTIVE_IB]);
         HwSetRingEntryDirql(dst, g_PreemptRecVa[dst]->rptr);
         g_CurRing = dst;
         InterlockedExchange64(&g_PreemptDeadlineQpc, 0);
@@ -4455,7 +4774,7 @@ static BOOLEAN HwClearSourceStopDirql(ULONG Src)
 static BOOLEAN HwSetStopAgainDirql(ULONG Src)
 {
     if (!A740CanRearmStop(A740ReadRingSample(HwReadKgslReg, NULL), g_RingIova[Src])) return FALSE;
-    if (HwFencedWriteDirql(A740_SWITCH_CNTL, A7XX_CP_CTX_SW_CNTL_LEVEL_RING | A740_SWITCH_STOP, 2u)) {
+    if (HwFencedWriteDirql(A740_SWITCH_CNTL, A740SwitchControl(g_SwitchMode), 2u)) {
         return TRUE;
     }
     HwFaultPreemptDirql();
@@ -4605,10 +4924,17 @@ static VOID HwPreemptTriggerDirql(VOID)
     ULONG rp = KgslR32(A740_CP_RB_RPTR);
     ULONG wp = KgslR32(A740_CP_RB_WPTR);
     ULONG done = g_MemptrsVa[MEMPTRS_RING(g_CurRing) + MEMPTRS_OFF_FENCE_BR];
-    if ((g_RingEntryDwords != 0u && rp == wp && wp != g_RingWptr[g_CurRing] &&
-         rp == g_RingEntryRptr && done == g_RingEntryDone) ||
-        !A740PreemptCanSwitchCurRing(g_RingEntryDwords != 0u, g_RingEntryRptr, g_RingEntryDone,
-                                   rp, wp, done, g_RingEntryDwords, KGSL_RING_MASK)) {
+    BOOLEAN unpublished = g_RingEntryDwords != 0u && rp == wp && wp != g_RingWptr[g_CurRing] &&
+                          rp == g_RingEntryRptr && done == g_RingEntryDone;
+    int progressed = A740PreemptCanSwitchCurRing(g_RingEntryDwords != 0u, g_RingEntryRptr,
+                                                g_RingEntryDone, rp, wp, done,
+                                                g_RingEntryDwords, KGSL_RING_MASK);
+    if (!progressed && g_Preempt.EntryIb && rp == g_RingEntryRptr) {
+        ULONG live = g_MemptrsVa[MEMPTRS_RING(g_CurRing) + MEMPTRS_OFF_ACTIVE_IB];
+        progressed = A740ResumedIbAdvanced(g_Preempt.EntryIb, g_Preempt.EntryRemaining,
+                                           live, KgslR32(A740_CP_IB1_REM_SIZE));
+    }
+    if (unpublished || !progressed) {
         HwRepairCurWptrDirql();
         HwArmFenceIrqDirql();
         return;
@@ -4663,7 +4989,7 @@ static VOID HwPreemptTriggerDirql(VOID)
         return;
     }
     /* A trigger is an edge. Verify a single write even if the transaction finishes before readback. */
-    KgslW32(REG_A7XX_CP_CONTEXT_SWITCH_CNTL, A7XX_CP_CTX_SW_CNTL_LEVEL_RING | A7XX_CP_CTX_SW_CNTL_STOP);
+    KgslW32(REG_A7XX_CP_CONTEXT_SWITCH_CNTL, A740SwitchControl(g_SwitchMode));
     DsbSy();
     (void)HwCheckPreemptDirql(gen, A740_TRACE_READBACK);
 }
@@ -4696,7 +5022,7 @@ static BOOLEAN HwAnyOtherRingPendingDirql(VOID)
             continue;
         }
         ULONG rptr = memptrs[MEMPTRS_RING(r) + MEMPTRS_OFF_RPTR] & KGSL_RING_MASK;
-        if (g_RingWptr[r] != rptr) {
+        if (g_RingWptr[r] != rptr || memptrs[MEMPTRS_RING(r) + MEMPTRS_OFF_ACTIVE_IB]) {
             return TRUE;
         }
     }
@@ -4844,6 +5170,7 @@ static BOOLEAN HwIsFenceDoneOnline(ULONG Fence)
     const volatile ULONG *memptrs = g_MemptrsVa;
     ULONG count = min(g_ActiveRings, A740_NR_RINGS);
     if (memptrs == NULL) return FALSE;
+    DmbSy();
     if (count <= 1u) return (LONG)(memptrs[MEMPTRS_RING(0u) + MEMPTRS_OFF_FENCE_BR] - Fence) >= 0;
 
     ULONGLONG tag = (ULONGLONG)InterlockedCompareExchange64(&g_FenceRingTab[Fence & A740_FENCE_RING_MASK], 0, 0);
@@ -4880,30 +5207,43 @@ static ULONG HwCompletedFenceWithMemptrs(volatile ULONG *memptrs, ULONG activeRi
 
 static BOOLEAN HwIsFenceDone(ULONG Fence)
 {
-    BOOLEAN done = FALSE;
     if (Fence == 0u) return TRUE;
-    if (!g_HwReady || !HwAcquireMemRef()) return FALSE;
-    volatile ULONG *memptrs = g_MemptrsVa;
-    ULONG activeRings = g_ActiveRings;
-    if (activeRings > A740_NR_RINGS) activeRings = A740_NR_RINGS;
-    if (g_HwReady && memptrs != NULL) {
-        DmbSy();
-        if (activeRings <= 1u) {
-            done = ((LONG)(memptrs[MEMPTRS_RING(0u) + MEMPTRS_OFF_FENCE_BR] - Fence) >= 0);
-        } else {
-            /* Check exact owning ring only when tagged entry matches Fence (prevents 1024-wrap aliasing!) */
-            ULONGLONG tag = (ULONGLONG)InterlockedCompareExchange64(&g_FenceRingTab[Fence & A740_FENCE_RING_MASK], 0, 0);
-            ULONG r = A740FenceTaggedRing(tag, Fence, activeRings);
-            DmbSy();
-            if (r != A740_NO_RING && r < activeRings) {
-                done = ((LONG)(memptrs[MEMPTRS_RING(r) + MEMPTRS_OFF_FENCE_BR] - Fence) >= 0);
-            } else {
-                done = ((LONG)(HwCompletedFenceWithMemptrs(memptrs, activeRings) - Fence) >= 0);
-            }
-        }
-    }
-    HwReleaseMemRef();
+
+    /* A WDDM MMIO flip may run at DIRQL, where kernel rundown
+     * protection is unavailable. The ISR gate also drains before ring teardown.
+     * Both paths must use exactly the same tagged-ring completion test. */
+    BOOLEAN deviceIrql = KeGetCurrentIrql() > DISPATCH_LEVEL;
+    if (deviceIrql ? !HwEnterRuntime() : !HwAcquireMemRef()) return FALSE;
+    BOOLEAN done = g_HwReady && HwIsFenceDoneOnline(Fence);
+    if (deviceIrql) HwLeaveRuntime();
+    else HwReleaseMemRef();
     return done;
+}
+
+/* Publish before arming the one-shot interrupt. Both kinds of waiters
+ * recheck the fence after arming to cover an already-retired packet. */
+static BOOLEAN HwRegisterFenceWaiter(A740_FENCE_WAITER *Waiter, ULONG Fence)
+{
+    KLOCK_QUEUE_HANDLE lq;
+    KeInitializeEvent(&Waiter->Event, NotificationEvent, FALSE);
+    Waiter->TargetFence = Fence;
+    KeAcquireInStackQueuedSpinLock(&g_FenceWaiterLock, &lq);
+    BOOLEAN pending = !HwIsFenceDone(Fence);
+    if (pending) {
+        InsertTailList(&g_FenceWaiterList, &Waiter->Link);
+        InterlockedIncrement(&g_FenceWaiters);
+    }
+    KeReleaseInStackQueuedSpinLock(&lq);
+    return pending;
+}
+
+static VOID HwUnregisterFenceWaiter(A740_FENCE_WAITER *Waiter)
+{
+    KLOCK_QUEUE_HANDLE lq;
+    KeAcquireInStackQueuedSpinLock(&g_FenceWaiterLock, &lq);
+    RemoveEntryList(&Waiter->Link);
+    InterlockedDecrement(&g_FenceWaiters);
+    KeReleaseInStackQueuedSpinLock(&lq);
 }
 
 static VOID HwWakeFenceWaiters(BOOLEAN WakeAll)
@@ -4990,7 +5330,7 @@ static BOOLEAN HwTryReadGpuBusyCycles(PULONGLONG Value)
     if (g_HwReady && HwAcquireMemRef()) {
         volatile UCHAR *gmu = g_Gmu;
         if (g_HwReady && gmu != NULL && InterlockedCompareExchange(&g_CurrentFState, 0, 0) == 0) {
-            valid = HwReadCounter64(gmu, (0x1F844u - 0x1A800u) * 4u, Value);
+            valid = HwReadCounter64(gmu, GMU_GPU_BUSY_XO_LO, Value);
         }
         HwReleaseMemRef();
     }
@@ -5019,8 +5359,7 @@ static A740_PID_BUSY *HwFindOrAllocPidSlotLocked(ULONG Pid, LONGLONG NowQpc)
         if (g_PidBusy[i].Pid == 0u && freeSlot == NULL) {
             freeSlot = &g_PidBusy[i];
         }
-        LONGLONG ts = (g_PidBusy[i].LastSubmitQpc > g_PidBusy[i].LastDrainQpc)
-            ? g_PidBusy[i].LastSubmitQpc : g_PidBusy[i].LastDrainQpc;
+        LONGLONG ts = g_PidBusy[i].LastSubmitQpc;
         if (ts < lruTs) {
             lruTs = ts;
             lruSlot = &g_PidBusy[i];
@@ -5039,27 +5378,32 @@ static VOID HwAddPidBusyLocked(ULONG Pid, LONG AddUs, LONGLONG NowQpc)
     if (Pid == 0u || AddUs <= 0) return;
     A740_PID_BUSY *s = HwFindOrAllocPidSlotLocked(Pid, NowQpc);
     if (s == NULL) return;
-    s->PendingBusyUs = (LONG)A740BusyAccumulateDebt((ULONG)s->PendingBusyUs, (ULONG)AddUs);
+    s->PendingBusyUs = A740BusyAccumulateDebt(s->PendingBusyUs, AddUs);
+}
+
+static VOID HwResetBusyLocked(ULONG Epoch)
+{
+    RtlZeroMemory(g_PidBusy, sizeof(g_PidBusy));
+    RtlZeroMemory(g_FenceAcct, sizeof(g_FenceAcct));
+    g_FenceAcctIdx = 0u;
+    g_AcctLastSubmitPid = 0u;
+    g_AcctSampleValid = FALSE;
+    g_AcctEpoch = Epoch;
 }
 
 /* Attribute global GMU busy deltas using the current hardware fence mix. */
 static BOOLEAN HwAccountBusyCyclesLocked(LONGLONG NowQpc, LONGLONG Freq)
 {
-    if (!HwEnterRuntime()) return FALSE;
+    if (HwIsAdapterInD3() || g_HwStopping || !HwEnterRuntime()) return FALSE;
     ULONG epoch = g_HwEpoch;
     ULONGLONG curBusy;
-    if (!HwReadCounter64(g_Gmu, (0x1F844u - 0x1A800u) * 4u, &curBusy)) {
+    if (!HwReadCounter64(g_Gmu, GMU_GPU_BUSY_XO_LO, &curBusy)) {
         g_AcctSampleValid = FALSE;
         HwLeaveRuntime();
         return FALSE;
     }
     if (g_AcctEpoch != epoch || (g_AcctSampleValid && curBusy < g_AcctLastBusy)) {
-        RtlZeroMemory(g_PidBusy, sizeof(g_PidBusy));
-        RtlZeroMemory(g_FenceAcct, sizeof(g_FenceAcct));
-        g_FenceAcctIdx = 0u;
-        g_AcctLastSubmitPid = 0u;
-        g_AcctSampleValid = FALSE;
-        g_AcctEpoch = epoch;
+        HwResetBusyLocked(epoch);
     }
     ULONGLONG dUs = 0;
     if (g_AcctSampleValid && Freq > 0 && NowQpc > g_AcctLastQpc) {
@@ -5148,8 +5492,8 @@ VOID HwAccountBusyCycles(VOID)
     KIRQL irql;
     LARGE_INTEGER freq = { 0 }, now;
     if (!g_BusyAcctInit || !g_HwReady) return;
-    now = KeQueryPerformanceCounter(&freq);
     KeAcquireSpinLock(&g_BusyAcctLock, &irql);
+    now = KeQueryPerformanceCounter(&freq);
     HwAccountBusyCyclesLocked(now.QuadPart, freq.QuadPart);
     KeReleaseSpinLock(&g_BusyAcctLock, irql);
 }
@@ -5159,8 +5503,8 @@ static VOID HwRecordFenceSubmit(ULONG Fence, ULONG Pid, ULONG TotalDwords)
     KIRQL irql;
     LARGE_INTEGER freq = { 0 }, now;
     if (!g_BusyAcctInit || Pid == 0u || Fence == 0u) return;
-    now = KeQueryPerformanceCounter(&freq);
     KeAcquireSpinLock(&g_BusyAcctLock, &irql);
+    now = KeQueryPerformanceCounter(&freq);
     if (!HwAccountBusyCyclesLocked(now.QuadPart, freq.QuadPart)) {
         KeReleaseSpinLock(&g_BusyAcctLock, irql);
         return;
@@ -5179,103 +5523,92 @@ static VOID HwRecordFenceSubmit(ULONG Fence, ULONG Pid, ULONG TotalDwords)
     KeReleaseSpinLock(&g_BusyAcctLock, irql);
 }
 
-ULONG HwLastSubmittedFenceForPid(ULONG Pid)
+/* Capture at Render, before the WDDM queue can fall behind the escape
+ * stream. Never chase later submissions or trust a user-supplied PID. */
+A740_TELEMETRY HwCaptureTelemetry(ULONG Pid)
 {
     KIRQL irql;
-    ULONG fence = 0u;
-    if (!g_BusyAcctInit || Pid == 0u) return 0u;
+    A740_TELEMETRY sample = { 0 };
     KeAcquireSpinLock(&g_BusyAcctLock, &irql);
-    if (g_AcctEpoch == g_HwEpoch) {
+    if (g_AcctEpoch == g_HwEpoch && !HwIsAdapterInD3() && g_HwReady) {
         for (ULONG i = 0u; i < A740_PID_BUSY_SLOTS; i++) {
-            if (g_PidBusy[i].Pid == Pid) {
-                fence = g_PidBusy[i].LastFence;
+            const A740_PID_BUSY *s = &g_PidBusy[i];
+            if (s->Pid == Pid && s->LastFence != 0u) {
+                sample.Pid = Pid;
+                sample.Fence = s->LastFence;
+                sample.FirstSubmitQpc = s->FirstSubmitQpc;
                 break;
             }
         }
     }
     KeReleaseSpinLock(&g_BusyAcctLock, irql);
-    return fence;
+    return sample;
 }
 
-ULONG HwTakePidBusyUs(ULONG Pid, BOOLEAN SweepOrphans, ULONG MaxUs)
+/* A counter restart, D3 or LRU eviction invalidates outstanding claims.
+ * Stale completions must never recreate a slot or charge a different PID. */
+static A740_PID_BUSY *HwTelemetrySlotLocked(A740_TELEMETRY Sample)
 {
-    KIRQL irql;
-    LARGE_INTEGER freq = { 0 }, now;
-    ULONG take = 0u;
-    if (!g_BusyAcctInit || !g_HwReady || MaxUs == 0u) return 0u;
-    now = KeQueryPerformanceCounter(&freq);
-    KeAcquireSpinLock(&g_BusyAcctLock, &irql);
-    (void)HwAccountBusyCyclesLocked(now.QuadPart, freq.QuadPart);
-    if (Pid != 0u) {
-        A740_PID_BUSY *s = HwFindOrAllocPidSlotLocked(Pid, now.QuadPart);
-        if (s != NULL) {
-            s->LastDrainQpc = now.QuadPart;
-            if (s->PendingBusyUs > 0) {
-                ULONG avail = (ULONG)s->PendingBusyUs;
-                take = (avail > MaxUs) ? MaxUs : avail;
-                s->PendingBusyUs -= (LONG)take;
-            }
-        }
+    if (g_AcctEpoch != g_HwEpoch || !g_HwReady || g_HwStopping ||
+        g_HwWedged || HwIsAdapterInD3()) return NULL;
+    for (ULONG i = 0u; i < A740_PID_BUSY_SLOTS; i++) {
+        A740_PID_BUSY *s = &g_PidBusy[i];
+        if (s->Pid == Sample.Pid && s->FirstSubmitQpc == Sample.FirstSubmitQpc)
+            return s;
     }
-    /* Sweep orphan busy cycles from non-D3D11 processes (native Vulkan / OpenGL / D3D12)
-     * that do not emit their own Node 0 telemetry pings so Task Manager's 3D graph still
-     * reflects full hardware GPU utilization. */
-    if (take < MaxUs && freq.QuadPart > 0) {
-        LONGLONG staleD3dTicks = (freq.QuadPart * 800LL) / 1000LL;
-        LONGLONG orphanAgeTicks = (Pid == 0u)
-            ? 0LL
-            : (SweepOrphans ? ((freq.QuadPart * 100LL) / 1000LL) : ((freq.QuadPart * 250LL) / 1000LL));
-        for (ULONG i = 0u; i < A740_PID_BUSY_SLOTS && take < MaxUs; i++) {
-            A740_PID_BUSY *o = &g_PidBusy[i];
-            if (o->Pid == 0u || o->Pid == Pid || o->PendingBusyUs <= 0) continue;
-            BOOLEAN isOrphan = FALSE;
-            if (Pid == 0u) {
-                isOrphan = TRUE;
-            } else if (o->LastDrainQpc == 0LL) {
-                isOrphan = (BOOLEAN)((now.QuadPart - o->FirstSubmitQpc) >= orphanAgeTicks);
-            } else if ((now.QuadPart - o->LastDrainQpc) >= staleD3dTicks) {
-                isOrphan = TRUE;
-            }
-            if (isOrphan) {
-                ULONG need = MaxUs - take;
-                ULONG avail = (ULONG)o->PendingBusyUs;
-                ULONG grab = (avail > need) ? need : avail;
-                o->PendingBusyUs -= (LONG)grab;
-                take += grab;
-            }
+    return NULL;
+}
+
+/* The escape has already submitted the work. Follow its fence on the
+ * existing IRQ waiter list, without spinning, recovering or blocking a
+ * display, paging, power or preemption request behind a long shader. */
+ULONG HwClaimTelemetryUs(A740_TELEMETRY Sample, PKEVENT Interrupt)
+{
+    A740_FENCE_WAITER waiter;
+    KIRQL irql;
+    ULONG take = 0u;
+    NT_ASSERT(KeGetCurrentIrql() == PASSIVE_LEVEL && Sample.Pid && Sample.Fence);
+    KeAcquireSpinLock(&g_BusyAcctLock, &irql);
+    BOOLEAN valid = HwTelemetrySlotLocked(Sample) != NULL;
+    KeReleaseSpinLock(&g_BusyAcctLock, irql);
+    if (!valid) return 0u;
+
+    if (!KeReadStateEvent(Interrupt) && HwRegisterFenceWaiter(&waiter, Sample.Fence)) {
+        if (!KeReadStateEvent(Interrupt) && NT_SUCCESS(HwArmFenceIrq(TRUE)) &&
+            !HwIsFenceDone(Sample.Fence)) {
+            PVOID objects[] = { Interrupt, &waiter.Event };
+            LARGE_INTEGER timeout;
+            /* Bound a lost interrupt to one accounting window. A timeout
+             * here is never cause for GPU recovery. */
+            timeout.QuadPart = -((LONGLONG)A740_PID_MAX_DEBT_US * 10LL);
+            (void)KeWaitForMultipleObjects(RTL_NUMBER_OF(objects), objects, WaitAny,
+                                           Executive, KernelMode, FALSE, &timeout, NULL);
+        }
+        HwUnregisterFenceWaiter(&waiter);
+    }
+
+    /* Include time up to the IRQ (or early wake). A long frame can span
+     * many UMD ping periods. The worker subtracts time already observed
+     * by VidSch before using any remaining GMU budget. */
+    KeAcquireSpinLock(&g_BusyAcctLock, &irql);
+    LARGE_INTEGER now = KeQueryPerformanceCounter(NULL);
+    if (HwAccountBusyCyclesLocked(now.QuadPart, g_QpcFrequency)) {
+        A740_PID_BUSY *s = HwTelemetrySlotLocked(Sample);
+        if (s != NULL && s->PendingBusyUs > 0) {
+            take = (ULONG)s->PendingBusyUs;
+            s->PendingBusyUs = 0;
         }
     }
     KeReleaseSpinLock(&g_BusyAcctLock, irql);
     return take;
 }
 
-VOID HwRefundPidBusyUs(ULONG Pid, ULONG UnspentUs)
+VOID HwAdjustTelemetryUs(A740_TELEMETRY Sample, LONG DeltaUs)
 {
     KIRQL irql;
-    LARGE_INTEGER now;
-    if (!g_BusyAcctInit || UnspentUs == 0u) return;
-    now = KeQueryPerformanceCounter(NULL);
     KeAcquireSpinLock(&g_BusyAcctLock, &irql);
-    ULONG targetPid = (Pid != 0u) ? Pid : g_AcctLastSubmitPid;
-    HwAddPidBusyLocked(targetPid, (LONG)UnspentUs, now.QuadPart);
-    KeReleaseSpinLock(&g_BusyAcctLock, irql);
-}
-
-VOID HwDebitPidBusyUs(ULONG Pid, ULONG OvershootUs)
-{
-    KIRQL irql;
-    LARGE_INTEGER now;
-    if (!g_BusyAcctInit || OvershootUs == 0u) return;
-    if (OvershootUs > 60000u) OvershootUs = 60000u;
-    now = KeQueryPerformanceCounter(NULL);
-    KeAcquireSpinLock(&g_BusyAcctLock, &irql);
-    ULONG targetPid = (Pid != 0u) ? Pid : g_AcctLastSubmitPid;
-    A740_PID_BUSY *s = HwFindOrAllocPidSlotLocked(targetPid, now.QuadPart);
-    if (s != NULL) {
-        LONG v = s->PendingBusyUs - (LONG)OvershootUs;
-        if (v < -30000) v = -30000;
-        s->PendingBusyUs = v;
-    }
+    A740_PID_BUSY *s = HwTelemetrySlotLocked(Sample);
+    if (s != NULL) s->PendingBusyUs = A740BusyAccumulateDebt(s->PendingBusyUs, DeltaUs);
     KeReleaseSpinLock(&g_BusyAcctLock, irql);
 }
 
@@ -5337,7 +5670,12 @@ VOID HwAdapterSuspend(BOOLEAN Hibernate)
 {
     /* Block new submissions, recoveries, DCVS ticks, and async F-state work first. */
     LONG prevD3 = InterlockedExchange(&g_AdapterD3, 1);
+    EngInterruptTelemetry();
     EngCancelPendingFState();
+    KIRQL irql;
+    KeAcquireSpinLock(&g_BusyAcctLock, &irql);
+    HwResetBusyLocked(g_HwEpoch);
+    KeReleaseSpinLock(&g_BusyAcctLock, irql);
     if (Hibernate) {
         /* Stop HwDcvsThread outside g_HwLock/g_DcvsLock to prevent lock-order deadlocks. */
         HwDcvsThreadStop();
@@ -5394,8 +5732,8 @@ NTSTATUS HwAdapterResume(VOID)
     }
     KeReleaseMutex(&g_HwLock, FALSE);
     if (restarted) {
-        MsmRemapAllBos();
         HwWakeFenceWaiters(TRUE);
+        MsmNotifyScanout();
     }
     HwDcvsWake();
     return ok ? STATUS_SUCCESS : STATUS_DEVICE_HARDWARE_ERROR;
@@ -5597,7 +5935,7 @@ static VOID HwDumpFaultStateLocked(PCSTR Reason, ULONG ErrStatus, const A740_IRQ
     ULONG cpCtxCntl = KgslR32(REG_A7XX_CP_CONTEXT_SWITCH_CNTL);
     ULONG cpCtxLvl = KgslR32(REG_A7XX_CP_CONTEXT_SWITCH_LEVEL_STATUS);
     ULONGLONG ib1Base = ((ULONGLONG)KgslR32(0x0929u) << 32) | KgslR32(0x0928u);
-    ULONG ib1Rem = KgslR32(0x092Au);
+    ULONG ib1Rem = KgslR32(A740_CP_IB1_REM_SIZE);
     ULONGLONG ib2Base = ((ULONGLONG)KgslR32(0x092Cu) << 32) | KgslR32(0x092Bu);
     ULONG ib2Rem = KgslR32(0x092Du);
     /* A740 BV pipe diagnostics (exact offsets from mainline a6xx.xml) */
@@ -5853,6 +6191,12 @@ static BOOLEAN HwRecoverInternal(BOOLEAN PreemptOnly, ULONG TimeoutFence, ULONG 
     }
     InterlockedExchange64(&g_PreemptDeadlineQpc, 0);
     InterlockedExchange(&g_PreemptRecoveryPending, 0);
+    if (g_SwitchMode == A740_SWITCH_BIN && g_ActiveRings > 1u) {
+        /* Recovery discards all suspended records. Never reinterpret a live
+         * bin record as a ring-level save or loop on a failing bin restore. */
+        g_SwitchMode = A740SwitchFallback(g_SwitchMode);
+        LogPrint("hw: GPU recovery reverting to ring-level preemption\n");
+    }
     /* Keep the GX vote through the dump. The following reset drops it. */
     HwStopLockedEx(TRUE);
     ok = InterlockedCompareExchange(&g_HwStopping, 0, 0) == 0 &&
@@ -5860,8 +6204,8 @@ static BOOLEAN HwRecoverInternal(BOOLEAN PreemptOnly, ULONG TimeoutFence, ULONG 
          HwStartLocked();
     KeReleaseMutex(&g_HwLock, FALSE);
     if (ok) {
-        MsmRemapAllBos();
         HwWakeFenceWaiters(TRUE);
+        MsmNotifyScanout();
     }
     LogFlush();
     return ok;
@@ -5963,7 +6307,7 @@ static BOOLEAN HwSampleGpuProgress(A740_GPU_PROGRESS *Progress)
         Progress->Done = HwCompletedFence();
         Progress->Rptr = KgslR32(0x0806u);
         Progress->Ib1Base = ((ULONGLONG)KgslR32(0x0929u) << 32) | KgslR32(0x0928u);
-        Progress->Ib1Rem = KgslR32(0x092Au);
+        Progress->Ib1Rem = KgslR32(A740_CP_IB1_REM_SIZE);
         Progress->BusyCycles = HwReadGpuBusyCycles();
         Progress->RbbmStatus = KgslR32(0x0210u);
         Progress->RbbmInt = KgslR32(0x0201u);
@@ -6018,25 +6362,9 @@ BOOLEAN HwWaitFenceEx(ULONG Fence, ULONG TimeoutMs, BOOLEAN WedgeOnTimeout)
 
     if (g_FenceEventInit && KeGetCurrentIrql() == PASSIVE_LEVEL) {
         A740_FENCE_WAITER waiter;
-        KLOCK_QUEUE_HANDLE lq;
         BOOLEAN done = FALSE;
 
-        KeInitializeEvent(&waiter.Event, NotificationEvent, FALSE);
-        waiter.TargetFence = Fence;
-
-        KeAcquireInStackQueuedSpinLock(&g_FenceWaiterLock, &lq);
-        InsertTailList(&g_FenceWaiterList, &waiter.Link);
-        InterlockedIncrement(&g_FenceWaiters);
-        if (HwIsFenceDone(Fence)) {
-            RemoveEntryList(&waiter.Link);
-            InterlockedDecrement(&g_FenceWaiters);
-            done = TRUE;
-        }
-        KeReleaseInStackQueuedSpinLock(&lq);
-
-        if (done) {
-            return TRUE;
-        }
+        if (!HwRegisterFenceWaiter(&waiter, Fence)) return TRUE;
 
         while (InterlockedCompareExchange(&g_HwStopping, 0, 0) == 0) {
             if (HwIsFenceDone(Fence)) {
@@ -6080,10 +6408,7 @@ BOOLEAN HwWaitFenceEx(ULONG Fence, ULONG TimeoutMs, BOOLEAN WedgeOnTimeout)
             (void)KeWaitForSingleObject(&waiter.Event, Executive, KernelMode, FALSE, &waitTo);
         }
 
-        KeAcquireInStackQueuedSpinLock(&g_FenceWaiterLock, &lq);
-        RemoveEntryList(&waiter.Link);
-        InterlockedDecrement(&g_FenceWaiters);
-        KeReleaseInStackQueuedSpinLock(&lq);
+        HwUnregisterFenceWaiter(&waiter);
 
         if (done || HwIsFenceDone(Fence)) {
             HwAccountBusyCycles();
@@ -6717,6 +7042,10 @@ typedef struct {
     BOOLEAN IrqStall;
     ULONG IrqStallCount;
     A740_IRQ_SAMPLE IrqSample;
+    A740_RING_WAITS Ring0Waits;
+#ifdef ADRENO_TARGET_UKE
+    NTSTATUS IrqRecovery;
+#endif
 } A740_FLUSH_CTX;
 
 static BOOLEAN HwSubmitAllowed(VOID)
@@ -6831,10 +7160,10 @@ static VOID HwCheckSubmitIrqDirql(A740_FLUSH_CTX *Fc)
                     mask & status & (A740_RBBM_INT_FENCE_BITS | A740_RBBM_INT_CP_SW);
     LONGLONG now = KeQueryPerformanceCounter(NULL).QuadPart;
 
-    /* Two separated observations of the same source without an ISR. This
-     * path only reads RBBM/GIC; the ISR and fence-arm code own IRQ ACKs. */
-    if (pending && (pending & g_LastPendingIrqBits) != 0u && irqs == g_LastCheckedIrqCount &&
-        g_QpcFrequency > 0 && now - g_PendingIrqQpc >= g_QpcFrequency / 1000) {
+    /* Only sources present in every sample since the baseline can inherit
+     * its timestamp. An ISR ends that interval even if the bits match. */
+    ULONG continuous = irqs == g_LastCheckedIrqCount ? pending & g_LastPendingIrqBits : 0u;
+    if (continuous && g_QpcFrequency > 0 && now - g_PendingIrqQpc >= g_QpcFrequency / 1000) {
         HwSampleIrqDirql(&Fc->IrqSample);
         Fc->IrqStallCount = ++g_IrqStallReports;
         Fc->IrqStall = Fc->IrqStallCount <= 8u || (Fc->IrqStallCount % 64u) == 0u;
@@ -6849,7 +7178,23 @@ static VOID HwCheckSubmitIrqDirql(A740_FLUSH_CTX *Fc)
             g_FirstIrqStall.After = Fc->IrqSample;
             g_FirstIrqStall.Valid = TRUE;
         }
-#ifndef ADRENO_TARGET_UKE
+#ifdef ADRENO_TARGET_UKE
+        Fc->IrqRecovery = STATUS_NOT_FOUND;
+        if (HwStalledSpi(&g_PendingIrqSample) && HwStalledSpi(&Fc->IrqSample) &&
+            Fc->IrqSample.Mask == mask &&
+            (Fc->IrqSample.Status & mask) == pending &&
+            g_PendingIrqSample.Mask != MAXULONG && g_PendingIrqSample.Status != MAXULONG &&
+            (g_PendingIrqSample.Status & g_PendingIrqSample.Mask & continuous)) {
+            /* Serialized with the KGSL ISR by DxgkCbSynchronizeExecution.
+             * Keep RBBM status latched so unmasking signals the same work. */
+            KgslW32(A740_RBBM_INT_MASK, 0u);
+            DsbSy();
+            Fc->IrqRecovery = KgslR32(A740_RBBM_INT_MASK) == 0u ?
+                              HwClearMaskedSpi(A740_GIC_INTID_GPU) : STATUS_DEVICE_BUSY;
+            KgslW32(A740_RBBM_INT_MASK, mask);
+            DsbSy();
+        }
+#else
         if (g_Gicd != NULL) {
             KgslW32(A740_RBBM_INT_MASK, 0u);
             DsbSy();
@@ -6859,12 +7204,16 @@ static VOID HwCheckSubmitIrqDirql(A740_FLUSH_CTX *Fc)
         }
 #endif
         g_LastPendingIrqBits = 0u;
-    } else {
-        if (!pending || irqs != g_LastCheckedIrqCount || !(pending & g_LastPendingIrqBits)) {
+    } else if (!continuous) {
+        if (pending) {
             g_PendingIrqQpc = now;
-            if (pending && !g_FirstIrqStall.Valid) HwSampleIrqDirql(&g_PendingIrqSample);
+            /* The first-stall report owns a copy. Recovery needs a fresh
+             * SPI and RBBM baseline for each subsequent observation pair. */
+            HwSampleIrqDirql(&g_PendingIrqSample);
         }
         g_LastPendingIrqBits = pending;
+    } else {
+        g_LastPendingIrqBits = continuous;
     }
     g_LastCheckedIrqCount = irqs;
 }
@@ -6916,7 +7265,14 @@ static BOOLEAN HwSubmitFlushSyncCb(PVOID Context)
     g_RingWptr[r] = fc->NewWptr;
     InterlockedExchange((volatile LONG *)&g_RingSubmittedFence[r], (LONG)fc->Seq);
     InterlockedExchange(&g_LastSubmittedFence, (LONG)fc->Seq);
-    InterlockedExchange64(&g_DcvsLastAcceptedQpc, KeQueryPerformanceCounter(NULL).QuadPart);
+    LONGLONG accepted = KeQueryPerformanceCounter(NULL).QuadPart;
+    InterlockedExchange64(&g_DcvsLastAcceptedQpc, accepted);
+    if (r == 0u && g_ActiveRings > 1u && g_CurRing != 0u)
+        A740RingWaitBegin(&g_Preempt.Ring0Queued, accepted);
+    if (g_Preempt.Ring0Waits.count >= 64u) {
+        fc->Ring0Waits = g_Preempt.Ring0Waits;
+        RtlZeroMemory(&g_Preempt.Ring0Waits, sizeof(g_Preempt.Ring0Waits));
+    }
     g_RingRestoreWptr[r] = TRUE;
     DsbSy();
 
@@ -7068,7 +7424,10 @@ retry_context:
         pseudoDw = A740EmitSetPseudoReg(pseudoPkt, 24u, recIova, postIova, g_PostambleLen);
     }
 
-    need = 64u + smmuDw + pseudoDw + 4u * emitCount;
+    ULONGLONG ibMarker = 0;
+    if (g_ActiveRings > 1u && g_SwitchMode == A740_SWITCH_BIN)
+        ibMarker = vaMemptrs + (MEMPTRS_RING(ring) + MEMPTRS_OFF_ACTIVE_IB) * 4ULL;
+    need = 64u + smmuDw + pseudoDw + 4u * emitCount + (ibMarker ? 2u * A740_IB_MARKER_DWORDS : 0u);
     if (need >= KGSL_RING_DWORDS) {
         status = STATUS_INVALID_PARAMETER;
         goto submit_failed;
@@ -7099,6 +7458,10 @@ retry_context:
             RW(pseudoPkt[k]);
         }
     }
+    if (ibMarker) {
+        A740WriteIbMarker((volatile uint32_t *)rva, KGSL_RING_MASK, wptr + n, ibMarker, seq);
+        n += A740_IB_MARKER_DWORDS;
+    }
     /* Sync BR+BV before entering user IB1 so BV never races BR's CACHE_INVALIDATE/WFI/pseudoReg! */
     RW(Pm4Type7(0x17u, 1u)); RW(A740_CP_THREAD_SYNC | A740_CP_THREAD_BOTH);
     if (g_IfpcEnabled) {
@@ -7124,6 +7487,10 @@ retry_context:
         RW(Pm4Type7(0x65u, 1u)); RW(0x0000000Eu); /* IB1LIST end */
     }
     RW(Pm4Type7(0x17u, 1u)); RW(A740_CP_THREAD_BR);
+    if (ibMarker) {
+        A740WriteIbMarker((volatile uint32_t *)rva, KGSL_RING_MASK, wptr + n, ibMarker, 0u);
+        n += A740_IB_MARKER_DWORDS;
+    }
     RW(Pm4Type4(0x0885u, 1u)); RW(seq);
     RW(Pm4Type7(0x46u, 1u)); RW(24u);         /* CCU_INVALIDATE_DEPTH */
     RW(Pm4Type7(0x46u, 1u)); RW(25u);         /* CCU_INVALIDATE_COLOR */
@@ -7148,6 +7515,7 @@ retry_context:
     }
 #undef RW
 
+    NT_ASSERT(n <= need);
     fc.NewWptr = (wptr + n) & KGSL_RING_MASK;
     DsbSy();
     status = HwSynchronizeRuntime(HwSubmitFlushSyncCb, &fc);
@@ -7180,10 +7548,20 @@ retry_context:
     ULONGLONG logTtbr0 = targetAs ? targetAs->L1Pa : 0ULL;
     KeReleaseMutex(&g_HwLock, FALSE);
 
+    if (fc.Ring0Waits.count && g_QpcFrequency > 0) {
+        const A740_RING_WAITS *w = &fc.Ring0Waits;
+        LogPrint("hw: ring0-wait-us n=%u mean=%llu max=%llu missed120=%u missed60=%u missed30=%u inFlight=%u\n",
+                 w->count, w->total * 1000000ULL / (ULONGLONG)g_QpcFrequency / w->count,
+                 w->peak * 1000000ULL / (ULONGLONG)g_QpcFrequency,
+                 w->over8ms, w->over16ms, w->over33ms, w->inFlight);
+    }
     if (fc.IrqStall) {
         LogPrint("hw: pending SPI 300 seq=%u status=%x mask=%x gic=%u/%u/%u samples=%u\n",
                  seq, fc.IrqSample.Status, fc.IrqSample.Mask, fc.IrqSample.Enabled,
                  fc.IrqSample.Pending, fc.IrqSample.Active, fc.IrqStallCount);
+#ifdef ADRENO_TARGET_UKE
+        LogPrint("hw: KGSL masked rearm seq=%u status=0x%08x\n", seq, fc.IrqRecovery);
+#endif
     }
     if (logSwitch) {
         LogPrint("hw: CP_SMMU_TABLE_UPDATE emitted (asid=%u ttbr0=0x%llx dw=%u seq=%u)\n",
@@ -7404,7 +7782,7 @@ NTSTATUS  MmuMap(ULONGLONG Va, PMDL Mdl, SIZE_T Size, BOOLEAN ReadOnly)
 VOID MmuUnmap(ULONGLONG Va, SIZE_T Size)        { HwAsUnmap(g_DefaultAs, Va, Size); }
 
 /* Lock-free physical page allocators (called OUTSIDE g_BoLock and g_HwLock for fine-grained locking!) */
-PMDL TgAllocPhysicalMdl(SIZE_T Size)
+PMDL TgAllocPhysicalMdl(SIZE_T Size, MEMORY_CACHING_TYPE CacheType)
 {
     PHYSICAL_ADDRESS lo, hi, skip;
     PMDL mdl;
@@ -7418,7 +7796,7 @@ PMDL TgAllocPhysicalMdl(SIZE_T Size)
     lo.QuadPart = 0;
     hi.QuadPart = A740_SMMU_PA_LIMIT;
     skip.QuadPart = 0;
-    mdl = MmAllocatePagesForMdlEx(lo, hi, skip, Size, MmCached, MM_ALLOCATE_FULLY_REQUIRED);
+    mdl = MmAllocatePagesForMdlEx(lo, hi, skip, Size, CacheType, MM_ALLOCATE_FULLY_REQUIRED);
     if (mdl == NULL) return NULL;
 
     pfns = MmGetMdlPfnArray(mdl);
@@ -7434,30 +7812,10 @@ PMDL TgAllocPhysicalMdl(SIZE_T Size)
 
 PMDL TgAllocScatteredWcMdl(SIZE_T Size)
 {
-    PHYSICAL_ADDRESS lo, hi, skip;
-    PMDL mdl;
-    PPFN_NUMBER pfns;
-    SIZE_T pages = Size / PAGE_SIZE;
-
     if (Size == 0 || (Size & (PAGE_SIZE - 1u)) != 0 || Size > (64ULL * 1024ULL * 1024ULL)) {
         return NULL;
     }
-    /* Allocate scattered 4KB MmWriteCombined pages anywhere in 36-bit RAM with LowAddress == 0
-     * so ntoskrnl uses the fast page-list path (ZERO <4 GiB contiguous requirement under MDSS Stage-1). */
-    lo.QuadPart = 0;
-    hi.QuadPart = A740_SMMU_PA_LIMIT;
-    skip.QuadPart = 0;
-    mdl = MmAllocatePagesForMdlEx(lo, hi, skip, Size, MmWriteCombined, MM_ALLOCATE_FULLY_REQUIRED);
-    if (mdl == NULL) return NULL;
-    pfns = MmGetMdlPfnArray(mdl);
-    for (SIZE_T i = 0; i < pages; i++) {
-        if ((ULONGLONG)pfns[i] >= (1ULL << 24)) {
-            MmFreePagesFromMdl(mdl);
-            ExFreePool(mdl);
-            return NULL;
-        }
-    }
-    return mdl;
+    return TgAllocPhysicalMdl(Size, MmWriteCombined);
 }
 
 VOID TgFreePhysicalMdl(PMDL Mdl, PVOID KernelVa)
@@ -7515,7 +7873,7 @@ VOID TgFreeContiguousMdl(PMDL Mdl, PVOID KernelVa, SIZE_T Size)
 
 PMDL TgAllocPages(SIZE_T Size, ULONG Flags, PULONGLONG Iova, PVOID *KernelVa)
 {
-    PMDL mdl = TgAllocPhysicalMdl(Size);
+    PMDL mdl = TgAllocPhysicalMdl(Size, MmCached);
     ULONGLONG va;
     if (mdl == NULL) return NULL;
     va = HwAsVaAlloc(g_DefaultAs, Size);
