@@ -72,8 +72,15 @@ static void test_dpu_latch_confirmation(void) {
     assert(a740_dpu_is_flip_latched(0u, 0u, 0u, 0xFFFFFFFFu) == 1);
 
     /* A powered-down display can return invalid register values. */
+    assert(!a740_dpu_is_flip_latched(UINT32_MAX, mask, 101u, 100u));
     assert(!a740_dpu_is_flip_latched(UINT32_MAX, 0u, 101u, 100u));
     assert(!a740_dpu_is_flip_latched(0u, mask, UINT32_MAX, 100u));
+
+    /* DP staging needs both events before the buffer is reusable. */
+    assert(!a740_dp_staging_latched(0u, mask, 100u, 100u));
+    assert(!a740_dp_staging_latched(mask, mask, 101u, 100u));
+    assert(!a740_dp_staging_latched(0u, 0u, 101u, 100u));
+    assert(a740_dp_staging_latched(0u, mask, 101u, 100u));
 
     printf("[PASS] test_dpu_latch_confirmation\n");
 }
@@ -153,7 +160,9 @@ static void test_three_stage_flip_protocol(void) {
     s.pending_id = 1;
     sim_commit(&s, 1, 10u, 1);
     /* Early software VSync before real VBlank: MUST still report 0 (not 1!) */
-    assert(sim_vsync(&s, mask, mask, 10u) == 0);
+    for (unsigned tick = 0; tick < 8; ++tick) {
+        assert(sim_vsync(&s, mask, mask, 10u) == 0);
+    }
     /* Real VBlank: frame advances to 11 -> now reports 1 */
     assert(sim_vsync(&s, 0u, mask, 11u) == 1);
 
