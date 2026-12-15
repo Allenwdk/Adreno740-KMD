@@ -356,6 +356,7 @@ typedef struct _A740_POWER_VALUE {
 VOID TgWritePowerStats(const A740_POWER_VALUE *Stats, ULONG Count);
 #ifdef ADRENO_TARGET_UKE
 extern BOOLEAN g_GpuD3PowerCollapse;
+NTSTATUS HwSetDisplayMmcx(BOOLEAN Enable);
 #endif
 NTSTATUS  HwAdapterResume(VOID);
 BOOLEAN   HwIsAdapterInD3(VOID);

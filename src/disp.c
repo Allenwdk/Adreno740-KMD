@@ -3490,6 +3490,11 @@ NTSTATUS DispStart(PDXGKRNL_INTERFACE Dxgk, BOOLEAN DpuLine)
     RtlZeroMemory(&g_PostInfo, sizeof(g_PostInfo));
 
     if (g_DispDxgk.DxgkCbAcquirePostDisplayOwnership != NULL) {
+#ifdef ADRENO_TARGET_UKE
+        /* Hold mmcx.lvl via uke-soc-arb for live MDSS/DPU9 so other multimedia
+         * clients (Iris VPU, Camera) releasing mmcx.lvl never collapse display. */
+        (void)HwSetDisplayMmcx(TRUE);
+#endif
         st = g_DispDxgk.DxgkCbAcquirePostDisplayOwnership(g_DispDxgk.DeviceHandle, &g_PostInfo);
         LogPrint("disp: AcquirePostDisplayOwnership -> %08x (%ux%u pitch=%u pa=0x%llx fmt=%u)\n",
                  st, g_PostInfo.Width, g_PostInfo.Height, g_PostInfo.Pitch,
@@ -4035,6 +4040,9 @@ VOID DispStop(VOID)
     KeAcquireSpinLock(&g_DirectFlipLock, &irql);
     DispUnlockPanel(irql);
     if (DispReleaseMappings()) {
+#ifdef ADRENO_TARGET_UKE
+        (void)HwSetDisplayMmcx(FALSE);
+#endif
         LogPrint("disp: stopped\n");
     }
 }
@@ -7647,12 +7655,15 @@ static NTSTATUS UkeApplyPowerLocked(UKE_DISPLAY_REQUEST Request)
         if (!NT_SUCCESS(status)) return status;
     }
     if (!collapse && g_Panel.MmioBlocked) {
+        status = HwSetDisplayMmcx(TRUE);
+        if (!NT_SUCCESS(status)) return status;
         KeWaitForSingleObject(&g_ScanLock, Executive, KernelMode, FALSE, NULL);
         status = UkeRestoreMdssLocked();
         KeReleaseMutex(&g_ScanLock, FALSE);
         if (!NT_SUCCESS(status)) return status;
     }
     if (!Request.AdapterOff && !g_Panel.MmioBlocked && g_MdssNeedResumeSmmu) {
+        (void)HwSetDisplayMmcx(TRUE);
         DispResumeMdssSmmu();
         if (!g_MdssSmmuActive) {
             g_MdssNeedResumeSmmu = TRUE;
@@ -7691,6 +7702,9 @@ static NTSTATUS UkeApplyPowerLocked(UKE_DISPLAY_REQUEST Request)
         KeWaitForSingleObject(&g_ScanLock, Executive, KernelMode, FALSE, NULL);
         status = UkeCollapseMdssLocked();
         KeReleaseMutex(&g_ScanLock, FALSE);
+        if (NT_SUCCESS(status)) {
+            (void)HwSetDisplayMmcx(FALSE);
+        }
     }
     return status;
 }

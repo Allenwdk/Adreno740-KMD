@@ -1054,6 +1054,9 @@ static const GUID kGuidUkeSocArbIf = {
 static const GUID kGuidUkeClientAdreno = {
     0x554B4503u, 0x4144u, 0x5245u, { 0x4Eu, 0x4Fu, 0x37u, 0x33u, 0x32u, 0x00u, 0x00u, 0x01u }
 };
+static const GUID kGuidUkeClientMdss = {
+    0x554B4503u, 0x4144u, 0x5245u, { 0x4Eu, 0x4Fu, 0x37u, 0x33u, 0x32u, 0x00u, 0x00u, 0x02u }
+};
 
 typedef struct _A740_UKE_ARB_CLIENT_CTX {
     PFILE_OBJECT           FileObj;
@@ -1070,6 +1073,10 @@ typedef struct _A740_UKE_ARB_CLIENT_CTX {
 } A740_UKE_ARB_CLIENT_CTX;
 
 static A740_UKE_ARB_CLIENT_CTX g_UkeArb = { 0 };
+static A740_UKE_ARB_CLIENT_CTX g_DispArb = { 0 };
+static KMUTEX g_DispArbLock;
+static volatile LONG g_DispArbLockInit = 0;
+static volatile LONG g_DispArbWanted = 0;
 
 static NTSTATUS UkeArbQueryInterface(PDEVICE_OBJECT TargetDev, A740_UKE_ARB_INTERFACE *OutIf)
 {
@@ -1226,6 +1233,146 @@ static NTSTATUS UkeArbRailsLocked(BOOLEAN Enable)
         }
     }
     return result;
+}
+
+static VOID DispArbEnsureLock(VOID)
+{
+    if (InterlockedCompareExchange(&g_DispArbLockInit, 1, 0) == 0) {
+        KeInitializeMutex(&g_DispArbLock, 0);
+        InterlockedExchange(&g_DispArbLockInit, 2);
+    } else {
+        while (InterlockedCompareExchange(&g_DispArbLockInit, 2, 2) != 2) {
+            YieldProcessor();
+        }
+    }
+}
+
+static NTSTATUS DispArbConnectLocked(ULONG MaxWaitMs)
+{
+    ULONG waited = 0u;
+    if (g_DispArb.Connected) return STATUS_SUCCESS;
+    for (;;) {
+        PZZWSTR symList = NULL;
+        NTSTATUS st = IoGetDeviceInterfaces(&kGuidUkeDevIfSocArb, NULL, 0u, &symList);
+        if (NT_SUCCESS(st) && symList != NULL && symList[0] != L'\0') {
+            UNICODE_STRING symName;
+            PFILE_OBJECT fileObj = NULL;
+            PDEVICE_OBJECT targetDev = NULL;
+            RtlInitUnicodeString(&symName, symList);
+            st = IoGetDeviceObjectPointer(&symName, FILE_READ_DATA | FILE_WRITE_DATA, &fileObj, &targetDev);
+            ExFreePool(symList);
+            if (NT_SUCCESS(st)) {
+                A740_UKE_ARB_INTERFACE arbIf;
+                RtlZeroMemory(&arbIf, sizeof(arbIf));
+                st = UkeArbQueryInterface(targetDev, &arbIf);
+                if (NT_SUCCESS(st)) {
+                    if (!arbIf.RegisterClient || !arbIf.UnregisterClient || !arbIf.VoteArc ||
+                        !arbIf.InterfaceHeader.InterfaceDereference) {
+                        if (arbIf.InterfaceHeader.InterfaceDereference)
+                            arbIf.InterfaceHeader.InterfaceDereference(arbIf.InterfaceHeader.Context);
+                        ObDereferenceObject(fileObj);
+                        return STATUS_INVALID_DEVICE_REQUEST;
+                    }
+                    A740_UKE_ARB_CLIENT cid = 0u;
+                    st = arbIf.RegisterClient(arbIf.InterfaceHeader.Context, &kGuidUkeClientMdss,
+                                              "Adreno732Disp", A740_UKE_ARB_IF_VERSION, &cid);
+                    if (NT_SUCCESS(st) && cid != 0u) {
+                        g_DispArb.FileObj = fileObj;
+                        g_DispArb.TargetDev = targetDev;
+                        g_DispArb.If = arbIf;
+                        g_DispArb.Client = cid;
+                        g_DispArb.Connected = TRUE;
+                        return STATUS_SUCCESS;
+                    }
+                    if (NT_SUCCESS(st)) st = STATUS_INVALID_HANDLE;
+                    arbIf.InterfaceHeader.InterfaceDereference(arbIf.InterfaceHeader.Context);
+                }
+                ObDereferenceObject(fileObj);
+                if (st != STATUS_DEVICE_NOT_READY && waited >= MaxWaitMs) return st;
+            }
+        } else {
+            if (symList != NULL) ExFreePool(symList);
+            if (!NT_SUCCESS(st)) return st;
+        }
+        if (waited >= MaxWaitMs) return STATUS_DEVICE_NOT_READY;
+        SleepMs(10u);
+        waited += 10u;
+    }
+}
+
+static NTSTATUS DispArbDisconnectLocked(VOID)
+{
+    NTSTATUS status = STATUS_SUCCESS;
+    if (!g_DispArb.Connected) return status;
+    if (g_DispArb.If.UnregisterClient != NULL && g_DispArb.Client != 0u) {
+        status = g_DispArb.If.UnregisterClient(g_DispArb.If.InterfaceHeader.Context, g_DispArb.Client, TRUE);
+    }
+    if (!NT_SUCCESS(status)) return status;
+    if (g_DispArb.If.InterfaceHeader.InterfaceDereference != NULL) {
+        g_DispArb.If.InterfaceHeader.InterfaceDereference(g_DispArb.If.InterfaceHeader.Context);
+    }
+    if (g_DispArb.FileObj != NULL) {
+        ObDereferenceObject(g_DispArb.FileObj);
+    }
+    RtlZeroMemory(&g_DispArb, sizeof(g_DispArb));
+    return status;
+}
+
+/* MDSS (DISP_CC / DPU9 / DSI) runs on SM7675 mmcx.lvl. Holding a dedicated
+ * Display client vote prevents other multimedia clients (Iris VPU, Camera)
+ * from collapsing mmcx out from under an active display when they idle to D3,
+ * while still allowing full mmcx collapse when MDSS itself collapses in D3. */
+NTSTATUS HwSetDisplayMmcx(BOOLEAN Enable)
+{
+    NTSTATUS st = STATUS_SUCCESS;
+    if (KeGetCurrentIrql() != PASSIVE_LEVEL) return STATUS_INVALID_DEVICE_STATE;
+    DispArbEnsureLock();
+    InterlockedExchange(&g_DispArbWanted, Enable ? 1 : 0);
+    KeWaitForSingleObject(&g_DispArbLock, Executive, KernelMode, FALSE, NULL);
+    if (Enable) {
+        if (g_DispArb.Connected && g_DispArb.Votes != 0u) {
+            KeReleaseMutex(&g_DispArbLock, FALSE);
+            return STATUS_SUCCESS;
+        }
+        st = DispArbConnectLocked(1500u);
+        if (NT_SUCCESS(st)) {
+            for (ULONG waited = 0u; waited <= 500u; waited += 10u) {
+                st = g_DispArb.If.VoteArc(g_DispArb.If.InterfaceHeader.Context,
+                                          g_DispArb.Client, "mmcx.lvl", 0x100u);
+                if (st != STATUS_DEVICE_NOT_READY) break;
+                SleepMs(10u);
+            }
+            if (NT_SUCCESS(st)) {
+                g_DispArb.Votes = 1u;
+                LogPrint("disp: mmcx.lvl=0x100 voted via uke-soc-arb\n");
+            } else {
+                LogPrint("disp: mmcx.lvl=0x100 vote failed %08x\n", st);
+            }
+        } else {
+            LogPrint("disp: uke-soc-arb connect for mmcx.lvl failed %08x\n", st);
+        }
+    } else {
+        if (g_DispArb.Connected) {
+            if (g_DispArb.Votes != 0u) {
+                for (ULONG waited = 0u; waited <= 500u; waited += 10u) {
+                    st = g_DispArb.If.VoteArc(g_DispArb.If.InterfaceHeader.Context,
+                                              g_DispArb.Client, "mmcx.lvl", 0u);
+                    if (st != STATUS_DEVICE_NOT_READY) break;
+                    SleepMs(10u);
+                }
+                if (NT_SUCCESS(st)) {
+                    g_DispArb.Votes = 0u;
+                    LogPrint("disp: mmcx.lvl=0 released via uke-soc-arb\n");
+                } else {
+                    LogPrint("disp: mmcx.lvl=0 release failed %08x\n", st);
+                }
+            }
+            NTSTATUS closeSt = DispArbDisconnectLocked();
+            if (NT_SUCCESS(st)) st = closeSt;
+        }
+    }
+    KeReleaseMutex(&g_DispArbLock, FALSE);
+    return st;
 }
 #endif
 
@@ -2206,6 +2353,11 @@ static BOOLEAN BootPowerAndGmuLocked(PUCHAR fwBuf)
     }
 
 #ifdef ADRENO_TARGET_UKE
+    /* If DispStart ran before uke-soc-arb was ready, ensure Display's mmcx.lvl
+     * vote is armed before GPU/VPU/Camera rail traffic begins. */
+    if (InterlockedCompareExchange(&g_DispArbWanted, 0, 0) != 0) {
+        (void)HwSetDisplayMmcx(TRUE);
+    }
     NTSTATUS arbSt = UkeArbConnectLocked(500u);
     if (NT_SUCCESS(arbSt)) arbSt = UkeArbRailsLocked(TRUE);
     if (!NT_SUCCESS(arbSt)) {

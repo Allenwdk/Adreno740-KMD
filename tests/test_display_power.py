@@ -153,6 +153,10 @@ static ULONG DispWaitVBlankWindow(void){return 1;}
 static int UkeBacklightSetPct(int p){assert(!p||MM(mdp,0x35000));backlight=p;return 1;}
 static void DispRevertToSplashFb(void){assert(g_ScanLock&&!backlight);}
 static void DispWavePanelPower(int off){assert(off==g_Panel.Off);}
+static NTSTATUS HwSetDisplayMmcx(BOOLEAN en){
+    if(!en) assert(g_Panel.MmioBlocked);
+    return 0;
+}
 static void DispInvalidateQseed(void){}
 static void DispKickScanout(void){}
 static void DispExitLowPower(void){low=0;}
