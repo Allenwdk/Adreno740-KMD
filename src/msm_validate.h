@@ -70,6 +70,9 @@ static __inline int MsmValidateEscape(const struct topazgpu_escape *e)
         need = (unsigned)sizeof(unsigned int);
         break;
     OP(TOPAZGPU_NR_WAIT_SCANOUT_IDLE, topazgpu_wait_scanout_idle);
+    OP(TOPAZGPU_NR_WAIT_SCANOUT_IDLE_V2, topazgpu_wait_scanout_idle_v2);
+    OP(TOPAZGPU_NR_PANEL_SCALING, topazgpu_panel_scaling);
+    OP(TOPAZGPU_NR_GET_MEM_STATS, topazgpu_mem_stats);
     OP(TOPAZGPU_NR_GEM_CLOSE, drm_gem_close);
     OP(TOPAZGPU_NR_GEM_FLINK, drm_gem_flink);
     OP(TOPAZGPU_NR_GEM_OPEN, drm_gem_open);
@@ -112,6 +115,11 @@ static __inline int MsmValidateEscape(const struct topazgpu_escape *e)
 #undef OP
 
     return e->size < need ? -22 : 0;
+}
+
+static __inline int MsmValidateScanoutV2(const struct topazgpu_wait_scanout_idle_v2 *w)
+{
+    return (w->reserved || (w->flags & ~TOPAZGPU_SCANOUT_F_POLL_ONLY)) ? -22 : 0;
 }
 
 static __inline int MsmUserRange(__u64 address, __u64 bytes, __u64 exclusive_limit)

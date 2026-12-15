@@ -86,6 +86,8 @@ static void test_dcvs_wake_boost_policy(void) {
     assert(A740DcvsComputeWaitMs(1, 0, 0u, 1, 0u, 1) == 0u);                          /* Pending wake-boost -> immediate re-tick */
     assert(A740DcvsComputeWaitMs(0, 0, 0u, 0, 3u, 0) == A740_DCVS_WAIT_INFINITE);     /* HW not ready -> 0 Hz sleep */
     assert(A740DcvsComputeWaitMs(1, 1, 0u, 0, 3u, 0) == A740_DCVS_WAIT_INFINITE);     /* HW wedged -> 0 Hz sleep */
+    assert(A740DcvsComputeWaitMs(0, 0, 0u, 0, 0u, 1) == A740_DCVS_WAIT_INFINITE);     /* Pending wake-boost while HW not ready -> never tight-spin */
+    assert(A740DcvsComputeWaitMs(1, 1, 0u, 0, 0u, 1) == A740_DCVS_WAIT_INFINITE);     /* Pending wake-boost while HW wedged -> never tight-spin */
 
     printf("[PASS] test_dcvs_wake_boost_policy\n");
 }
@@ -791,8 +793,30 @@ static void test_mainline_hangcheck_progress_policy(void) {
     assert(A740HangcheckShouldExtend(100u, 101u, 0x10u, 0x20u, 0x1000ULL, 0x2000ULL, 64u, 32u, 5000ULL, 9000ULL, 0x00e704e7u, (1u << 4), 0u, 0u) == 0);
     assert(A740HangcheckShouldExtend(100u, 101u, 0x10u, 0x20u, 0x1000ULL, 0x2000ULL, 64u, 32u, 5000ULL, 9000ULL, 0x00e704e7u, 0u, 0x2000u, 0u) == 0);
 
+    A740_RING_WAIT space = {0};
+    assert(A740RingFull(&space, 100, 12, 5, 6) == A740_RING_RETRY);
+    assert(A740RingFull(&space, 20000099, 12, 5, 6) == A740_RING_RETRY);
+    assert(A740RingFull(&space, 20000100, 12, 5, 6) == A740_RING_STALLED);
+    assert(A740RingFull(&space, 20000100, 13, 5, 6) == A740_RING_TIMEOUT);
+    assert(A740RingFull(&space, 20000100, 12, 6, 6) == A740_RING_TIMEOUT);
+    assert(A740RingFull(&space, 20000100, 12, 5, 10) == A740_RING_TIMEOUT);
     assert(A740_CROSS_RING_SYNC_TIMEOUT_MS == 2000u);
     printf("[PASS] test_mainline_hangcheck_progress_policy\n");
+}
+
+#include "msm_validate.h"
+
+static void test_mem_stats_escape_validation(void) {
+    struct topazgpu_escape esc;
+    memset(&esc, 0, sizeof(esc));
+    assert(sizeof(struct topazgpu_mem_stats) == 32u);
+    esc.magic = TOPAZGPU_ESC_MAGIC;
+    esc.nr = TOPAZGPU_NR_GET_MEM_STATS;
+    esc.size = (unsigned)sizeof(struct topazgpu_mem_stats);
+    assert(MsmValidateEscape(&esc) == 0);
+    esc.size = (unsigned)sizeof(struct topazgpu_mem_stats) - 1u;
+    assert(MsmValidateEscape(&esc) == -22);
+    printf("[PASS] test_mem_stats_escape_validation\n");
 }
 
 int main(void) {
@@ -807,6 +831,7 @@ int main(void) {
     test_dpu9_sspp_unpack_pattern();
     test_preempt_entry_progress_guard();
     test_mainline_hangcheck_progress_policy();
-    printf("ALL 10 mainline_perf + LLCC + GMU BW/ACD + SSPP + PREEMPT + HANGCHECK HOST SUITES PASSED!\n");
+    test_mem_stats_escape_validation();
+    printf("ALL 12 mainline_perf + LLCC + GMU BW/ACD + SSPP + PREEMPT + HANGCHECK + MEM_STATS HOST SUITES PASSED!\n");
     return 0;
 }

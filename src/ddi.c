@@ -155,13 +155,32 @@ static VOID TgSetRegValue(HANDLE hKey, const WCHAR *Name, ULONG Type, const VOID
     (void)ZwSetValueKey(hKey, &uName, 0, Type, (PVOID)Data, DataSize);
 }
 
+static VOID TgEnsureOpenGlDriver(HANDLE hKey, const WCHAR *Name, const WCHAR *Default, ULONG Bytes)
+{
+    ULONG buf[128], len;
+    UNICODE_STRING value;
+    RtlInitUnicodeString(&value, Name);
+    NTSTATUS st = ZwQueryValueKey(hKey, &value, KeyValuePartialInformation, buf, sizeof(buf), &len);
+    if (NT_SUCCESS(st)) {
+        const KEY_VALUE_PARTIAL_INFORMATION *kv = (const KEY_VALUE_PARTIAL_INFORMATION *)buf;
+        if ((kv->Type == REG_MULTI_SZ || kv->Type == REG_SZ || kv->Type == REG_EXPAND_SZ) &&
+            TgWideContainsAsciiI((const WCHAR *)kv->Data, kv->DataLength / sizeof(WCHAR), "adreno740_ogl")) {
+            return;
+        }
+    } else if (st != STATUS_OBJECT_NAME_NOT_FOUND) {
+        /* Leave unreadable or oversized selections intact. */
+        return;
+    }
+    TgSetRegValue(hKey, Name, REG_MULTI_SZ, Default, Bytes);
+}
+
 /* Self-healing migration for in-place upgrades from legacy d3d10umd -> Pure-DXVK adreno740_d3d11umd.dll:
  * runs inside DxgkDdiAddDevice BEFORE dxgkrnl / dwm.exe queries UserModeDriverName, so the login screen
  * binds adreno740_d3d11umd.dll immediately on first boot even before pnputil finishes re-binding the INF. */
 static VOID TgMigrateLegacyUmdRegistry(PDEVICE_OBJECT Pdo)
 {
     HANDLE hKey = NULL;
-    UCHAR qBuf[512];
+    ULONG qBuf[128];
     ULONG retLen = 0u;
     UNICODE_STRING valName;
     BOOLEAN needMigrate = FALSE;
@@ -204,8 +223,8 @@ static VOID TgMigrateLegacyUmdRegistry(PDEVICE_OBJECT Pdo)
         TgSetRegValue(hKey, L"UserModeDriverNameWow",      REG_MULTI_SZ, kUmdWow,  sizeof(kUmdWow));
         TgSetRegValue(hKey, L"UserModeDriverNameD3D12",    REG_SZ,       kD12,     sizeof(kD12));
         TgSetRegValue(hKey, L"UserModeDriverNameD3D12Wow", REG_SZ,       kD12Wow,  sizeof(kD12Wow));
-        TgSetRegValue(hKey, L"OpenGLDriverName",           REG_MULTI_SZ, kOgl,     sizeof(kOgl));
-        TgSetRegValue(hKey, L"OpenGLDriverNameWoW",        REG_MULTI_SZ, kOglWow,  sizeof(kOglWow));
+        TgEnsureOpenGlDriver(hKey, L"OpenGLDriverName",    kOgl,    sizeof(kOgl));
+        TgEnsureOpenGlDriver(hKey, L"OpenGLDriverNameWoW", kOglWow, sizeof(kOglWow));
         (void)ZwFlushKey(hKey);
         LogPrint("AddDevice: migrated legacy d3d10umd registry -> adreno740_d3d11umd.dll (Pure-DXVK v2.13)\n");
         LogFlush();
@@ -1502,6 +1521,24 @@ static VOID AllocRelease(A740_ALLOCATION *Al)
     if (Al == NULL || InterlockedDecrement(&Al->Refs) != 0) {
         return;
     }
+    if (Al->OnVidMmProcList && Al->VidMmOwnerProcess != NULL) {
+        A740_PROCESS *ownerProc = (A740_PROCESS *)InterlockedExchangePointer(
+            (PVOID volatile *)&Al->VidMmOwnerProcess, NULL);
+        if (ownerProc != NULL) {
+            KIRQL oldIrql;
+            KeAcquireSpinLock(&ownerProc->VmLock, &oldIrql);
+            if (Al->OnVidMmProcList) {
+                RemoveEntryList(&Al->VidMmProcLink);
+                Al->OnVidMmProcList = FALSE;
+            }
+            KeReleaseSpinLock(&ownerProc->VmLock, oldIrql);
+        }
+    }
+    if (Al->Desc.kind == TOPAZGPU_ALLOC_VIDMM_BO && Al->Bo != NULL && Al->Bo->VidMmBacked) {
+        /* Only the genuine VidMm backing allocation may detach dxgmms2 pages; never let
+         * a TOPAZGPU_ALLOC_UMD shared/present wrapper rip backing out from under a live BO! */
+        MsmBoVidMmEvictPages(Al->Bo, Al, TRUE);
+    }
     AllocUnmapAperture(Al);
     AllocUnmapPt(Al);
     if (Al->Bo != NULL) {
@@ -1570,16 +1607,34 @@ static NTSTATUS APIENTRY TgCreateAllocation(const HANDLE hAdapter, DXGKARG_CREAT
         /* GDI texture surfaces (window redirection) get a BO so DWM on the UMD can sample them.
          * Never fabricate a private BO for bo==0 standard PRIMARY allocations created by win32k/dxgkrnl:
          * dxgmms2 owns their backing pages, so a private zero-filled BO would scan out pure black. */
-        if (al->Desc.bo == 0 && al->Desc.kind == TOPAZGPU_ALLOC_GDI &&
+        if (al->Desc.kind == TOPAZGPU_ALLOC_VIDMM_BO && al->Desc.bo != 0) {
+            al->Bo = MsmBoAcquireVidMmShell(al->Desc.bo, al->Size, al);
+            if (al->Bo == NULL) {
+                ExFreePoolWithTag(al, A740_POOL_TAG);
+                for (ULONG j = 0; j < i; j++) {
+                    AllocRelease((A740_ALLOCATION *)A->pAllocationInfo[j].hAllocation);
+                    A->pAllocationInfo[j].hAllocation = NULL;
+                }
+                return STATUS_INVALID_PARAMETER;
+            }
+        } else if (al->Desc.bo == 0 && al->Desc.kind == TOPAZGPU_ALLOC_GDI &&
             al->Desc.reserved[0] == D3DKMDT_GDISURFACE_TEXTURE &&
             d != NULL && ai->pPrivateDriverData != NULL &&
             ai->PrivateDriverDataSize >= sizeof(*d)) {
             al->Bo = MsmBoCreate(al->Size);
-            if (al->Bo != NULL) {
-                al->Desc.bo = al->Bo->Handle;
-                al->Desc.bo_offset = 0;
-                ((struct topazgpu_alloc *)ai->pPrivateDriverData)->bo = al->Desc.bo;
+            if (al->Bo == NULL) {
+                LogPrint("CreateAllocation: GDI texture MsmBoCreate(%llu) FAILED (%ux%u pitch=%u)\n",
+                         (ULONGLONG)al->Size, al->Desc.width, al->Desc.height, al->Desc.pitch);
+                ExFreePoolWithTag(al, A740_POOL_TAG);
+                for (ULONG j = 0; j < i; j++) {
+                    AllocRelease((A740_ALLOCATION *)A->pAllocationInfo[j].hAllocation);
+                    A->pAllocationInfo[j].hAllocation = NULL;
+                }
+                return STATUS_NO_MEMORY;
             }
+            al->Desc.bo = al->Bo->Handle;
+            al->Desc.bo_offset = 0;
+            ((struct topazgpu_alloc *)ai->pPrivateDriverData)->bo = al->Desc.bo;
         } else if (al->Desc.bo != 0) {
             SIZE_T checkSize = al->Desc.size != 0 ? (SIZE_T)al->Desc.size : PAGE_SIZE;
             al->Bo = MsmBoAcquire(al->Desc.bo);
@@ -1614,6 +1669,16 @@ static NTSTATUS APIENTRY TgCreateAllocation(const HANDLE hAdapter, DXGKARG_CREAT
             ai->SupportedWriteSegmentSet = 0;
             ai->EvictionSegmentSet = 0;
             ai->Flags.ExistingSysMem = 1;
+            ai->Flags.Cached = 1;
+        } else if (al->Desc.kind == TOPAZGPU_ALLOC_VIDMM_BO) {
+            /* WDDM 2.7 VidMm-managed GPU BO: dxgmms2 owns demand-zero pageable system memory,
+             * Task Manager per-process Shared GPU Memory accounting, and Evict/MakeResident paging. */
+            ai->Size = al->Size;
+            ai->PreferredSegment.Value = 0;
+            ai->PreferredSegment.SegmentId0 = 1;
+            ai->SupportedReadSegmentSet = 1;
+            ai->SupportedWriteSegmentSet = 1;
+            ai->EvictionSegmentSet = 1;
             ai->Flags.Cached = 1;
         } else {
             /* Avoid 2x RAM double-allocation in dxgmms2 for UMD-owned non-primary/non-present shared surfaces:
@@ -1675,11 +1740,20 @@ static NTSTATUS APIENTRY TgDescribeAllocation(const HANDLE hAdapter, DXGKARG_DES
     }
     A->PrivateDriverFormatAttribute = 0;
     A->Rotation = D3DDDI_ROTATION_IDENTITY;
-    if ((al->Desc.flags & TOPAZGPU_ALLOC_F_PRIMARY) != 0u && ++descLog <= 20u) {
-        LogPrint("DescribeAllocation src=%u %ux%u fmt=%u hz=%u/%u kind=%u fl=0x%x\n",
+    if ((al->Desc.flags & TOPAZGPU_ALLOC_F_PRIMARY) != 0u) {
+        ULONG rot = (al->Desc.flags & TOPAZGPU_ALLOC_ROT_MASK) >> TOPAZGPU_ALLOC_ROT_SHIFT;
+        if (rot >= 1u && rot <= 4u) {
+            A->Rotation = (D3DDDI_ROTATION)rot;
+        } else if (A->Flags.CheckDisplayMode) {
+            A->Rotation = DispGetSourceRotation(al->Desc.vidpn);
+        }
+    }
+    if ((al->Desc.flags & TOPAZGPU_ALLOC_F_PRIMARY) != 0u &&
+        (++descLog <= 20u || A->Rotation != D3DDDI_ROTATION_IDENTITY)) {
+        LogPrint("DescribeAllocation src=%u %ux%u fmt=%u hz=%u/%u rot=%u kind=%u fl=0x%x\n",
                  al->Desc.vidpn, A->Width, A->Height, (ULONG)A->Format,
                  A->RefreshRate.Numerator, A->RefreshRate.Denominator,
-                 al->Desc.kind, A->Flags.Value);
+                 (ULONG)A->Rotation, al->Desc.kind, A->Flags.Value);
     }
     return STATUS_SUCCESS;
 }
@@ -1720,16 +1794,36 @@ static NTSTATUS APIENTRY TgGetStandardAllocationDriverData(const HANDLE hAdapter
         d.height = A->pCreateGdiSurfaceData->Height;
         d.format = A->pCreateGdiSurfaceData->Format;
         d.reserved[0] = A->pCreateGdiSurfaceData->Type;
-        A->pCreateGdiSurfaceData->Pitch = d.width * 4;
+        /* Adreno 740 / Turnip linear 2D textures require 256-byte row pitch alignment
+         * (e.g. 3048x2032 -> pitch 12288, size 24,969,216 B; 1524x1016 -> pitch 6144).
+         * Without alignment, DWM's OpenResource import of GDI redirection textures
+         * (such as desktop wallpaper) fails with VK_ERROR_INVALID_EXTERNAL_HANDLE. */
+        if (d.width <= 16384u &&
+            (A->pCreateGdiSurfaceData->Type == D3DKMDT_GDISURFACE_TEXTURE ||
+             A->pCreateGdiSurfaceData->Type == D3DKMDT_GDISURFACE_TEXTURE_CPUVISIBLE ||
+             A->pCreateGdiSurfaceData->Type == D3DKMDT_GDISURFACE_TEXTURE_CROSSADAPTER)) {
+            d.pitch = (d.width * 4u + 255u) & ~255u;
+        } else {
+            d.pitch = d.width * 4u;
+        }
+        A->pCreateGdiSurfaceData->Pitch = d.pitch;
         break;
     default:
         return STATUS_NOT_SUPPORTED;
     }
-    if (d.width > 16384u || d.height > 16384u) {
+    if (d.width == 0u || d.height == 0u || d.width > 16384u || d.height > 16384u) {
         return STATUS_INVALID_PARAMETER;
     }
-    d.pitch = d.width * 4;
-    d.size = d.pitch * d.height;
+    if (d.pitch == 0u) {
+        d.pitch = d.width * 4u;
+    }
+    {
+        ULONGLONG sz64 = (ULONGLONG)d.pitch * (ULONGLONG)d.height;
+        if (sz64 == 0ULL || sz64 > 0x20000000ULL) {
+            return STATUS_INVALID_PARAMETER;
+        }
+        d.size = (unsigned)sz64;
+    }
     if (A->pAllocationPrivateDriverData != NULL) {
         RtlCopyMemory(A->pAllocationPrivateDriverData, &d, sizeof(d));
     }
@@ -1782,6 +1876,18 @@ static NTSTATUS APIENTRY TgOpenAllocation(const HANDLE hDevice, const DXGKARG_OP
                 A->pOpenAllocation[j].hDeviceSpecificAllocation = NULL;
             }
             return STATUS_INVALID_HANDLE;
+        }
+        if (al->Desc.kind == TOPAZGPU_ALLOC_VIDMM_BO && A->Flags.Create && al->Bo != NULL) {
+            al->VidMmOwnerProcess = d->Process;
+            if (d->Process != NULL && !al->OnVidMmProcList) {
+                KIRQL oldIrql;
+                KeAcquireSpinLock(&d->Process->VmLock, &oldIrql);
+                if (!al->OnVidMmProcList) {
+                    InsertTailList(&d->Process->VidMmAllocs, &al->VidMmProcLink);
+                    al->OnVidMmProcList = TRUE;
+                }
+                KeReleaseSpinLock(&d->Process->VmLock, oldIrql);
+            }
         }
         A->pOpenAllocation[i].hDeviceSpecificAllocation = al;
     }
@@ -1850,19 +1956,20 @@ static NTSTATUS APIENTRY TgPresent(const HANDLE hContext, DXGKARG_PRESENT *A)
          * mid-frame before the client finishes drawing (e.g. missing top/bottom UI bars).
          * Wait on the source BO's in-flight producer GPU fence before releasing the buffer
          * to dxgkrnl/DWM; never block DWM's own direct Flip path. */
-        if (A->Flags.RedirectedFlip && src != NULL && src->hDeviceSpecificAllocation != NULL &&
-            KeGetCurrentIrql() == PASSIVE_LEVEL) {
+        if (A->Flags.RedirectedFlip && src != NULL && src->hDeviceSpecificAllocation != NULL) {
             A740_ALLOCATION *srcAl = (A740_ALLOCATION *)src->hDeviceSpecificAllocation;
             if (srcAl->Bo != NULL) {
-                ULONG waitFence = MsmBoMaxInFlightFence(srcAl->Bo);
+                ULONG waitFence = KeGetCurrentIrql() == PASSIVE_LEVEL ? MsmPresentFence(srcAl) : 0u;
                 if (waitFence != 0u && !HwIsFenceDonePublic(waitFence)) {
                     static ULONG s_RedirWaitLogs = 0u;
-                    (void)HwWaitFenceEx(waitFence, 100u, FALSE);
+                    if (!HwWaitFenceEx(waitFence, 100u, FALSE))
+                        return HwWedged() ? STATUS_DEVICE_HARDWARE_ERROR : STATUS_IO_TIMEOUT;
                     if (++s_RedirWaitLogs <= 8u) {
                         LogPrint("ddi: RedirectedFlip synced producer fence=%u bo=%u (%ux%u)\n",
                                  waitFence, srcAl->Bo->Handle, srcAl->Desc.width, srcAl->Desc.height);
                     }
                 }
+                MsmMarkRedirected(srcAl->Bo);
             }
         }
         return STATUS_SUCCESS;
@@ -1905,6 +2012,17 @@ static NTSTATUS APIENTRY TgPresent(const HANDLE hContext, DXGKARG_PRESENT *A)
         }
         if (c->Op == A740_CMD_BLT && c->Src == NULL) {
             c->Op = A740_CMD_NOP;
+        }
+        /* Legacy BitBlt swapchains (Composed: Copy with GPU GDI, e.g. Flutter/ANGLE/FlClash):
+         * Wait for the source BO's in-flight producer GPU fence on the calling app's own thread
+         * at PASSIVE_LEVEL before dxgkrnl submits A740_CMD_BLT onto Node 0, so a slow client
+         * GPU frame never blocks EngThread (DWM Node 0 / Paging Node 1 / 3D-VA Node 2). */
+        if (c->Op == A740_CMD_BLT && c->Src->Bo != NULL &&
+            KeGetCurrentIrql() == PASSIVE_LEVEL) {
+            ULONG waitFence = MsmPresentFence(c->Src);
+            if (waitFence != 0u && !HwIsFenceDonePublic(waitFence)) {
+                (void)HwWaitFenceEx(waitFence, 250u, FALSE);
+            }
         }
     }
     if (c->Op != A740_CMD_NOP && A->pPatchLocationListOut != NULL && A->PatchLocationListOutSize >= 2u &&
@@ -2089,12 +2207,46 @@ static NTSTATUS APIENTRY TgBuildPagingBuffer(const HANDLE hAdapter, DXGKARG_BUIL
             u->PageTableAddress.CpuVirtual != NULL &&
             u->pPageTableEntries != NULL) {
             volatile ULONGLONG *pt = (volatile ULONGLONG *)u->PageTableAddress.CpuVirtual;
+            A740_ALLOCATION *vidMmAl = NULL;
+            BOOLEAN vidMmAlAddedRef = FALSE;
+            if (u->PageTableLevel == 0u && u->hAllocation != NULL) {
+                A740_ALLOCATION *cand = (A740_ALLOCATION *)u->hAllocation;
+                if (cand->Desc.kind == TOPAZGPU_ALLOC_VIDMM_BO && cand->Bo != NULL && cand->Bo->VidMmBacked) {
+                    vidMmAl = cand;
+                }
+            } else if (u->PageTableLevel == 0u && u->hAllocation == NULL && proc != NULL &&
+                       u->FirstPteVirtualAddress != 0ULL && !u->pPageTableEntries[0].Valid) {
+                /* Fallback: dxgmms2 may pass hAllocation==NULL when invalidating PTEs on eviction/unmap */
+                KIRQL oldIrql;
+                KeAcquireSpinLock(&proc->VmLock, &oldIrql);
+                for (PLIST_ENTRY e = proc->VidMmAllocs.Flink; e != &proc->VidMmAllocs; e = e->Flink) {
+                    A740_ALLOCATION *cand = CONTAINING_RECORD(e, A740_ALLOCATION, VidMmProcLink);
+                    if (cand->VidMmGpuVa != 0ULL &&
+                        u->FirstPteVirtualAddress >= cand->VidMmGpuVa &&
+                        u->FirstPteVirtualAddress < cand->VidMmGpuVa + (ULONGLONG)cand->Size) {
+                        LONG prevRefs = InterlockedCompareExchange(&cand->Refs, 0, 0);
+                        while (prevRefs > 0) {
+                            LONG cur = InterlockedCompareExchange(&cand->Refs, prevRefs + 1, prevRefs);
+                            if (cur == prevRefs) {
+                                vidMmAl = cand;
+                                vidMmAlAddedRef = TRUE;
+                                break;
+                            }
+                            prevRefs = cur;
+                        }
+                        if (vidMmAl != NULL) {
+                            break;
+                        }
+                    }
+                }
+                KeReleaseSpinLock(&proc->VmLock, oldIrql);
+            }
             for (UINT idx = 0; idx < u->NumPageTableEntries; idx++) {
                 if (u->StartIndex + idx >= A740_PT_ENTRIES) {
                     break;
                 }
                 const DXGK_PTE *pte = &u->pPageTableEntries[u->Flags.Repeat ? 0u : idx];
-                ULONGLONG pfn = pte->PageAddress + (u->Flags.Repeat ? (ULONGLONG)idx : 0ULL);
+                ULONGLONG pfn = pte->PageAddress;
                 ULONGLONG pa = pfn << PAGE_SHIFT;
                 ULONGLONG desc = A740BuildArm64Pte(pa, u->PageTableLevel,
                                                   (int)pte->Valid, (int)pte->Zero,
@@ -2102,8 +2254,9 @@ static NTSTATUS APIENTRY TgBuildPagingBuffer(const HANDLE hAdapter, DXGKARG_BUIL
                                                   (int)pte->CacheCoherent);
                 pt[u->StartIndex + idx] = desc;
 
-                /* Track leaf VA->PA mappings in the isolated per-process VM space */
-                if (u->PageTableLevel == 0u && proc != NULL && u->FirstPteVirtualAddress != 0ULL) {
+                /* Track leaf VA->PA mappings in the isolated per-process VM space (skip VidMm BOs
+                 * whose PFNs are mapped directly into the hardware SMMU A740_AS page tables). */
+                if (vidMmAl == NULL && u->PageTableLevel == 0u && proc != NULL && u->FirstPteVirtualAddress != 0ULL) {
                     ULONGLONG gpuVa = u->FirstPteVirtualAddress + ((ULONGLONG)idx << PAGE_SHIFT);
                     KIRQL oldIrql;
                     KeAcquireSpinLock(&proc->VmLock, &oldIrql);
@@ -2119,11 +2272,64 @@ static NTSTATUS APIENTRY TgBuildPagingBuffer(const HANDLE hAdapter, DXGKARG_BUIL
                     KeReleaseSpinLock(&proc->VmLock, oldIrql);
                 }
             }
-            /* WDDM 2.x GpuMmu standard surfaces (primary, shadow, staging/BitBlt redirection,
-             * CPU-visible GDI): dxgmms2 delivers backing system-memory PFNs via UPDATE_PAGE_TABLE
-             * instead of MAP_APERTURE_SEGMENT. Build a locked MDL and map PtVa so AllocPixels()
-             * + EngThread Blt() + 120Hz DispScanoutWork() read/write the exact pages win32k/DWM use. */
-            if (u->PageTableLevel == 0u && u->hAllocation != NULL) {
+            /* WDDM 2.x GpuMmu standard surfaces & VidMm-backed GEM BOs */
+            if (vidMmAl != NULL) {
+                A740_ALLOCATION *ptAl = vidMmAl;
+                if (ptAl->Size >= PAGE_SIZE && ptAl->Size <= 0x20000000ULL &&
+                    (ptAl->VidMmOwnerProcess == NULL || proc == ptAl->VidMmOwnerProcess)) {
+                    SIZE_T totalPages = ptAl->Size >> PAGE_SHIFT;
+                    SIZE_T startPage = (SIZE_T)(u->AllocationOffsetInBytes >> PAGE_SHIFT);
+                    const DXGK_PTE *firstPte = &u->pPageTableEntries[0];
+                    if (firstPte->Valid) {
+                        if (startPage == 0 && u->FirstPteVirtualAddress != 0ULL) {
+                            ptAl->VidMmGpuVa = u->FirstPteVirtualAddress;
+                        }
+                        if (ptAl->PtMdl == NULL) {
+                            PMDL m = IoAllocateMdl(NULL, (ULONG)ptAl->Size, FALSE, FALSE, NULL);
+                            if (m != NULL) {
+                                m->MdlFlags |= MDL_PAGES_LOCKED;
+                                RtlZeroMemory(MmGetMdlPfnArray(m), totalPages * sizeof(PFN_NUMBER));
+                                ptAl->PtMdl = m;
+                                ptAl->PtMappedPages = 0;
+                            }
+                        }
+                        if (ptAl->PtMdl != NULL) {
+                            PPFN_NUMBER pfns = MmGetMdlPfnArray(ptAl->PtMdl);
+                            BOOLEAN pfnOk = TRUE;
+                            for (UINT idx = 0; idx < u->NumPageTableEntries; idx++) {
+                                SIZE_T pg = startPage + (SIZE_T)idx;
+                                if (pg >= totalPages) {
+                                    break;
+                                }
+                                const DXGK_PTE *pte = &u->pPageTableEntries[u->Flags.Repeat ? 0u : idx];
+                                PFN_NUMBER pfn = (PFN_NUMBER)pte->PageAddress;
+                                if (pte->Valid && pfn != 0) {
+                                    if ((ULONGLONG)pfn >= (1ULL << 24)) {
+                                        pfnOk = FALSE;
+                                        break;
+                                    }
+                                    if (pfns[pg] == 0) {
+                                        ptAl->PtMappedPages++;
+                                    }
+                                    pfns[pg] = pfn;
+                                }
+                            }
+                            if (pfnOk && ptAl->PtMappedPages >= totalPages) {
+                                MsmBoVidMmCommitPages(ptAl->Bo, ptAl, ptAl->PtMdl);
+                            }
+                        }
+                    } else if (ptAl->PtMappedPages > 0 || ptAl->Bo->VidMmResident) {
+                        MsmBoVidMmEvictPages(ptAl->Bo, ptAl, FALSE);
+                        if (ptAl->PtMdl != NULL) {
+                            RtlZeroMemory(MmGetMdlPfnArray(ptAl->PtMdl), totalPages * sizeof(PFN_NUMBER));
+                        }
+                        ptAl->PtMappedPages = 0;
+                    }
+                }
+                if (vidMmAlAddedRef) {
+                    AllocRelease(vidMmAl);
+                }
+            } else if (u->PageTableLevel == 0u && u->hAllocation != NULL) {
                 A740_ALLOCATION *ptAl = (A740_ALLOCATION *)u->hAllocation;
                 if (ptAl->Bo == NULL && ptAl->Size >= PAGE_SIZE &&
                     ptAl->Size <= (64ULL * 1024ULL * 1024ULL) &&
@@ -2153,7 +2359,7 @@ static NTSTATUS APIENTRY TgBuildPagingBuffer(const HANDLE hAdapter, DXGKARG_BUIL
                                     break;
                                 }
                                 const DXGK_PTE *pte = &u->pPageTableEntries[u->Flags.Repeat ? 0u : idx];
-                                PFN_NUMBER pfn = (PFN_NUMBER)(pte->PageAddress + (u->Flags.Repeat ? (ULONGLONG)idx : 0ULL));
+                                PFN_NUMBER pfn = (PFN_NUMBER)pte->PageAddress;
                                 if (pte->Valid && pfn != 0) {
                                     if (pfns[pg] == 0) {
                                         ptAl->PtMappedPages++;
@@ -2193,9 +2399,21 @@ static NTSTATUS APIENTRY TgBuildPagingBuffer(const HANDLE hAdapter, DXGKARG_BUIL
         }
         break;
     }
+    case DXGK_OPERATION_NOTIFY_RESIDENCY: {
+        A740_ALLOCATION *nrAl = (A740_ALLOCATION *)A->NotifyResidency.hAllocation;
+        if (nrAl != NULL && nrAl->Desc.kind == TOPAZGPU_ALLOC_VIDMM_BO &&
+            nrAl->Bo != NULL && nrAl->Bo->VidMmBacked &&
+            !A->NotifyResidency.Resident) {
+            MsmBoVidMmEvictPages(nrAl->Bo, nrAl, FALSE);
+            if (nrAl->PtMdl != NULL) {
+                RtlZeroMemory(MmGetMdlPfnArray(nrAl->PtMdl), (nrAl->Size >> PAGE_SHIFT) * sizeof(PFN_NUMBER));
+            }
+            nrAl->PtMappedPages = 0;
+        }
+        break;
+    }
     case DXGK_OPERATION_COPY_PAGE_TABLE_ENTRIES:
     case DXGK_OPERATION_UPDATE_CONTEXT_ALLOCATION:
-    case DXGK_OPERATION_NOTIFY_RESIDENCY:
     case DXGK_OPERATION_SIGNAL_MONITORED_FENCE:
         break;
     default:
@@ -2234,6 +2452,7 @@ static NTSTATUS APIENTRY TgCreateProcess(const HANDLE hAdapter, DXGKARG_CREATEPR
     p->IsVmProcess = (BOOLEAN)(A->Flags.VirtualMachineProcess != 0u);
     p->IsLinuxVm = FALSE;
     KeInitializeSpinLock(&p->VmLock);
+    InitializeListHead(&p->VidMmAllocs);
     A740VmInit(&p->Vm, asid, p->Ttbr0Pa);
     A->hKmdProcess = p;
     if (++cpLog <= 32u || p->IsVmProcess || p->IsCritical) {
@@ -2250,6 +2469,19 @@ static NTSTATUS APIENTRY TgDestroyProcess(const HANDLE hAdapter, const HANDLE hK
     A740_PROCESS *p = (A740_PROCESS *)hKmdProcess;
     UNREFERENCED_PARAMETER(hAdapter);
     if (p != NULL) {
+        /* Detach any surviving VidMm allocations from this process list before freeing p
+         * so later AllocRelease() never touches a freed A740_PROCESS::VmLock. */
+        {
+            KIRQL oldIrql;
+            KeAcquireSpinLock(&p->VmLock, &oldIrql);
+            while (!IsListEmpty(&p->VidMmAllocs)) {
+                PLIST_ENTRY e = RemoveHeadList(&p->VidMmAllocs);
+                A740_ALLOCATION *al = CONTAINING_RECORD(e, A740_ALLOCATION, VidMmProcLink);
+                al->OnVidMmProcList = FALSE;
+                InterlockedExchangePointer((PVOID volatile *)&al->VidMmOwnerProcess, NULL);
+            }
+            KeReleaseSpinLock(&p->VmLock, oldIrql);
+        }
         if (p->As != NULL) {
             HwAsRelease(p->As);
             p->As = NULL; /* The address space owns the ASID through retirement. */
@@ -2957,7 +3189,7 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
         g_IoctlSlots[i].PendingRequest = NULL;
         g_IoctlSlots[i].Stopping = 0;
     }
-    LogPrint("==== Adreno 732 (SM7675 / uke) WDDM 2.7 KMD (SharkyWoA Base) ====\n");
+    LogPrint("==== Adreno 732 (SM7675 / uke) WDDM 2.7 KMD v2.19.4.0 (SharkyWoA Base) ====\n");
     if (RegistryPath != NULL && RegistryPath->Buffer != NULL) {
         UNICODE_STRING subName;
         OBJECT_ATTRIBUTES oaSvc, oaParam;
@@ -2996,7 +3228,7 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
         }
     }
 #else
-    LogPrint("==== Adreno 740 WDDM 2.7 KMD v2.13.4-v278 (Syncobj FIFO Fence + Contiguous Timeline + Mainline a7xx_submit) ====\n");
+    LogPrint("==== Adreno 740 WDDM 2.7 KMD v2.19.4.0 (VidMm BO) ====\n");
 #endif
     LogFlush();
     MsmInit();

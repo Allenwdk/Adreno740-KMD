@@ -358,9 +358,9 @@ uint32_t a740_dp_build_supported_modes(const uint8_t *edid, size_t len,
                         unsigned pos = 4U;
                         unsigned end = (unsigned)dtd_off;
                         while (pos < end) {
-                            uint8_t hdr = blk[pos++];
-                            uint8_t tag = (uint8_t)((hdr >> 5) & 0x07U);
-                            uint8_t db_len = (uint8_t)(hdr & 0x1FU);
+                            uint8_t block_header = blk[pos++];
+                            uint8_t tag = (uint8_t)((block_header >> 5) & 0x07U);
+                            uint8_t db_len = (uint8_t)(block_header & 0x1FU);
                             if (pos + (unsigned)db_len > end) break;
                             if (tag == 2U) {
                                 for (unsigned j = 0U; j < (unsigned)db_len; j++) {
@@ -1297,6 +1297,7 @@ static BOOLEAN UkeUsbPhyRouteDpAux(LONG Lane)
 }
 #endif
 
+#ifndef ADRENO_TARGET_UKE
 /*
  * Check whether SM8550 DWC3 USB30 host controller (0x0A600000) is active with
  * an attached/training USB 2.0 (PORTSC0) or USB 3.0 (PORTSC1) hub/device.
@@ -1353,6 +1354,7 @@ static BOOLEAN DpDetectUsbDeviceAttached(DP_KERNEL_IO_CTX *k)
              mstr, snps, cmd, p0, p1, p1Pls, attached ? 1u : 0u);
     return attached;
 }
+#endif
 
 static VOID DpProcessAltModeEvent(const A740_DP_ALTMODE_EVENT *ev)
 {
