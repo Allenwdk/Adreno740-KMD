@@ -119,6 +119,17 @@ typedef struct _A740_BO_VMA {
     BOOLEAN    WsiCompositor; /* Proven Ring 0 reader of a published image. */
 } A740_BO_VMA;
 
+typedef struct _A740_BO_VMBIND {
+    LIST_ENTRY Link;       /* Linked into Bo->VmBinds (protected by g_BoLock) */
+    LIST_ENTRY GlobalLink; /* Linked into g_VmBinds (protected by g_BoLock) */
+    A740_AS   *As;         /* Referenced A740_AS */
+    ULONGLONG  Iova;       /* Page-aligned GPU VA start */
+    SIZE_T     ObjOffset;  /* Page-aligned byte offset into Bo->Mdl */
+    SIZE_T     Range;      /* Page-aligned byte length */
+    BOOLEAN    ReadOnly;
+    BOOLEAN    PtesMapped; /* TRUE while SMMU PTEs currently point to Bo->Mdl */
+} A740_BO_VMBIND;
+
 #define A740_BO_MAX_ACTIVE_ASIDS 4u
 
 typedef struct _A740_BO {
@@ -143,6 +154,7 @@ typedef struct _A740_BO {
     BOOLEAN    IsCompositorBo; /* Allocated by DWM / critical compositor process */
     BOOLEAN    ScanoutHint;
     BOOLEAN    HasVmBind;      /* Mapped via DRM_MSM_VM_BIND sparse op (never evict) */
+    BOOLEAN    DeferredFree;   /* Deferred final release queued from fault-dump path under g_HwLock */
     BOOLEAN    VidMmBacked;    /* Physical pages owned/paged by Windows dxgmms2 (never TgFreePhysicalMdl) */
     struct _A740_ALLOCATION *VidMmBackingAlloc; /* Owner of the borrowed MDL, under g_BoLock. */
     BOOLEAN    VidMmResident;  /* TRUE while dxgmms2 has committed all PFNs via UPDATE_PAGE_TABLE */
@@ -174,6 +186,7 @@ typedef struct _A740_BO {
     volatile ULONG SubmitPins; /* Count of in-flight Submit() calls between Phase 1 and Phase 3 */
     LIST_ENTRY Maps;
     LIST_ENTRY Vmas;
+    LIST_ENTRY VmBinds;    /* Active DRM_MSM_VM_BIND mappings referencing this BO's MDL */
     LIST_ENTRY Owners;     /* Per-BO BO_OWN list (O(1) GEM_CLOSE / GEM_OPEN ownership checks) */
     CHAR       Name[32];
     ULONG      MetadataLen;
@@ -454,6 +467,8 @@ VOID     MsmClearAllMdssIovas(VOID);
 A740_BO *MsmBoAcquire(A740_ALLOCATION *Allocation);
 VOID     MsmBoRelease(A740_BO *Bo, A740_ALLOCATION *Allocation);
 PVOID    MsmBoMapKernelVa(A740_BO *Bo);
+PVOID    MsmBoPinKernelVa(A740_BO *Bo);
+VOID     MsmBoUnpinKernelVa(A740_BO *Bo);
 ULONG    MsmPresentFence(A740_ALLOCATION *Al);
 BOOLEAN  MsmTryPresentReady(A740_ALLOCATION *Al);
 VOID     MsmMarkRedirected(A740_BO *Bo);

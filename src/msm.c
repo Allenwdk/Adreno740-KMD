@@ -52,6 +52,8 @@ typedef struct _A740_SUBMITQUEUE {
 } A740_SUBMITQUEUE;
 
 static KMUTEX           g_BoLock;
+static KMUTEX           g_VmBindLock; /* Lock order: VidMmLock -> g_VmBindLock -> g_BoLock -> (drop g_BoLock) -> As->Lock */
+static PETHREAD volatile g_VmBindLockOwner = NULL;
 static KMUTEX           g_CrossRingSubmitLock;
 static KSPIN_LOCK       g_SubmitSlabLock;
 static UCHAR           *g_SubmitSlabs[SUBMIT_SLAB_SLOTS];
@@ -61,6 +63,7 @@ static KMUTEX           g_SyncLock;
 static KEVENT           g_SyncEvent;
 static A740_SYNCOBJ    *g_SyncObjs = NULL;
 static LIST_ENTRY       g_Bos;
+static LIST_ENTRY       g_VmBinds;
 static LIST_ENTRY       g_DontNeedLru;
 static LIST_ENTRY       g_SharedBos;
 static LIST_ENTRY       g_Owns;
@@ -301,6 +304,8 @@ VOID MsmInit(VOID)
     InitializeListHead(&g_ScanoutWaitList);
     KeInitializeDpc(&g_ScanoutWakeDpc, MsmScanoutDpc, NULL);
     KeInitializeMutex(&g_BoLock, 0);
+    KeInitializeMutex(&g_VmBindLock, 0);
+    InterlockedExchangePointer((PVOID volatile *)&g_VmBindLockOwner, NULL);
     KeInitializeMutex(&g_CrossRingSubmitLock, 0);
     KeInitializeSpinLock(&g_SubmitSlabLock);
     KeInitializeMutex(&g_SyncLock, 0);
@@ -308,6 +313,7 @@ VOID MsmInit(VOID)
     g_SyncObjs = (A740_SYNCOBJ *)ExAllocatePool2(POOL_FLAG_NON_PAGED,
                                                  sizeof(A740_SYNCOBJ) * SYNCOBJ_MAX, A740_POOL_TAG);
     InitializeListHead(&g_Bos);
+    InitializeListHead(&g_VmBinds);
     InitializeListHead(&g_DontNeedLru);
     InitializeListHead(&g_SharedBos);
     InitializeListHead(&g_Owns);
@@ -524,6 +530,113 @@ static VOID BoUnmapDetachedVmas(PLIST_ENTRY VmaList, SIZE_T Size)
         }
         ExFreePoolWithTag(v, A740_POOL_TAG);
     }
+}
+
+static VOID VmBindLockAcquire(VOID)
+{
+    KeWaitForSingleObject(&g_VmBindLock, Executive, KernelMode, FALSE, NULL);
+    InterlockedExchangePointer((PVOID volatile *)&g_VmBindLockOwner, KeGetCurrentThread());
+}
+
+static VOID VmBindLockRelease(VOID)
+{
+    InterlockedExchangePointer((PVOID volatile *)&g_VmBindLockOwner, NULL);
+    KeReleaseMutex(&g_VmBindLock, FALSE);
+}
+
+static BOOLEAN VmBindLockHeldByCurrentThread(VOID)
+{
+    return (PETHREAD)InterlockedCompareExchangePointer((PVOID volatile *)&g_VmBindLockOwner, NULL, NULL) ==
+           KeGetCurrentThread();
+}
+
+/* Free (and optionally unmap) detached A740_BO_VMBIND entries OUTSIDE g_BoLock.
+ * Callers passing UnmapPtes=TRUE must hold g_VmBindLock so concurrent VM_BIND ops cannot
+ * reuse the same IOVA range while PTEs are being unmapped. */
+static VOID VmBindFreeDetached(PLIST_ENTRY Detached, BOOLEAN UnmapPtes)
+{
+    while (!IsListEmpty(Detached)) {
+        PLIST_ENTRY e = RemoveHeadList(Detached);
+        A740_BO_VMBIND *vb = CONTAINING_RECORD(e, A740_BO_VMBIND, Link);
+        if (vb->As != NULL) {
+            if (UnmapPtes && vb->PtesMapped && vb->Range > 0) {
+                HwAsUnmap(vb->As, vb->Iova, vb->Range);
+            }
+            HwAsRelease(vb->As);
+        }
+        ExFreePoolWithTag(vb, A740_POOL_TAG);
+    }
+}
+
+/* Detach every active VM_BIND entry belonging to Bo under g_VmBindLock + g_BoLock. */
+static VOID BoDetachAllVmBindsLocked(A740_BO *Bo, PLIST_ENTRY OutList)
+{
+    InitializeListHead(OutList);
+    while (!IsListEmpty(&Bo->VmBinds)) {
+        PLIST_ENTRY e = RemoveHeadList(&Bo->VmBinds);
+        A740_BO_VMBIND *vb = CONTAINING_RECORD(e, A740_BO_VMBIND, Link);
+        RemoveEntryList(&vb->GlobalLink);
+        InsertTailList(OutList, &vb->Link);
+    }
+    Bo->HasVmBind = FALSE;
+}
+
+/* Trim, split, or remove any tracked VM_BIND entries in As overlapping [Start, Start + Range).
+ * Called with g_VmBindLock and g_BoLock HELD. Removed entries are returned in OutDetached
+ * for release outside g_BoLock. */
+static NTSTATUS VmBindTrimRangeLocked(A740_AS *As, ULONGLONG Start, SIZE_T Range, PLIST_ENTRY OutDetached)
+{
+    ULONGLONG u = Start;
+    ULONGLONG v = Start + (ULONGLONG)Range;
+    PLIST_ENTRY e, next;
+
+    InitializeListHead(OutDetached);
+    if (As == NULL || Range == 0 || v < u) {
+        return STATUS_SUCCESS;
+    }
+
+    for (e = g_VmBinds.Flink; e != &g_VmBinds; e = next) {
+        A740_BO_VMBIND *vb = CONTAINING_RECORD(e, A740_BO_VMBIND, GlobalLink);
+        next = e->Flink;
+        if (vb->As != As) {
+            continue;
+        }
+        ULONGLONG a = vb->Iova;
+        ULONGLONG b = vb->Iova + (ULONGLONG)vb->Range;
+        if (v <= a || u >= b) {
+            continue;
+        }
+        if (u <= a && v >= b) {
+            RemoveEntryList(&vb->Link);
+            RemoveEntryList(&vb->GlobalLink);
+            InsertTailList(OutDetached, &vb->Link);
+        } else if (u <= a && v < b) {
+            SIZE_T delta = (SIZE_T)(v - a);
+            vb->Iova = v;
+            vb->ObjOffset += delta;
+            vb->Range -= delta;
+        } else if (u > a && v >= b) {
+            vb->Range = (SIZE_T)(u - a);
+        } else {
+            A740_BO_VMBIND *tail = (A740_BO_VMBIND *)ExAllocatePool2(POOL_FLAG_NON_PAGED,
+                                                                     sizeof(*tail), A740_POOL_TAG);
+            if (tail == NULL) {
+                return STATUS_NO_MEMORY;
+            }
+            HwAsAddRef(As);
+            tail->As = As;
+            tail->Iova = v;
+            tail->ObjOffset = vb->ObjOffset + (SIZE_T)(v - a);
+            tail->Range = (SIZE_T)(b - v);
+            tail->ReadOnly = vb->ReadOnly;
+            tail->PtesMapped = vb->PtesMapped;
+            vb->Range = (SIZE_T)(u - a);
+            InsertHeadList(&vb->Link, &tail->Link);
+            InsertHeadList(&vb->GlobalLink, &tail->GlobalLink);
+            next = tail->GlobalLink.Flink;
+        }
+    }
+    return STATUS_SUCCESS;
 }
 
 /* Detach maps matching OnlyProcess (or all if NULL) into OutList while holding g_BoLock */
@@ -783,7 +896,7 @@ static VOID BoFreeEvictBacking(PVOID Section, PUCHAR Bitmap);
  * for fence wait, SMMU unmaps, user unmaps, and physical page free (fine-grained locking!). */
 static VOID BoFreeLockedEx(A740_BO *Bo, BOOLEAN ForceCleanup, BOOLEAN ReplaceWithDummy)
 {
-    LIST_ENTRY localMaps, localVmas;
+    LIST_ENTRY localMaps, localVmas, localVmBinds;
     PMDL mdl;
     PVOID kva;
     PVOID evictSec;
@@ -791,8 +904,11 @@ static VOID BoFreeLockedEx(A740_BO *Bo, BOOLEAN ForceCleanup, BOOLEAN ReplaceWit
     BOOLEAN wasEvicted;
     BOOLEAN vidMmBacked;
     BOOLEAN wasVidMmRes;
+    BOOLEAN deferVmBindDetach = FALSE;
     SIZE_T size;
     BOOLEAN contig;
+
+    InitializeListHead(&localVmBinds);
 
     if (!ForceCleanup) {
         NT_ASSERT(Bo->Refs == 0);
@@ -809,6 +925,13 @@ static VOID BoFreeLockedEx(A740_BO *Bo, BOOLEAN ForceCleanup, BOOLEAN ReplaceWit
     BoRemoveFromPurgeLruLocked(Bo);
     BoDetachMapsLocked(Bo, NULL, &localMaps);
     BoDetachAllVmasLocked(Bo, &localVmas);
+    if (!IsListEmpty(&Bo->VmBinds)) {
+        if (VmBindLockHeldByCurrentThread()) {
+            BoDetachAllVmBindsLocked(Bo, &localVmBinds);
+        } else {
+            deferVmBindDetach = TRUE;
+        }
+    }
     while (!IsListEmpty(&Bo->Owners)) {
         BO_OWN *o = CONTAINING_RECORD(Bo->Owners.Flink, BO_OWN, BoLink);
         RemoveEntryList(&o->Link);
@@ -852,11 +975,26 @@ static VOID BoFreeLockedEx(A740_BO *Bo, BOOLEAN ForceCleanup, BOOLEAN ReplaceWit
         else g_EvictedBytes = 0ULL;
         if (g_EvictedCount > 0u) g_EvictedCount--;
     }
-    ExFreePoolWithTag(Bo, A740_POOL_TAG);
+    if (!deferVmBindDetach) {
+        ExFreePoolWithTag(Bo, A740_POOL_TAG);
+    }
 
     /* Perform all expensive unmap + physical free operations OUTSIDE g_BoLock.
      * ReplaceWithDummy is TRUE only for forced teardown (MsmReleaseOwner / MsmCleanup). */
     KeReleaseMutex(&g_BoLock, FALSE);
+    if (deferVmBindDetach) {
+        /* Preserve strict lock order g_VmBindLock -> g_BoLock -> As->Lock while Bo is
+         * already unlisted from g_BoTable/g_Bos so no new VM_BIND can reference it. */
+        VmBindLockAcquire();
+        KeWaitForSingleObject(&g_BoLock, Executive, KernelMode, FALSE, NULL);
+        BoDetachAllVmBindsLocked(Bo, &localVmBinds);
+        KeReleaseMutex(&g_BoLock, FALSE);
+        VmBindFreeDetached(&localVmBinds, TRUE);
+        VmBindLockRelease();
+        ExFreePoolWithTag(Bo, A740_POOL_TAG);
+    } else if (!IsListEmpty(&localVmBinds)) {
+        VmBindFreeDetached(&localVmBinds, TRUE);
+    }
     if (mdssIova != 0u) {
         DispMdssUnmapIova(mdssIova);
     }
@@ -1314,6 +1452,45 @@ VOID MsmReleaseOwner(PVOID Owner)
                 KeWaitForSingleObject(&g_BoLock, Executive, KernelMode, FALSE, NULL);
             }
         }
+        /* Also sweep any remaining VM_BIND mappings referencing this dying device AS. */
+        BOOLEAN hasStrayVmBind = FALSE;
+        for (PLIST_ENTRY vbe = g_VmBinds.Flink; vbe != &g_VmBinds; vbe = vbe->Flink) {
+            A740_BO_VMBIND *vb = CONTAINING_RECORD(vbe, A740_BO_VMBIND, GlobalLink);
+            if (vb->As == devAs) {
+                hasStrayVmBind = TRUE;
+                break;
+            }
+        }
+        if (hasStrayVmBind) {
+            LIST_ENTRY strayVmBinds;
+            InitializeListHead(&strayVmBinds);
+            KeReleaseMutex(&g_BoLock, FALSE);
+            {
+                MSM_BO_FENCES set = { 0 };
+                BoGatherAsFences(&set, devAs);
+                NTSTATUS drainSt = BoWaitFences(&set, MsmPendingFence(&set, BoFenceDone),
+                                                A740Time100ns() + MSM_BO_IDLE_TICKS, TRUE);
+                if (NT_SUCCESS(drainSt)) {
+                    VmBindLockAcquire();
+                    KeWaitForSingleObject(&g_BoLock, Executive, KernelMode, FALSE, NULL);
+                    for (PLIST_ENTRY vbe = g_VmBinds.Flink, nextVbe; vbe != &g_VmBinds; vbe = nextVbe) {
+                        A740_BO_VMBIND *vb = CONTAINING_RECORD(vbe, A740_BO_VMBIND, GlobalLink);
+                        nextVbe = vbe->Flink;
+                        if (vb->As == devAs) {
+                            RemoveEntryList(&vb->Link);
+                            RemoveEntryList(&vb->GlobalLink);
+                            InsertTailList(&strayVmBinds, &vb->Link);
+                        }
+                    }
+                    KeReleaseMutex(&g_BoLock, FALSE);
+                    VmBindFreeDetached(&strayVmBinds, TRUE);
+                    VmBindLockRelease();
+                } else {
+                    LogPrint("msm: defer device VM_BIND teardown (GPU drain failed 0x%08x)\n", drainSt);
+                }
+            }
+            KeWaitForSingleObject(&g_BoLock, Executive, KernelMode, FALSE, NULL);
+        }
     }
     if (g_LastSubmitOwner == Owner) {
         g_LastSubmitOwner = NULL;
@@ -1406,6 +1583,8 @@ SIZE_T MsmShrinkPurge(SIZE_T TargetBytes)
              * NEW live BO out from under dwm.exe (0xC0000005 crash -> 1s black screen)! */
             if (cand->Madv == MSM_MADV_DONTNEED &&
                 !cand->VidMmBacked &&
+                !cand->HasVmBind &&
+                IsListEmpty(&cand->VmBinds) &&
                 cand->Mdl != NULL &&
                 cand->Refs == 1 &&
                 cand->SubmitPins == 0u && cand->DmaBufPins == 0u &&
@@ -1488,6 +1667,7 @@ SIZE_T MsmShrinkPurge(SIZE_T TargetBytes)
 typedef struct _A740_EVICT_VMA_SNAP {
     A740_AS  *As;
     ULONGLONG Iova;
+    ULONG     LastAsFence;
 } A740_EVICT_VMA_SNAP;
 
 static BOOLEAN BoPageIsNonZero(const UCHAR *Page)
@@ -1518,7 +1698,7 @@ static BOOLEAN BoCanEvictLocked(A740_BO *Bo, ULONGLONG Now100ns, ULONGLONG MinId
     if (Bo->Madv != MSM_MADV_WILLNEED) return FALSE;
     if (Bo->Mdl == NULL || Bo->KernelVa != NULL) return FALSE;
     if (Bo->Evicted || Bo->EvictBusy) return FALSE;
-    if (Bo->Contiguous || Bo->ScatteredWc || Bo->IsCompositorBo || Bo->HasVmBind) return FALSE;
+    if (Bo->Contiguous || Bo->ScatteredWc || Bo->IsCompositorBo || Bo->HasVmBind || !IsListEmpty(&Bo->VmBinds)) return FALSE;
     if ((Bo->Flags & MSM_BO_SCANOUT) != 0u || Bo->MdssIova != 0u) return FALSE;
     if (InterlockedCompareExchange(&Bo->DisplaySeen, 0, 0) != 0) return FALSE;
     if (InterlockedCompareExchange(&Bo->UntrackedAccess, 0, 0) != 0) return FALSE;
@@ -1550,6 +1730,7 @@ static NTSTATUS BoBeginEvictLocked(A740_BO *Bo, A740_EVICT_VMA_SNAP *Vmas, PULON
         if (n == A740_EVICT_MAX_VMAS) return STATUS_INSUFFICIENT_RESOURCES;
         Vmas[n].As = v->As;
         Vmas[n].Iova = v->Iova;
+        Vmas[n].LastAsFence = HwAsLastFence(v->As);
         ++n;
     }
     for (ULONG i = 0; i < n; ++i) HwAsAddRef(Vmas[i].As);
@@ -1868,6 +2049,7 @@ SIZE_T MsmShrinkEvict(SIZE_T TargetBytes, ULONGLONG MinIdle100ns)
             victim->KernelVa == NULL &&
             !victim->Evicted &&
             !victim->HasVmBind &&
+            IsListEmpty(&victim->VmBinds) &&
             IsListEmpty(&victim->Maps) &&
             InterlockedCompareExchange(&victim->DisplaySeen, 0, 0) == 0 &&
             InterlockedCompareExchange(&victim->UntrackedAccess, 0, 0) == 0) {
@@ -1877,7 +2059,9 @@ SIZE_T MsmShrinkEvict(SIZE_T TargetBytes, ULONGLONG MinIdle100ns)
                 for (PLIST_ENTRY ve = victim->Vmas.Flink; ve != &victim->Vmas; ve = ve->Flink) {
                     A740_BO_VMA *v = CONTAINING_RECORD(ve, A740_BO_VMA, Link);
                     if (v->As != NULL && v->Iova != 0ULL) {
-                        if (curVmaCnt >= vmaCnt || vmas[curVmaCnt].As != v->As || vmas[curVmaCnt].Iova != v->Iova) {
+                        if (curVmaCnt >= vmaCnt || vmas[curVmaCnt].As != v->As ||
+                            vmas[curVmaCnt].Iova != v->Iova ||
+                            HwAsLastFence(v->As) != vmas[curVmaCnt].LastAsFence) {
                             vmasMatch = FALSE;
                             break;
                         }
@@ -1999,6 +2183,26 @@ static VOID MsmShrinkerThread(PVOID Ctx)
         if (st == STATUS_WAIT_0 || KeReadStateEvent(&g_ShrinkStopEvent) != 0) {
             break;
         }
+        /* Drain any BOs whose final reference was deferred out of fault-dump under g_HwLock */
+        if (g_Bos.Flink != NULL) {
+            KeWaitForSingleObject(&g_BoLock, Executive, KernelMode, FALSE, NULL);
+            for (;;) {
+                A740_BO *defBo = NULL;
+                for (PLIST_ENTRY de = g_Bos.Flink; de != &g_Bos; de = de->Flink) {
+                    A740_BO *cand = CONTAINING_RECORD(de, A740_BO, Link);
+                    if (cand->DeferredFree) {
+                        defBo = cand;
+                        break;
+                    }
+                }
+                if (defBo == NULL) break;
+                defBo->DeferredFree = FALSE;
+                if (--defBo->Refs == 0) {
+                    BoFreeLocked(defBo, FALSE);
+                }
+            }
+            KeReleaseMutex(&g_BoLock, FALSE);
+        }
         if (lowMemEvent != NULL && st == STATUS_WAIT_2) {
             /* Windows signaled LowMemoryCondition: Phase 1 purge DONTNEED, Phase 2 evict idle WILLNEED */
             SIZE_T freed = MsmShrinkPurge((SIZE_T)-1);
@@ -2071,6 +2275,10 @@ ULONG MsmReadIovaDwords(ULONGLONG Ttbr0Pa, ULONGLONG Iova, PULONG OutDwords, ULO
 {
     LARGE_INTEGER to;
     A740_BO *found = NULL;
+    PMDL mdl = NULL;
+    PVOID kva = NULL;
+    BOOLEAN isWc = FALSE;
+    SIZE_T boSize = 0;
     SIZE_T off = 0;
     ULONG count = 0;
 
@@ -2092,26 +2300,61 @@ ULONG MsmReadIovaDwords(ULONGLONG Ttbr0Pa, ULONGLONG Iova, PULONG OutDwords, ULO
                 Iova >= v->Iova && (Iova - v->Iova) + 4ULL <= (ULONGLONG)bo->Size) {
                 found = bo;
                 off = (SIZE_T)(Iova - v->Iova);
-                bo->Refs++;
-                /* Keep PFNs and the CPU mapping until the copy finishes. */
-                BoPinLocked(bo);
                 break;
             }
+        }
+        if (found == NULL) {
+            for (PLIST_ENTRY evb = bo->VmBinds.Flink; evb != &bo->VmBinds; evb = evb->Flink) {
+                A740_BO_VMBIND *vb = CONTAINING_RECORD(evb, A740_BO_VMBIND, Link);
+                if (vb->PtesMapped && vb->As != NULL &&
+                    (Ttbr0Pa == 0ULL || HwAsTtbr0Pa(vb->As) == Ttbr0Pa) &&
+                    Iova >= vb->Iova && (Iova - vb->Iova) + 4ULL <= (ULONGLONG)vb->Range &&
+                    (ULONGLONG)vb->ObjOffset + (Iova - vb->Iova) + 4ULL <= (ULONGLONG)bo->Size) {
+                    found = bo;
+                    off = vb->ObjOffset + (SIZE_T)(Iova - vb->Iova);
+                    break;
+                }
+            }
+        }
+        if (found != NULL) {
+            mdl = bo->Mdl;
+            kva = bo->KernelVa;
+            isWc = BoIsWc(bo);
+            boSize = bo->Size;
+            bo->Refs++;
+            /* Keep PFNs pinned until the copy finishes. */
+            BoPinLocked(bo);
+            break;
         }
     }
     KeReleaseMutex(&g_BoLock, FALSE);
 
     if (found != NULL) {
-        PVOID kva = MsmBoMapKernelVa(found);
-        if (kva != NULL && off < found->Size) {
-            ULONG avail = (ULONG)((found->Size - off) / 4u);
+        PVOID tmpVa = NULL;
+        PVOID readVa = kva;
+        if (readVa == NULL && mdl != NULL) {
+            tmpVa = MmMapLockedPagesSpecifyCache(mdl, KernelMode,
+                                                 isWc ? MmWriteCombined : MmCached,
+                                                 NULL, FALSE,
+                                                 NormalPagePriority | MdlMappingNoExecute);
+            readVa = tmpVa;
+        }
+        if (readVa != NULL && off < boSize) {
+            ULONG avail = (ULONG)((boSize - off) / 4u);
             count = (avail < MaxDwords) ? avail : MaxDwords;
-            RtlCopyMemory(OutDwords, (const UCHAR *)kva + off, (SIZE_T)count * 4u);
+            RtlCopyMemory(OutDwords, (const UCHAR *)readVa + off, (SIZE_T)count * 4u);
+        }
+        if (tmpVa != NULL) {
+            MmUnmapLockedPages(tmpVa, mdl);
         }
         KeWaitForSingleObject(&g_BoLock, Executive, KernelMode, FALSE, NULL);
         BoUnpinLocked(found);
-        if (--found->Refs == 0) {
-            BoFreeLocked(found, FALSE);
+        if (found->Refs == 1) {
+            /* Never call BoFreeLocked() while caller holds g_HwLock (would re-enter HwRecover). */
+            found->DeferredFree = TRUE;
+            KeSetEvent(&g_ShrinkWakeEvent, IO_NO_INCREMENT, FALSE);
+        } else {
+            found->Refs--;
         }
         KeReleaseMutex(&g_BoLock, FALSE);
     }
@@ -2263,6 +2506,7 @@ static NTSTATUS GemNew(struct drm_msm_gem_new *A, PVOID Owner)
             }
             InitializeListHead(&bo->Maps);
             InitializeListHead(&bo->Vmas);
+            InitializeListHead(&bo->VmBinds);
             InitializeListHead(&bo->Owners);
             bo->Size = alignedSize;
             bo->Flags = cleanFlags;
@@ -2449,6 +2693,7 @@ static NTSTATUS GemNew(struct drm_msm_gem_new *A, PVOID Owner)
 
     InitializeListHead(&bo->Maps);
     InitializeListHead(&bo->Vmas);
+    InitializeListHead(&bo->VmBinds);
     InitializeListHead(&bo->Owners);
     BoInitEvents(bo);
     bo->Size = alignedSize;
@@ -2879,6 +3124,11 @@ static NTSTATUS Mmap(struct topazgpu_mmap *A)
         KeReleaseMutex(&g_BoLock, FALSE);
         return STATUS_INVALID_HANDLE;
     }
+    if (bo->VidMmBacked) {
+        /* VidMm-backed allocations must be CPU-mapped via D3DKMTLock2 so dxgmms2 tracks residency. */
+        KeReleaseMutex(&g_BoLock, FALSE);
+        return STATUS_INVALID_PARAMETER;
+    }
     {
         NTSTATUS rst = BoEnsureResidentLocked(bo);
         if (!NT_SUCCESS(rst)) {
@@ -2890,12 +3140,13 @@ static NTSTATUS Mmap(struct topazgpu_mmap *A)
         KeReleaseMutex(&g_BoLock, FALSE);
         return STATUS_NO_MEMORY;
     }
-    /* Pin BO out of purge LRU before establishing a UserMode CPU mapping */
+    /* Pin BO out of purge LRU and hold a submit pin across MmMapLockedPagesSpecifyCache. */
     if (bo->Madv == MSM_MADV_DONTNEED) {
         BoRemoveFromPurgeLruLocked(bo);
         bo->Madv = MSM_MADV_WILLNEED;
     }
     bo->LastUsed100ns = A740Time100ns();
+    BoPinLocked(bo);
     bo->Refs++;
     mdl = bo->Mdl;
     contig = BoIsWc(bo);
@@ -2914,6 +3165,7 @@ static NTSTATUS Mmap(struct topazgpu_mmap *A)
     }
 
     KeWaitForSingleObject(&g_BoLock, Executive, KernelMode, FALSE, NULL);
+    BoUnpinLocked(bo);
     if (m == NULL || va == NULL) {
         if (m != NULL) ExFreePoolWithTag(m, A740_POOL_TAG);
         if (--bo->Refs == 0) {
@@ -4197,6 +4449,7 @@ static NTSTATUS VmBind(struct drm_msm_vm_bind *A, PVOID Owner)
     BOOLEAN needTlbFlush = FALSE;
     BOOLEAN waitedAsFence = FALSE;
 
+    VmBindLockAcquire();
     for (i = 0u; i < snapshot.nr_ops; i++) {
         const struct drm_msm_vm_bind_op *op = &ops[i];
         if (op->range == 0ULL || (op->iova & (PAGE_SIZE - 1u)) != 0ULL ||
@@ -4225,22 +4478,41 @@ static NTSTATUS VmBind(struct drm_msm_vm_bind *A, PVOID Owner)
                 st = HwAsMapNullNoFlush(targetAs, op->iova, (SIZE_T)op->range, &needTlbFlush);
                 if (!NT_SUCCESS(st)) {
                     HwAsVaFree(targetAs, op->iova, (SIZE_T)op->range);
+                } else {
+                    LIST_ENTRY detached;
+                    KeWaitForSingleObject(&g_BoLock, Executive, KernelMode, FALSE, NULL);
+                    st = VmBindTrimRangeLocked(targetAs, op->iova, (SIZE_T)op->range, &detached);
+                    KeReleaseMutex(&g_BoLock, FALSE);
+                    VmBindFreeDetached(&detached, FALSE);
                 }
             }
             break;
         case MSM_VM_BIND_OP_RELEASE: {
+            LIST_ENTRY detached;
             if (HwAsUnmapNoFlush(targetAs, op->iova, (SIZE_T)op->range)) {
                 needTlbFlush = TRUE;
             }
+            KeWaitForSingleObject(&g_BoLock, Executive, KernelMode, FALSE, NULL);
+            st = VmBindTrimRangeLocked(targetAs, op->iova, (SIZE_T)op->range, &detached);
+            KeReleaseMutex(&g_BoLock, FALSE);
+            VmBindFreeDetached(&detached, FALSE);
             HwAsVaFree(targetAs, op->iova, (SIZE_T)op->range);
             break;
         }
         case MSM_VM_BIND_OP_MAP: {
             A740_BO *bo = NULL;
+            A740_BO_VMBIND *newVb = NULL;
             PMDL mdl = NULL;
             BOOLEAN ro = FALSE, coherent = TRUE;
+            LIST_ENTRY detached;
+            InitializeListHead(&detached);
             if ((op->obj_offset & (PAGE_SIZE - 1u)) != 0ULL) {
                 st = STATUS_INVALID_PARAMETER;
+                break;
+            }
+            newVb = (A740_BO_VMBIND *)ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*newVb), A740_POOL_TAG);
+            if (newVb == NULL) {
+                st = STATUS_NO_MEMORY;
                 break;
             }
             KeWaitForSingleObject(&g_BoLock, Executive, KernelMode, FALSE, NULL);
@@ -4249,6 +4521,12 @@ static NTSTATUS VmBind(struct drm_msm_vm_bind *A, PVOID Owner)
                 st = STATUS_INVALID_HANDLE;
             } else if (bo->VidMmPaging) {
                 st = STATUS_RETRY;
+            } else if (bo->VidMmBacked) {
+                if (!bo->VidMmResident || bo->Mdl == NULL) {
+                    st = STATUS_RETRY;
+                } else {
+                    st = STATUS_SUCCESS;
+                }
             } else {
                 st = BoEnsureResidentLocked(bo);
             }
@@ -4272,6 +4550,7 @@ static NTSTATUS VmBind(struct drm_msm_vm_bind *A, PVOID Owner)
             }
             KeReleaseMutex(&g_BoLock, FALSE);
             if (!NT_SUCCESS(st)) {
+                ExFreePoolWithTag(newVb, A740_POOL_TAG);
                 break;
             }
             st = HwAsMapMdlSubrangeNoFlush(targetAs, op->iova, mdl, (SIZE_T)op->obj_offset,
@@ -4282,20 +4561,61 @@ static NTSTATUS VmBind(struct drm_msm_vm_bind *A, PVOID Owner)
                 BoTrackAsid(bo, HwAsId(targetAs));
             }
             KeWaitForSingleObject(&g_BoLock, Executive, KernelMode, FALSE, NULL);
+            if (NT_SUCCESS(st)) {
+                NTSTATUS trimSt = VmBindTrimRangeLocked(targetAs, op->iova, (SIZE_T)op->range, &detached);
+                if (NT_SUCCESS(trimSt)) {
+                    HwAsAddRef(targetAs);
+                    newVb->As = targetAs;
+                    newVb->Iova = op->iova;
+                    newVb->ObjOffset = (SIZE_T)op->obj_offset;
+                    newVb->Range = (SIZE_T)op->range;
+                    newVb->ReadOnly = ro;
+                    newVb->PtesMapped = TRUE;
+                    InsertTailList(&bo->VmBinds, &newVb->Link);
+                    InsertTailList(&g_VmBinds, &newVb->GlobalLink);
+                    newVb = NULL;
+                } else {
+                    st = trimSt;
+                }
+            }
+            if (!NT_SUCCESS(st) && newVb != NULL) {
+                /* Roll back any PTEs written if tracking allocation failed (e.g. middle-split OOM). */
+                KeReleaseMutex(&g_BoLock, FALSE);
+                if (HwAsUnmapNoFlush(targetAs, op->iova, (SIZE_T)op->range)) {
+                    needTlbFlush = TRUE;
+                }
+                KeWaitForSingleObject(&g_BoLock, Executive, KernelMode, FALSE, NULL);
+            }
             BoUnpinLocked(bo);
             if (--bo->Refs == 0) {
                 BoFreeLocked(bo, FALSE);
             }
             KeReleaseMutex(&g_BoLock, FALSE);
+            if (newVb != NULL) {
+                ExFreePoolWithTag(newVb, A740_POOL_TAG);
+            }
+            VmBindFreeDetached(&detached, FALSE);
             break;
         }
         case MSM_VM_BIND_OP_MAP_NULL:
             st = HwAsMapNullNoFlush(targetAs, op->iova, (SIZE_T)op->range, &needTlbFlush);
+            if (NT_SUCCESS(st)) {
+                LIST_ENTRY detached;
+                KeWaitForSingleObject(&g_BoLock, Executive, KernelMode, FALSE, NULL);
+                st = VmBindTrimRangeLocked(targetAs, op->iova, (SIZE_T)op->range, &detached);
+                KeReleaseMutex(&g_BoLock, FALSE);
+                VmBindFreeDetached(&detached, FALSE);
+            }
             break;
         case MSM_VM_BIND_OP_UNMAP: {
+            LIST_ENTRY detached;
             if (HwAsUnmapNoFlush(targetAs, op->iova, (SIZE_T)op->range)) {
                 needTlbFlush = TRUE;
             }
+            KeWaitForSingleObject(&g_BoLock, Executive, KernelMode, FALSE, NULL);
+            st = VmBindTrimRangeLocked(targetAs, op->iova, (SIZE_T)op->range, &detached);
+            KeReleaseMutex(&g_BoLock, FALSE);
+            VmBindFreeDetached(&detached, FALSE);
             break;
         }
         default:
@@ -4313,6 +4633,7 @@ static NTSTATUS VmBind(struct drm_msm_vm_bind *A, PVOID Owner)
     if (needTlbFlush) {
         HwAsFlushTlb(targetAs);
     }
+    VmBindLockRelease();
 
     HwAsRelease(targetAs);
     if (ops != NULL) {
@@ -5453,25 +5774,26 @@ static ULONG MsmBoLastFenceFast(A740_BO *Bo)
 }
 
 /* Lazy KernelVa mapping for WDDM scanout/Blt BOs only (avoids burning 1.4+ GB of Kernel System PTEs
- * on pure-GPU textures/shaders/buffers that the kernel never accesses via CPU). */
+ * on pure-GPU textures/shaders/buffers that the kernel never accesses via CPU).
+ * VidMm-backed BOs must use MsmBoPinKernelVa()/MsmBoUnpinKernelVa() so dxgmms2 eviction waits
+ * until CPU access finishes before unmapping KernelVa. */
 PVOID MsmBoMapKernelVa(A740_BO *Bo)
 {
     PVOID kva;
     if (Bo == NULL) {
         return NULL;
     }
+    if (Bo->VidMmBacked) {
+        return NULL;
+    }
     kva = InterlockedCompareExchangePointer((PVOID volatile *)&Bo->KernelVa, NULL, NULL);
-    if (kva != NULL && !Bo->VidMmBacked) {
+    if (kva != NULL) {
         return kva;
     }
     if (KeGetCurrentIrql() != PASSIVE_LEVEL) {
         return NULL;
     }
     KeWaitForSingleObject(&g_BoLock, Executive, KernelMode, FALSE, NULL);
-    if (Bo->VidMmBacked && (Bo->VidMmPaging || !Bo->VidMmResident)) {
-        KeReleaseMutex(&g_BoLock, FALSE);
-        return NULL;
-    }
     if (Bo->Evicted || Bo->EvictBusy) {
         if (!NT_SUCCESS(BoEnsureResidentLocked(Bo))) {
             KeReleaseMutex(&g_BoLock, FALSE);
@@ -5490,6 +5812,51 @@ PVOID MsmBoMapKernelVa(A740_BO *Bo)
     }
     KeReleaseMutex(&g_BoLock, FALSE);
     return kva;
+}
+
+PVOID MsmBoPinKernelVa(A740_BO *Bo)
+{
+    PVOID kva = NULL;
+    if (Bo == NULL || KeGetCurrentIrql() != PASSIVE_LEVEL) {
+        return NULL;
+    }
+    KeWaitForSingleObject(&g_BoLock, Executive, KernelMode, FALSE, NULL);
+    if (Bo->VidMmBacked) {
+        if (Bo->VidMmPaging || !Bo->VidMmResident || Bo->Mdl == NULL) {
+            KeReleaseMutex(&g_BoLock, FALSE);
+            return NULL;
+        }
+    } else if (Bo->Evicted || Bo->EvictBusy) {
+        if (!NT_SUCCESS(BoEnsureResidentLocked(Bo))) {
+            KeReleaseMutex(&g_BoLock, FALSE);
+            return NULL;
+        }
+    }
+    kva = Bo->KernelVa;
+    if (kva == NULL && Bo->Mdl != NULL) {
+        kva = MmMapLockedPagesSpecifyCache(Bo->Mdl, KernelMode,
+                                           BoIsWc(Bo) ? MmWriteCombined : MmCached,
+                                           NULL, FALSE,
+                                           NormalPagePriority | MdlMappingNoExecute);
+        if (kva != NULL) {
+            InterlockedExchangePointer((PVOID volatile *)&Bo->KernelVa, kva);
+        }
+    }
+    if (kva != NULL) {
+        BoPinLocked(Bo);
+    }
+    KeReleaseMutex(&g_BoLock, FALSE);
+    return kva;
+}
+
+VOID MsmBoUnpinKernelVa(A740_BO *Bo)
+{
+    if (Bo == NULL) {
+        return;
+    }
+    KeWaitForSingleObject(&g_BoLock, Executive, KernelMode, FALSE, NULL);
+    BoUnpinLocked(Bo);
+    KeReleaseMutex(&g_BoLock, FALSE);
 }
 
 A740_BO *MsmBoCreate(SIZE_T Size)
@@ -5554,6 +5921,7 @@ A740_BO *MsmBoCreateContiguous(SIZE_T Size)
 
     InitializeListHead(&bo->Maps);
     InitializeListHead(&bo->Vmas);
+    InitializeListHead(&bo->VmBinds);
     InitializeListHead(&bo->Owners);
     BoInitEvents(bo);
     bo->Size = sz;
@@ -5689,13 +6057,16 @@ static NTSTATUS VidMmBeginPagingLocked(A740_BO *Bo)
     return st;
 }
 
-/* All new VMA users check VidMmPaging. Hold a pin across lock drops so
- * GEM_CLOSE and device teardown cannot detach or reuse an IOVA. The VMA
- * itself holds the AS reference. Publish PTE state only under g_BoLock. */
+/* All new VMA and VM_BIND users check VidMmPaging. Callers hold g_VmBindLock
+ * outside g_BoLock so VM_BIND lists remain stable across lock drops, and hold
+ * a pin so GEM_CLOSE/teardown cannot detach or reuse an IOVA. Publish PTE state
+ * only under g_BoLock. */
 static NTSTATUS VidMmSetMappingsLocked(A740_BO *Bo, PMDL Mdl, ULONG *Changed)
 {
     A740_BO_VMA *batch[32];
+    A740_BO_VMBIND *vbBatch[32];
     PLIST_ENTRY next = Bo->Vmas.Flink;
+    PLIST_ENTRY vbNext = Bo->VmBinds.Flink;
     BOOLEAN map = (Mdl != NULL);
     BOOLEAN ro = (Bo->Flags & MSM_BO_GPU_READONLY) != 0u;
     BOOLEAN coherent = !BoIsWc(Bo);
@@ -5723,6 +6094,30 @@ static NTSTATUS VidMmSetMappingsLocked(A740_BO *Bo, PMDL Mdl, ULONG *Changed)
         KeWaitForSingleObject(&g_BoLock, Executive, KernelMode, FALSE, NULL);
         for (ULONG i = 0; i < done; ++i) batch[i]->PtesMapped = map;
         *Changed += done;
+        if (!NT_SUCCESS(st)) return st;
+    }
+    while (vbNext != &Bo->VmBinds) {
+        ULONG count = 0, done = 0;
+        while (vbNext != &Bo->VmBinds && count < RTL_NUMBER_OF(vbBatch)) {
+            A740_BO_VMBIND *vb = CONTAINING_RECORD(vbNext, A740_BO_VMBIND, Link);
+            vbNext = vbNext->Flink;
+            if (vb->PtesMapped != map) vbBatch[count++] = vb;
+        }
+        if (!count) continue;
+        KeReleaseMutex(&g_BoLock, FALSE);
+        for (; done < count; ++done) {
+            A740_BO_VMBIND *vb = vbBatch[done];
+            if (map) {
+                st = HwAsMapMdlSubrange(vb->As, vb->Iova, Mdl, vb->ObjOffset, vb->Range,
+                                       vb->ReadOnly, coherent);
+                if (!NT_SUCCESS(st)) break;
+            } else {
+                HwAsUnmap(vb->As, vb->Iova, vb->Range);
+            }
+        }
+        KeWaitForSingleObject(&g_BoLock, Executive, KernelMode, FALSE, NULL);
+        for (ULONG i = 0; i < done; ++i) vbBatch[i]->PtesMapped = map;
+        *Changed += done;
         if (!NT_SUCCESS(st)) break;
     }
     return st;
@@ -5733,6 +6128,7 @@ NTSTATUS MsmBoVidMmCommitPages(A740_BO *Bo, A740_ALLOCATION *Backing, PMDL Mdl)
     NTSTATUS st;
     ULONG mapped;
     NT_ASSERT(KeGetCurrentIrql() == PASSIVE_LEVEL);
+    VmBindLockAcquire();
     KeWaitForSingleObject(&g_BoLock, Executive, KernelMode, FALSE, NULL);
     if (!Backing || Bo->VidMmBackingAlloc != Backing) {
         st = STATUS_INVALID_HANDLE;
@@ -5772,6 +6168,7 @@ NTSTATUS MsmBoVidMmCommitPages(A740_BO *Bo, A740_ALLOCATION *Backing, PMDL Mdl)
                  g_VidMmResidentBytes / 1024ULL);
 out:
     KeReleaseMutex(&g_BoLock, FALSE);
+    VmBindLockRelease();
     return st;
 }
 
@@ -5780,6 +6177,7 @@ NTSTATUS MsmBoVidMmEvictPages(A740_BO *Bo, A740_ALLOCATION *Backing)
     NTSTATUS st = STATUS_SUCCESS;
     ULONG unmapped;
     NT_ASSERT(KeGetCurrentIrql() == PASSIVE_LEVEL);
+    VmBindLockAcquire();
     KeWaitForSingleObject(&g_BoLock, Executive, KernelMode, FALSE, NULL);
     if (!Backing || Bo->VidMmBackingAlloc != Backing) {
         st = STATUS_INVALID_HANDLE;
@@ -5804,5 +6202,6 @@ NTSTATUS MsmBoVidMmEvictPages(A740_BO *Bo, A740_ALLOCATION *Backing)
                  g_VidMmResidentBytes / 1024ULL);
 out:
     KeReleaseMutex(&g_BoLock, FALSE);
+    VmBindLockRelease();
     return st;
 }

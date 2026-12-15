@@ -364,17 +364,37 @@ static VOID Fill(const A740_CMD *C)
 
 static VOID PagingFill(const A740_CMD *C)
 {
-    PULONG d = (PULONG)AllocPixels(C->Dst);
+    A740_BO *pinnedBo = NULL;
+    PULONG d = NULL;
     SIZE_T i, n = C->Bytes / 4u;
 
-    if (d == NULL || C->Dst == NULL) {
+    if (C->Dst == NULL) {
         return;
+    }
+    if (C->Dst->Bo != NULL) {
+        if ((ULONGLONG)C->Dst->Desc.bo_offset >= (ULONGLONG)C->Dst->Bo->Size) {
+            return;
+        }
+        PVOID kva = MsmBoPinKernelVa(C->Dst->Bo);
+        if (kva == NULL) {
+            return;
+        }
+        pinnedBo = C->Dst->Bo;
+        d = (PULONG)((PUCHAR)kva + C->Dst->Desc.bo_offset);
+    } else {
+        d = (PULONG)AllocPixels(C->Dst);
+        if (d == NULL) {
+            return;
+        }
     }
     if (n * 4u > C->Dst->Size) {
         n = C->Dst->Size / 4u;
     }
     for (i = 0; i < n; i++) {
         d[i] = C->Color;
+    }
+    if (pinnedBo != NULL) {
+        MsmBoUnpinKernelVa(pinnedBo);
     }
 }
 

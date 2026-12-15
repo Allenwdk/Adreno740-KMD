@@ -1008,6 +1008,169 @@ static ULONG FindArcIdx(const CMD_DB_ARC *arc, USHORT minVlvl)
     return 0;
 }
 
+#ifdef ADRENO_TARGET_UKE
+/* Arbitrated RPMh client interface to uke-soc-arb.sys (ABI v1) so Adreno732 never races
+ * uke-soc-arb on shared APPS RSC drv-2 (0x17A20000) TCS0/IRQ registers. */
+#define A740_UKE_ARB_IF_VERSION 1u
+
+typedef UINT32 A740_UKE_ARB_CLIENT;
+typedef NTSTATUS (*PFN_A740_UKE_ARB_REGISTER_CLIENT)(
+    PVOID Context, const GUID *ClientGuid, const char *ClientName,
+    UINT32 RequestedVersion, A740_UKE_ARB_CLIENT *OutClient);
+typedef NTSTATUS (*PFN_A740_UKE_ARB_UNREGISTER_CLIENT)(
+    PVOID Context, A740_UKE_ARB_CLIENT Client, BOOLEAN DmaConfirmedStopped);
+typedef NTSTATUS (*PFN_A740_UKE_ARB_VOTE_ARC)(
+    PVOID Context, A740_UKE_ARB_CLIENT Client, const char *ArcName, UINT32 MinVlvl);
+
+typedef struct _A740_UKE_ARB_INTERFACE {
+    INTERFACE                         InterfaceHeader;
+    PFN_A740_UKE_ARB_REGISTER_CLIENT  RegisterClient;
+    PFN_A740_UKE_ARB_UNREGISTER_CLIENT UnregisterClient;
+    PVOID                             VoteVrm;
+    PFN_A740_UKE_ARB_VOTE_ARC         VoteArc;
+    PVOID                             VoteBcm;
+    PVOID                             CmdDbLookup;
+    PVOID                             VoteVrmByAddr;
+    PVOID                             VoteArcHlvlByAddr;
+    PVOID                             VoteBcmByAddr;
+    PVOID                             SmmuAcquire;
+    PVOID                             SmmuBindExtraSid;
+    PVOID                             SmmuRelease;
+    PVOID                             SmmuTlbiSync;
+    PVOID                             ClkVote;
+    PVOID                             QmpSend;
+    PVOID                             Tcsr3Lock;
+    PVOID                             Tcsr3Unlock;
+    PVOID                             GetStats;
+} A740_UKE_ARB_INTERFACE;
+C_ASSERT(sizeof(A740_UKE_ARB_INTERFACE) == 176);
+
+static const GUID kGuidUkeDevIfSocArb = {
+    0x554B4501u, 0x534Fu, 0x4341u, { 0x52u, 0x42u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x01u }
+};
+static const GUID kGuidUkeSocArbIf = {
+    0x554B4501u, 0x534Fu, 0x4341u, { 0x52u, 0x42u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x10u }
+};
+static const GUID kGuidUkeClientAdreno = {
+    0x554B4503u, 0x4144u, 0x5245u, { 0x4Eu, 0x4Fu, 0x37u, 0x33u, 0x32u, 0x00u, 0x00u, 0x01u }
+};
+
+typedef struct _A740_UKE_ARB_CLIENT_CTX {
+    PFILE_OBJECT           FileObj;
+    PDEVICE_OBJECT         TargetDev;
+    A740_UKE_ARB_INTERFACE If;
+    A740_UKE_ARB_CLIENT    Client;
+    BOOLEAN                Connected;
+} A740_UKE_ARB_CLIENT_CTX;
+
+static A740_UKE_ARB_CLIENT_CTX g_UkeArb = { 0 };
+
+static NTSTATUS UkeArbQueryInterface(PDEVICE_OBJECT TargetDev, A740_UKE_ARB_INTERFACE *OutIf)
+{
+    KEVENT ev;
+    IO_STATUS_BLOCK iosb;
+    PIRP irp;
+    PIO_STACK_LOCATION sp;
+    NTSTATUS st;
+
+    KeInitializeEvent(&ev, NotificationEvent, FALSE);
+    RtlZeroMemory(&iosb, sizeof(iosb));
+    irp = IoBuildSynchronousFsdRequest(IRP_MJ_PNP, TargetDev, NULL, 0u, NULL, &ev, &iosb);
+    if (irp == NULL) return STATUS_INSUFFICIENT_RESOURCES;
+
+    irp->IoStatus.Status = STATUS_NOT_SUPPORTED;
+    sp = IoGetNextIrpStackLocation(irp);
+    sp->MajorFunction = IRP_MJ_PNP;
+    sp->MinorFunction = IRP_MN_QUERY_INTERFACE;
+    sp->Parameters.QueryInterface.InterfaceType = &kGuidUkeSocArbIf;
+    sp->Parameters.QueryInterface.Size = (USHORT)sizeof(*OutIf);
+    sp->Parameters.QueryInterface.Version = (USHORT)A740_UKE_ARB_IF_VERSION;
+    sp->Parameters.QueryInterface.Interface = (PINTERFACE)OutIf;
+    sp->Parameters.QueryInterface.InterfaceSpecificData = NULL;
+
+    st = IoCallDriver(TargetDev, irp);
+    if (st == STATUS_PENDING) {
+        (void)KeWaitForSingleObject(&ev, Executive, KernelMode, FALSE, NULL);
+        st = iosb.Status;
+    }
+    return st;
+}
+
+static VOID UkeArbDisconnectLocked(VOID)
+{
+    if (!g_UkeArb.Connected) return;
+    if (g_UkeArb.If.UnregisterClient != NULL && g_UkeArb.Client != 0u) {
+        (void)g_UkeArb.If.UnregisterClient(g_UkeArb.If.InterfaceHeader.Context, g_UkeArb.Client, TRUE);
+    }
+    if (g_UkeArb.If.InterfaceHeader.InterfaceDereference != NULL) {
+        g_UkeArb.If.InterfaceHeader.InterfaceDereference(g_UkeArb.If.InterfaceHeader.Context);
+    }
+    if (g_UkeArb.FileObj != NULL) {
+        ObDereferenceObject(g_UkeArb.FileObj);
+    }
+    RtlZeroMemory(&g_UkeArb, sizeof(g_UkeArb));
+}
+
+static NTSTATUS UkeArbConnectLocked(ULONG MaxWaitMs)
+{
+    ULONG waited = 0u;
+    if (g_UkeArb.Connected) return STATUS_SUCCESS;
+    for (;;) {
+        PZZWSTR symList = NULL;
+        NTSTATUS st = IoGetDeviceInterfaces(&kGuidUkeDevIfSocArb, NULL, 0u, &symList);
+        if (NT_SUCCESS(st) && symList != NULL && symList[0] != L'\0') {
+            UNICODE_STRING symName;
+            PFILE_OBJECT fileObj = NULL;
+            PDEVICE_OBJECT targetDev = NULL;
+            RtlInitUnicodeString(&symName, symList);
+            st = IoGetDeviceObjectPointer(&symName, FILE_READ_DATA | FILE_WRITE_DATA, &fileObj, &targetDev);
+            ExFreePool(symList);
+            if (NT_SUCCESS(st)) {
+                A740_UKE_ARB_INTERFACE arbIf;
+                RtlZeroMemory(&arbIf, sizeof(arbIf));
+                st = UkeArbQueryInterface(targetDev, &arbIf);
+                if (NT_SUCCESS(st) && arbIf.RegisterClient != NULL && arbIf.VoteArc != NULL) {
+                    A740_UKE_ARB_CLIENT cid = 0u;
+                    st = arbIf.RegisterClient(arbIf.InterfaceHeader.Context, &kGuidUkeClientAdreno,
+                                              "Adreno732", A740_UKE_ARB_IF_VERSION, &cid);
+                    if (NT_SUCCESS(st) && cid != 0u) {
+                        g_UkeArb.FileObj = fileObj;
+                        g_UkeArb.TargetDev = targetDev;
+                        g_UkeArb.If = arbIf;
+                        g_UkeArb.Client = cid;
+                        g_UkeArb.Connected = TRUE;
+                        return STATUS_SUCCESS;
+                    }
+                    if (arbIf.InterfaceHeader.InterfaceDereference != NULL) {
+                        arbIf.InterfaceHeader.InterfaceDereference(arbIf.InterfaceHeader.Context);
+                    }
+                }
+                ObDereferenceObject(fileObj);
+                if (st != STATUS_DEVICE_NOT_READY && waited >= MaxWaitMs) return st;
+            }
+        } else {
+            if (symList != NULL) ExFreePool(symList);
+            return STATUS_OBJECT_NAME_NOT_FOUND;
+        }
+        if (waited >= MaxWaitMs) return STATUS_DEVICE_NOT_READY;
+        SleepMs(10u);
+        waited += 10u;
+    }
+}
+
+static NTSTATUS UkeArbVoteArcLocked(const char *ArcName, ULONG MinVlvl)
+{
+    NTSTATUS st = STATUS_DEVICE_NOT_READY;
+    if (!g_UkeArb.Connected || g_UkeArb.If.VoteArc == NULL) return STATUS_DEVICE_NOT_READY;
+    for (ULONG waited = 0u; waited <= 500u; waited += 10u) {
+        st = g_UkeArb.If.VoteArc(g_UkeArb.If.InterfaceHeader.Context, g_UkeArb.Client, ArcName, MinVlvl);
+        if (st != STATUS_DEVICE_NOT_READY) break;
+        SleepMs(10u);
+    }
+    return st;
+}
+#endif
+
 #define RSC_TCS_OFF 0xD00U
 static BOOLEAN WaitTcs(ULONG off, ULONG mask, ULONG want, ULONG maxMs)
 {
@@ -1964,7 +2127,9 @@ static BOOLEAN BootPowerAndGmuLocked(PUCHAR fwBuf)
     ULONG hfiMsg[160];
 
     g_CmdDb  = MapIo(PA_CMD_DB, SZ_CMD_DB);
+#ifndef ADRENO_TARGET_UKE
     g_Rsc    = MapIo(PA_APPS_RSC_DRV2, SZ_APPS_RSC_DRV2);
+#endif
     g_Gcc    = MapIo(PA_GCC, SZ_GCC);
     g_Gpucc  = MapIo(PA_GPUCC, SZ_GPUCC);
     if (!g_CmdDb || !g_Gcc || !g_Gpucc) return FALSE;
@@ -1974,20 +2139,48 @@ static BOOLEAN BootPowerAndGmuLocked(PUCHAR fwBuf)
         return FALSE;
     }
 
+#ifdef ADRENO_TARGET_UKE
+    {
+        NTSTATUS arbSt = UkeArbConnectLocked(500u);
+        if (NT_SUCCESS(arbSt)) {
+            NTSTATUS sCx = UkeArbVoteArcLocked("cx.lvl", 0x100u);
+            NTSTATUS sMx = UkeArbVoteArcLocked("mx.lvl", 0x100u);
+            NTSTATUS sMxc = UkeArbVoteArcLocked("mxc.lvl", 0x100u);
+            if (sMxc == STATUS_OBJECT_NAME_NOT_FOUND) {
+                sMxc = UkeArbVoteArcLocked("gmxc.lvl", 0x100u);
+            }
+            NTSTATUS sGfx = UkeArbVoteArcLocked("gfx.lvl", 0x0C0u);
+            LogPrint("hw: uke-soc-arb ARC votes cx=%08x mx=%08x mxc=%08x gfx=%08x\n",
+                     sCx, sMx, sMxc, sGfx);
+            SleepMs(2u);
+        } else if (arbSt == STATUS_OBJECT_NAME_NOT_FOUND) {
+            /* Fallback only when uke-soc-arb is not installed on the system. */
+            g_Rsc = MapIo(PA_APPS_RSC_DRV2, SZ_APPS_RSC_DRV2);
+            if (g_Rsc != NULL) {
+                LogPrint("hw: uke-soc-arb absent, falling back to direct RSC drv-2\n");
+                if (CmdDbLookupArc("cx.lvl", &cx) && cx.Addr)   (void)RpmhWriteTcs0(cx.Addr, FindArcIdx(&cx, 0x100u));
+                if (CmdDbLookupArc("mx.lvl", &mx) && mx.Addr)   (void)RpmhWriteTcs0(mx.Addr, FindArcIdx(&mx, 0x100u));
+                if ((!CmdDbLookupArc("mxc.lvl", &mxc) || mxc.Addr == 0u) && !CmdDbLookupArc("gmxc.lvl", &mxc)) {
+                    RtlZeroMemory(&mxc, sizeof(mxc));
+                }
+                if (mxc.Addr != 0u) (void)RpmhWriteTcs0(mxc.Addr, FindArcIdx(&mxc, 0x100u));
+                if (CmdDbLookupArc("gfx.lvl", &gfx) && gfx.Addr)(void)RpmhWriteTcs0(gfx.Addr, FindArcIdx(&gfx, 0x0C0u));
+                SleepMs(2u);
+            }
+        } else {
+            LogPrint("hw: uke-soc-arb connect failed st=%08x (skipping unarbitrated RSC write)\n", arbSt);
+            return FALSE;
+        }
+    }
+#else
     if (g_Rsc != NULL) {
         if (CmdDbLookupArc("cx.lvl", &cx) && cx.Addr)   (void)RpmhWriteTcs0(cx.Addr, FindArcIdx(&cx, 0x100u));
         if (CmdDbLookupArc("mx.lvl", &mx) && mx.Addr)   (void)RpmhWriteTcs0(mx.Addr, FindArcIdx(&mx, 0x100u));
-#ifdef ADRENO_TARGET_UKE
-        if ((!CmdDbLookupArc("mxc.lvl", &mxc) || mxc.Addr == 0u) && !CmdDbLookupArc("gmxc.lvl", &mxc)) {
-            RtlZeroMemory(&mxc, sizeof(mxc));
-        }
-        if (mxc.Addr != 0u) (void)RpmhWriteTcs0(mxc.Addr, FindArcIdx(&mxc, 0x100u));
-#else
         if (CmdDbLookupArc("mxc.lvl", &mxc) && mxc.Addr)(void)RpmhWriteTcs0(mxc.Addr, FindArcIdx(&mxc, 0x100u));
-#endif
         if (CmdDbLookupArc("gfx.lvl", &gfx) && gfx.Addr)(void)RpmhWriteTcs0(gfx.Addr, FindArcIdx(&gfx, 0x0C0u));
         SleepMs(2u);
     }
+#endif
 
     if (!EnableBranch(g_Gcc, GCC_GPU_CFG_AHB_CBCR, TRUE, FALSE)) return FALSE;
     if ((R32(g_Gcc, GCC_APCS_GPLL_ENA_VOTE) & 1u) == 0u) {
@@ -3558,6 +3751,9 @@ static VOID HwStopLockedEx(BOOLEAN PreserveUserAs)
     UnmapIo(&g_Rscc, SZ_RSCC);     UnmapIo(&g_CxMisc, SZ_CX_MISC);
     UnmapIo(&g_Gpucc, SZ_GPUCC);   UnmapIo(&g_Gcc, SZ_GCC);
     UnmapIo(&g_Rsc, SZ_APPS_RSC_DRV2); UnmapIo(&g_CmdDb, SZ_CMD_DB);
+#ifdef ADRENO_TARGET_UKE
+    UkeArbDisconnectLocked();
+#endif
     UnmapIo(&g_Tsens2, SZ_TSENS2);     UnmapIo(&g_Gicd, SZ_GICD);
     UnmapIo(&g_Llcc0, A740_SZ_LLCC_MMIO);
     g_LlccBanks[0] = NULL;

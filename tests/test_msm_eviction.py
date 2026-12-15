@@ -33,7 +33,7 @@ typedef int64_t LONGLONG;
 typedef uint64_t ULONGLONG;
 typedef struct { LONGLONG QuadPart; } LARGE_INTEGER;
 typedef struct entry { struct entry *Flink; } LIST_ENTRY, *PLIST_ENTRY;
-typedef struct { ULONG refs; } A740_AS;
+typedef struct { ULONG refs, lastFence; } A740_AS;
 typedef struct { LIST_ENTRY Link; A740_AS *As; ULONGLONG Iova; } A740_BO_VMA;
 typedef struct {
     int PinsIdle, EvictIdle, EvictBusy, EvictAbort, Evicted;
@@ -41,7 +41,7 @@ typedef struct {
     ULONG Flags, MdssIova, DisplaySeen, UntrackedAccess, Refs, SubmitPins, DmaBufPins, Madv;
     ULONGLONG LastUsed100ns, Size;
     void *Mdl, *KernelVa;
-    LIST_ENTRY Vmas, Maps;
+    LIST_ENTRY Vmas, VmBinds, Maps;
 } A740_BO;
 enum { FALSE, TRUE, NotificationEvent, KernelMode, Executive, IO_NO_INCREMENT = 0,
        STATUS_SUCCESS = 0, STATUS_TIMEOUT = 258, STATUS_IO_TIMEOUT = -2,
@@ -58,6 +58,7 @@ static ULONG InterlockedCompareExchange(ULONG *p, ULONG val, ULONG old)
 }
 static int BoFencesIdleLocked(A740_BO *b) { assert(g_BoLock && b == &bo); return 1; }
 static void HwAsAddRef(A740_AS *as) { assert(g_BoLock); ++as->refs; }
+static ULONG HwAsLastFence(const A740_AS *as) { return as ? as->lastFence : 0u; }
 static ULONGLONG A740Time100ns(void) { return ticks; }
 static void KeInitializeEvent(int *obj, int kind, int initial)
 {
@@ -122,6 +123,7 @@ static void setup(enum scenario test)
 {
     bo = (A740_BO){.Refs=1, .Mdl=&bo, .Size=256*1024, .LastUsed100ns=1};
     bo.Vmas.Flink = &bo.Vmas;
+    bo.VmBinds.Flink = &bo.VmBinds;
     bo.Maps.Flink = &bo.Maps;
     BoInitEvents(&bo);
     g_BoLock = 1;
