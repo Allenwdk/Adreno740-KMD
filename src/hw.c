@@ -3900,14 +3900,13 @@ static NTSTATUS UkePowerOffLocked(VOID)
         for (ULONG i = 0; i < RTL_NUMBER_OF(gcc); ++i)
             if (!UkeDisableBranch(g_Gcc, gcc[i])) ok = FALSE;
     }
-    if (g_UkeArb.CxRequested) {
-        ULONG cx = R32(g_Gpucc, GPUCC_CX_GDSCR);
-        DsbSy();
-        if (cx != MAXULONG) W32(g_Gpucc, GPUCC_CX_GDSCR, cx | 1u);
-        /* Cliffs declares no-status-check-on-disable for CX. Check the
-         * software collapse request, not an aggregate hardware vote. */
-        if (!PollReg(g_Gpucc, GPUCC_CX_GDSCR, 1u, 1u, 1500u)) ok = FALSE;
-    }
+    /* Do NOT SW-collapse GPUCC_CX_GDSCR (0x908C) after GMU has engaged
+     * HW_CTRL (0x90A0 bit 1): with CM3 in SYSRESET, toggling SW_COLLAPSE
+     * wedges the SM7675 CX GDSC FSM at 0x6822f800 (hwCtrl=0x2c000002) and
+     * breaks D3->D0 resume (BugCheck 0x10E). With GX collapsed, PLL0/1 off,
+     * all GPUCC/GCC branches gated, and mx/cx/mxc ARC votes released to 0,
+     * GPU dynamic power is already zero and parent CX collapse handles rail
+     * shutdown in deep standby. */
     if (g_UkeArb.GccVotes) {
         ULONG br = R32(g_Gcc, GCC_APCS_CLK_BR_ENA_VOTE);
         if (br == MAXULONG) ok = FALSE;

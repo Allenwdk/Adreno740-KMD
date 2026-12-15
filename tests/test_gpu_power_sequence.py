@@ -42,7 +42,8 @@ static void W32(volatile UCHAR *base,ULONG off,ULONG v) {
             gx=1;
             if(fault!=1) REG(base,GPUCC_GX_CFG_GDSCR)=1<<15;
         } else if(off==GPUCC_CX_GDSCR) {
-            assert(gx&&masks==3&&(v&1));
+            /* SW-collapsing CX GDSC while GMU HW_CTRL is latched wedges resume. */
+            assert(0 && "GPUCC_CX_GDSCR must not be SW-collapsed in UkePowerOffLocked");
         } else if(off==GPUCC_PLL0_BASE||off==GPUCC_PLL1_BASE) {
             assert(gx&&!(v&1));
             if(!(v&4)) {
@@ -60,7 +61,7 @@ static void W32(volatile UCHAR *base,ULONG off,ULONG v) {
             if(fault==3&&off==GPUCC_CX_GMU_CBCR)return;
         }
     } else if(off==GCC_APCS_CLK_BR_ENA_VOTE) {
-        assert((REG(g_Gpucc,GPUCC_CX_GDSCR)&1)&&v==0x44);
+        assert(gx && masks==3 && v==0x44);
     } else if(off==GCC_GPU_CFG_AHB_CBCR) {
         assert(REG(g_Gcc,GCC_APCS_CLK_BR_ENA_VOTE)==0x44);
     }
