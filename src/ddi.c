@@ -2,6 +2,7 @@
  * ddi.c - WDDM 2.7 Full Display (3048x2032 @ 120Hz Dual-DSI + DP) + 3D Adreno 740 DDI Layer
  *         with Per-Process 39-bit GpuMmu Virtual Address Isolation & WSL2 GPU-PV Support
  */
+#define INITGUID
 #include "adreno740.h"
 #include "msm_vidmm.h"
 #include "disp_vblank.h"
@@ -242,6 +243,8 @@ static NTSTATUS TgAddDevice(const PDEVICE_OBJECT Pdo, PVOID *Ctx)
         return STATUS_NO_MEMORY;
     }
     a->Pdo = Pdo;
+    KeInitializeSpinLock(&a->PolicyLock);
+    a->PowerCount = A740_NUM_NODES;
     *Ctx = a;
     LogPrint("AddDevice pdo=%p\n", Pdo);
     if (!HwIsDisableHw3D()) {
@@ -347,7 +350,8 @@ static NTSTATUS TgStartDevice(const PVOID Ctx, PDXGK_START_INFO StartInfo, PDXGK
     MsmEnsureStarted();
     RtlCopyMemory(&a->Dxgk, Dxgk, sizeof(a->Dxgk));
     a->DpuLine = TgHasDpuLine(a);
-    HwBindInterruptLock(&a->Dxgk);
+    RtlZeroMemory(a->EngineIdle, sizeof(a->EngineIdle));
+    HwBindInterruptLock(a);
     HwPreloadFirmwareCache();
     if (!g_GartLockInit) {
         KeInitializeMutex(&g_GartLock, 0);
@@ -373,6 +377,7 @@ static NTSTATUS TgStartDevice(const PVOID Ctx, PDXGK_START_INFO StartInfo, PDXGK
         *NumSources = 2;
         *NumChildren = 2;
     }
+    a->PowerCount = A740_NUM_NODES + *NumChildren;
     a->Started = TRUE;
 #ifdef ADRENO_TARGET_UKE
     LogPrint("StartDevice: Adreno 732 WDDM 2.7 Display+3D GpuMmu adapter ready (NumSources=%u NumChildren=%u disable3d=%u)\n",
@@ -392,6 +397,8 @@ static NTSTATUS TgStopDevice(const PVOID Ctx)
     LogPrint("StopDevice\n");
     if (a != NULL) {
         a->Started = FALSE;
+        InterlockedExchange(&a->RuntimeStarted, 0);
+        InterlockedExchangePointer(&a->PoDeviceHandle, NULL);
     }
     HwBeginStop();
     DispStop();
@@ -892,6 +899,7 @@ static NTSTATUS QueryAdapterInfoInner(const A740_ADAPTER *A, const DXGKARG_QUERY
         c->PreemptionCaps.GraphicsPreemptionGranularity = D3DKMDT_GRAPHICS_PREEMPTION_PRIMITIVE_BOUNDARY;
         c->PreemptionCaps.ComputePreemptionGranularity = D3DKMDT_COMPUTE_PREEMPTION_DISPATCH_BOUNDARY;
         c->SupportNonVGA = TRUE;
+        c->SupportRuntimePowerManagement = TRUE;
         c->SupportSmoothRotation = TRUE;
         c->SupportPerEngineTDR = FALSE;
         c->SupportDirectFlip = TRUE;
@@ -1129,70 +1137,41 @@ static NTSTATUS QueryAdapterInfoInner(const A740_ADAPTER *A, const DXGKARG_QUERY
         RtlZeroMemory(sc, Q->OutputDataSize);
         return STATUS_SUCCESS;
     }
-    case 6: /* DXGKQAITYPE_NUMPOWERCOMPONENTS */
-        if (Q->OutputDataSize < sizeof(UINT)) {
-            return STATUS_BUFFER_TOO_SMALL;
-        }
-        *(UINT *)Q->pOutputData = 2u; /* Component 0 = 3D Engine (GMU IFPC F0/F1/F2), Component 1 = GPU_TSENS */
+    case DXGKQAITYPE_NUMPOWERCOMPONENTS:
+        if (Q->OutputDataSize < sizeof(UINT)) return STATUS_BUFFER_TOO_SMALL;
+        *(UINT *)Q->pOutputData = A->PowerCount;
         return STATUS_SUCCESS;
-    case 7: { /* DXGKQAITYPE_POWERCOMPONENTINFO */
-        UINT compIdx = 0u;
-        DXGK_POWER_RUNTIME_COMPONENT *pc = (DXGK_POWER_RUNTIME_COMPONENT *)Q->pOutputData;
-        if (Q->OutputDataSize < sizeof(DXGK_POWER_RUNTIME_COMPONENT)) {
-            return STATUS_BUFFER_TOO_SMALL;
-        }
-        if (Q->pInputData != NULL && Q->InputDataSize >= sizeof(UINT)) {
-            compIdx = *(const UINT *)Q->pInputData;
-        }
-        if (compIdx >= 2u) {
-            return STATUS_INVALID_PARAMETER;
-        }
+    case DXGKQAITYPE_POWERCOMPONENTINFO: {
+        static const char *const names[] = { "3D", "PAGING", "3D_VA", "DSI_PANEL", "DP" };
+        DXGK_POWER_RUNTIME_COMPONENT *pc = Q->pOutputData;
+        if (Q->OutputDataSize < sizeof(*pc)) return STATUS_BUFFER_TOO_SMALL;
+        if (!Q->pInputData || Q->InputDataSize < sizeof(UINT)) return STATUS_INVALID_PARAMETER;
+        UINT index = *(const UINT *)Q->pInputData;
+        if (index >= A->PowerCount) return STATUS_INVALID_PARAMETER;
         RtlZeroMemory(pc, sizeof(*pc));
-        if (compIdx == 0u) {
-#ifdef ADRENO_TARGET_UKE
-            /* Adreno 732 (SM7675 / uke) 3D Engine (F0=950 MHz, F1=500 MHz, F2=255 MHz idle) */
-            pc->StateCount = 3u;
-            pc->States[0].TransitionLatency = 0ULL;
-            pc->States[0].ResidencyRequirement = 0ULL;
-            pc->States[0].NominalPower = 4500000u;     /* F0: 950 MHz active (4.5 W) */
-            pc->States[1].TransitionLatency = 1000ULL;  /* 100 us */
-            pc->States[1].ResidencyRequirement = 10000ULL; /* 1 ms idle */
-            pc->States[1].NominalPower = 800000u;      /* F1: 500 MHz light idle */
-            pc->States[2].TransitionLatency = 10000ULL; /* 1 ms */
-            pc->States[2].ResidencyRequirement = 100000ULL; /* 10 ms deep idle */
-            pc->States[2].NominalPower = 150000u;      /* F2: 255 MHz idle */
+        pc->Flags.DriverCompletesFStateTransition = FALSE;
+        if (index < A740_NUM_NODES) {
+            /* Three logical votes on one GMU. F0 permits dynamic scaling.
+             * F1/F2 request the light/deep idle OPP, never power removal. */
             pc->ComponentMapping.ComponentType = DXGK_POWER_COMPONENT_ENGINE;
-            pc->ComponentMapping.EngineDesc.NodeIndex = 0u;
-            pc->Flags.Value = 0u;
-            RtlStringCbCopyA((LPSTR)pc->ComponentName, sizeof(pc->ComponentName), "ADRENO732_3D");
-#else
-            /* Adreno 740 3D Engine with GMU IFPC millisecond power collapse (F0/F1/F2) */
-            pc->StateCount = 3u;
-            pc->States[0].TransitionLatency = 0ULL;
-            pc->States[0].ResidencyRequirement = 0ULL;
-            pc->States[0].NominalPower = 4500000u;     /* F0: 680 MHz active (4.5 W) */
-            pc->States[1].TransitionLatency = 1000ULL;  /* 100 us */
-            pc->States[1].ResidencyRequirement = 10000ULL; /* 1 ms IFPC idle */
-            pc->States[1].NominalPower = 800000u;      /* F1: 401 MHz + IFPC */
-            pc->States[2].TransitionLatency = 10000ULL; /* 1 ms */
-            pc->States[2].ResidencyRequirement = 100000ULL; /* 10 ms GX collapse */
-            pc->States[2].NominalPower = 150000u;      /* F2: 124.8 MHz idle */
-            pc->ComponentMapping.ComponentType = DXGK_POWER_COMPONENT_ENGINE;
-            pc->ComponentMapping.EngineDesc.NodeIndex = 0u;
-            pc->Flags.Value = 0u;
-            RtlStringCbCopyA((LPSTR)pc->ComponentName, sizeof(pc->ComponentName), "ADRENO740_3D_IFPC");
-#endif
+            pc->ComponentMapping.EngineDesc.NodeIndex = index;
+            pc->StateCount = 3;
+            pc->States[0].NominalPower = 4500000;
+            pc->States[1].NominalPower = 800000;
+            pc->States[1].TransitionLatency = 1000;
+            pc->States[1].ResidencyRequirement = 10000;
+            pc->States[2].NominalPower = 150000;
+            pc->States[2].TransitionLatency = 10000;
+            pc->States[2].ResidencyRequirement = 100000;
         } else {
-            pc->StateCount = 1u;
-            pc->States[0].TransitionLatency = 0ULL;
-            pc->States[0].ResidencyRequirement = 0ULL;
-            pc->States[0].NominalPower = 50000u;
-            pc->ComponentMapping.ComponentType = DXGK_POWER_COMPONENT_OTHER;
-            pc->Flags.Value = 0u;
-            pc->Flags.ActiveInD3 = 1u;
-            RtlStringCbCopyA((LPSTR)pc->ComponentName, sizeof(pc->ComponentName), "GPU_TSENS");
+            /* Neither target supports autonomous self-refresh. Target Dx
+             * owns blanking and link teardown. UMA has no switchable segment. */
+            pc->ComponentMapping.ComponentType = DXGK_POWER_COMPONENT_MONITOR;
+            pc->ComponentMapping.MonitorDesc.VidPnTargetID = index - A740_POWER_PANEL;
+            pc->StateCount = 1;
+            pc->States[0].NominalPower = index == A740_POWER_PANEL ? 1000000 : 250000;
         }
-        return STATUS_SUCCESS;
+        return RtlStringCbCopyA((LPSTR)pc->ComponentName, sizeof(pc->ComponentName), names[index]);
     }
     case DXGKQAITYPE_HISTORYBUFFERPRECISION: {
         DXGKARG_HISTORYBUFFERPRECISION *h = (DXGKARG_HISTORYBUFFERPRECISION *)Q->pOutputData;
@@ -1225,13 +1204,45 @@ static NTSTATUS APIENTRY TgQueryAdapterInfo(const HANDLE hAdapter, const DXGKARG
     return st;
 }
 
+/* Dxgkrnl owns the scheduled SubmitCommand[Virtual] references. The
+ * private DRM submission path bypasses that scheduler. Its last reference
+ * follows the rings to retirement on the passive DCVS worker. Never call
+ * Activate from the F-state DDI, a submit DPC, or under a driver lock. */
+static BOOLEAN TgActivate(A740_ADAPTER *a, UINT index)
+{
+    if (KeGetCurrentIrql() != PASSIVE_LEVEL || index >= a->PowerCount ||
+        !InterlockedCompareExchange(&a->RuntimeStarted, 0, 0)) return FALSE;
+    a->Dxgk.DxgkCbSetPowerComponentActive(a->Dxgk.DeviceHandle, index);
+    return TRUE;
+}
+
+VOID TgIdle(A740_ADAPTER *a, UINT index)
+{
+    if (InterlockedCompareExchange(&a->RuntimeStarted, 0, 0))
+        a->Dxgk.DxgkCbSetPowerComponentIdle(a->Dxgk.DeviceHandle, index);
+}
+
 static NTSTATUS APIENTRY TgEscape(const HANDLE hAdapter, const DXGKARG_ESCAPE *E)
 {
-    UNREFERENCED_PARAMETER(hAdapter);
-    if (E == NULL || E->PrivateDriverDataSize < sizeof(struct topazgpu_escape) || E->pPrivateDriverData == NULL) {
+    A740_ADAPTER *a = hAdapter;
+    if (E == NULL || E->PrivateDriverDataSize < sizeof(struct topazgpu_escape) ||
+        E->pPrivateDriverData == NULL || ((ULONG_PTR)E->pPrivateDriverData & 7u) != 0)
         return STATUS_INVALID_PARAMETER;
+    struct topazgpu_escape *esc = E->pPrivateDriverData;
+    BOOLEAN submit = esc->nr == DRM_COMMAND_BASE + DRM_MSM_GEM_SUBMIT;
+    BOOLEAN active = esc->nr != TOPAZGPU_NR_WAIT_SCANOUT_IDLE_V2 &&
+                     esc->nr != TOPAZGPU_NR_WSI_PRESENT_READY &&
+                     esc->nr != TOPAZGPU_NR_PANEL_SCALING && TgActivate(a, A740_NODE_3D_VA);
+    NTSTATUS status = MsmEscape(esc, E->hDevice);
+    if (active) {
+        if (submit && NT_SUCCESS(status) && esc->ret == 0 &&
+            !InterlockedExchange(&a->SubmitReference, 1)) {
+            HwDcvsWake();
+        } else {
+            TgIdle(a, A740_NODE_3D_VA);
+        }
     }
-    return MsmEscape((struct topazgpu_escape *)E->pPrivateDriverData, E->hDevice);
+    return status;
 }
 
 static BOOLEAN WstrEndsWithI(const WCHAR *Buf, USHORT Chars, const WCHAR *Suffix)
@@ -2980,12 +2991,19 @@ static VOID APIENTRY TgSetStablePowerState(const HANDLE hAdapter,
 
 static NTSTATUS APIENTRY TgSetPowerComponentFState(const HANDLE hAdapter, UINT ComponentIndex, UINT FState)
 {
-    A740_ADAPTER *a = (A740_ADAPTER *)hAdapter;
-    if (ComponentIndex == 0u && !HwIsAdapterInD3()) {
-        EngNotifyFState(FState);
-    }
-    if (a != NULL && a->Dxgk.DxgkCbCompleteFStateTransition != NULL) {
-        a->Dxgk.DxgkCbCompleteFStateTransition(a->Dxgk.DeviceHandle, ComponentIndex);
+    A740_ADAPTER *a = hAdapter;
+    if (!a || ComponentIndex >= a->PowerCount ||
+        FState > (ComponentIndex < A740_NUM_NODES ? 2u : 0u))
+        return STATUS_INVALID_PARAMETER;
+    if (ComponentIndex < A740_NUM_NODES) {
+        /* The component transition is the synchronous policy vote. Only
+         * the shared OPP follows asynchronously. Submits raise F0 before
+         * the doorbell. Serialize publication even across different nodes. */
+        KIRQL irql;
+        KeAcquireSpinLock(&a->PolicyLock, &irql);
+        a->EngineIdle[ComponentIndex] = (UCHAR)FState;
+        EngNotifyFState(A740SharedFState(a->EngineIdle));
+        KeReleaseSpinLock(&a->PolicyLock, irql);
     }
     return STATUS_SUCCESS;
 }
@@ -2995,22 +3013,33 @@ static NTSTATUS APIENTRY TgPowerRuntimeControlRequest(
     PVOID InBuffer, SIZE_T InBufferSize,
     PVOID OutBuffer, SIZE_T OutBufferSize, PSIZE_T BytesReturned)
 {
-    UNREFERENCED_PARAMETER(hAdapter);
-    UNREFERENCED_PARAMETER(PowerControlCode);
-    UNREFERENCED_PARAMETER(InBuffer);
-    UNREFERENCED_PARAMETER(InBufferSize);
-    UNREFERENCED_PARAMETER(OutBuffer);
-    UNREFERENCED_PARAMETER(OutBufferSize);
-    if (BytesReturned != NULL) {
-        *BytesReturned = 0;
+    A740_ADAPTER *a = hAdapter;
+    if (BytesReturned) *BytesReturned = 0;
+    if (!a || !PowerControlCode || (!InBuffer && InBufferSize) || (!OutBuffer && OutBufferSize))
+        return STATUS_INVALID_PARAMETER;
+    if (IsEqualGUID(PowerControlCode, &GUID_DXGKDDI_POWER_MANAGEMENT_PREPARE_TO_START)) {
+        if (!a->Dxgk.DxgkCbSetPowerComponentActive || !a->Dxgk.DxgkCbSetPowerComponentIdle)
+            return STATUS_NOT_SUPPORTED;
+    } else if (IsEqualGUID(PowerControlCode, &GUID_DXGKDDI_POWER_MANAGEMENT_STARTED)) {
+        if (!a->Dxgk.DxgkCbSetPowerComponentActive || !a->Dxgk.DxgkCbSetPowerComponentIdle)
+            return STATUS_NOT_SUPPORTED;
+        InterlockedExchange(&a->RuntimeStarted, 1);
+    } else if (IsEqualGUID(PowerControlCode, &GUID_DXGKDDI_POWER_MANAGEMENT_STOPPED)) {
+        InterlockedExchange(&a->RuntimeStarted, 0);
+        InterlockedExchange(&a->SubmitReference, 0);
+        InterlockedExchangePointer(&a->PoDeviceHandle, NULL);
+    } else {
+        /* No private PEP voltage, clock or directed-power protocol. */
+        return STATUS_NOT_SUPPORTED;
     }
     return STATUS_SUCCESS;
 }
 
 static NTSTATUS APIENTRY TgPowerRuntimeSetDeviceHandle(const HANDLE hAdapter, HANDLE PoDeviceHandle)
 {
-    UNREFERENCED_PARAMETER(hAdapter);
-    UNREFERENCED_PARAMETER(PoDeviceHandle);
+    A740_ADAPTER *a = hAdapter;
+    if (!a) return STATUS_INVALID_PARAMETER;
+    InterlockedExchangePointer(&a->PoDeviceHandle, PoDeviceHandle);
     return STATUS_SUCCESS;
 }
 
@@ -3105,7 +3134,13 @@ static NTSTATUS APIENTRY TgEnumVidPnCofuncModality(const HANDLE hAdapter,
 
 static NTSTATUS APIENTRY TgCommitVidPn(const HANDLE hAdapter, const DXGKARG_COMMITVIDPN *const A)
 {
-    return DispCommitVidPn(&((A740_ADAPTER *)hAdapter)->Dxgk, A);
+    A740_ADAPTER *a = hAdapter;
+    BOOLEAN panel = TgActivate(a, A740_POWER_PANEL);
+    BOOLEAN dp = TgActivate(a, A740_POWER_DP);
+    NTSTATUS status = DispCommitVidPn(&a->Dxgk, A);
+    if (dp) TgIdle(a, A740_POWER_DP);
+    if (panel) TgIdle(a, A740_POWER_PANEL);
+    return status;
 }
 
 static NTSTATUS APIENTRY TgSetVidPnSourceAddress(const HANDLE hAdapter,

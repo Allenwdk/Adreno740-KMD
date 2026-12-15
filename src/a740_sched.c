@@ -318,6 +318,12 @@ int A740PreemptIsHwAlreadyOnNextRing(uint64_t hw_rbase,
     return 0;
 }
 
+uint32_t A740SharedFState(const uint8_t votes[3])
+{
+    uint32_t state = votes[0] < votes[1] ? votes[0] : votes[1];
+    return state < votes[2] ? state : votes[2];
+}
+
 void A740IfpcFStateToOpp(uint32_t fstate, uint32_t *out_gpu_lvl, uint32_t *out_bw_lvl, uint64_t *out_freq_hz)
 {
 #ifdef ADRENO_TARGET_UKE

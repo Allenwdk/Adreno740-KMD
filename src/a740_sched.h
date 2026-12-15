@@ -344,6 +344,7 @@ int  A740PreemptIsHwAlreadyOnNextRing(uint64_t hw_rbase,
 uint64_t A740GicPickHealRouter(uint64_t cur_router, uint64_t cur_mpidr);
 
 /* Map PoFx F-State (0..2) to GMU DCVS OPP level (9=680MHz, 5=401MHz, 1=124.8MHz) */
+uint32_t A740SharedFState(const uint8_t votes[3]);
 void A740IfpcFStateToOpp(uint32_t fstate, uint32_t *out_gpu_lvl, uint32_t *out_bw_lvl, uint64_t *out_freq_hz);
 
 /* Validate MPO3 plane geometry & scaling against SM8550 DPU 9.0 QSEED4 limits */

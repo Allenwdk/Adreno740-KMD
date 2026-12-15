@@ -492,7 +492,6 @@ static volatile LONG g_RetiredAsCount;
 static ULONG g_QuiescedHwEpoch;
 static volatile ULONG g_HwEpoch;
 
-static VOID HwDcvsWake(VOID);
 static BOOLEAN HwKeepaliveVote(BOOLEAN On);
 static NTSTATUS HwSynchronizeRuntime(PKSYNCHRONIZE_ROUTINE Routine, PVOID Context);
 
@@ -4108,8 +4107,12 @@ static EX_RUNDOWN_REF g_DxgkSyncRundown;
 static BOOLEAN g_DxgkSyncBound;
 static BOOLEAN g_DxgkSyncDrained;
 
-VOID HwBindInterruptLock(PDXGKRNL_INTERFACE Dxgk)
+static A740_ADAPTER *g_RuntimeAdapter;
+
+VOID HwBindInterruptLock(A740_ADAPTER *Adapter)
 {
+    PDXGKRNL_INTERFACE Dxgk = Adapter ? &Adapter->Dxgk : NULL;
+    g_RuntimeAdapter = Adapter;
     if (Dxgk != NULL) {
         if (g_DxgkSyncDrained) {
             ExReInitializeRundownProtection(&g_DxgkSyncRundown);
@@ -4139,7 +4142,7 @@ static VOID HwDcvsWakeDpc(PKDPC Dpc, PVOID Context, PVOID Arg1, PVOID Arg2)
     KeSetEvent(&g_DcvsWakeEvent, IO_NO_INCREMENT, FALSE);
 }
 
-static VOID HwDcvsWake(VOID)
+VOID HwDcvsWake(VOID)
 {
     if (g_DcvsStopInit) {
         if (KeGetCurrentIrql() <= DISPATCH_LEVEL) {
@@ -6869,6 +6872,14 @@ static VOID HwDcvsThread(PVOID Ctx)
                 }
                 KeReleaseMutex(&g_HwLock, FALSE);
             }
+        }
+        /* Detach before sampling. A producer racing the snapshot will
+         * either leave its own reference or see the one we put back. */
+        if (InterlockedExchange(&g_RuntimeAdapter->SubmitReference, 0)) {
+            BOOLEAN busy = ready && !g_HwWedged && HwDcvsHasWork();
+            if (!busy || InterlockedExchange(&g_RuntimeAdapter->SubmitReference, 1))
+                TgIdle(g_RuntimeAdapter, A740_NODE_3D_VA);
+            if (busy && waitMs > A740_DEVFREQ_POLL_MS) waitMs = A740_DEVFREQ_POLL_MS;
         }
         LARGE_INTEGER delay;
         LONGLONG remaining = (LONGLONG)waitMs * 10000LL;

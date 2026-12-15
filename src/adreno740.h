@@ -245,9 +245,19 @@ typedef struct _A740_PROCESS {
 #define A740_NODE_PAGING    1u
 #define A740_NODE_3D_VA     2u
 
+#define A740_POWER_PANEL     A740_NUM_NODES
+#define A740_POWER_DP        (A740_POWER_PANEL + 1u)
+#define A740_POWER_COUNT     (A740_POWER_DP + 1u)
+
 typedef struct _A740_ADAPTER {
     PDEVICE_OBJECT    Pdo;
     DXGKRNL_INTERFACE Dxgk;
+    HANDLE volatile   PoDeviceHandle;
+    volatile LONG     RuntimeStarted;
+    volatile LONG     SubmitReference;
+    KSPIN_LOCK        PolicyLock;
+    UCHAR             EngineIdle[A740_NUM_NODES];
+    UINT              PowerCount;
     BOOLEAN           Started;
     BOOLEAN           DpuLine;
 #ifdef ADRENO_TARGET_UKE
@@ -334,7 +344,9 @@ BOOLEAN   HwIsDisableHw3D(VOID);
 #ifdef ADRENO_TARGET_UKE
 VOID      HwSetSmcSkip(ULONG Fid1, ULONG Fid2);
 #endif
-VOID      HwBindInterruptLock(PDXGKRNL_INTERFACE Dxgk);
+VOID      HwBindInterruptLock(A740_ADAPTER *Adapter);
+VOID      TgIdle(A740_ADAPTER *Adapter, UINT ComponentIndex);
+VOID      HwDcvsWake(VOID);
 VOID      HwPreloadFirmwareCache(VOID);
 VOID      HwAdapterSuspend(BOOLEAN Hibernate);
 NTSTATUS  HwAdapterResume(VOID);
