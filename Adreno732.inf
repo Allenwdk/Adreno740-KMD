@@ -3,7 +3,7 @@ Signature="$WINDOWS NT$"
 Class=Display
 ClassGuid={4D36E968-E325-11CE-BFC1-08002BE10318}
 Provider=%Provider%
-DriverVer   = 12/15/2026,2.19.4.8
+DriverVer   = 12/15/2026,2.19.4.9
 CatalogFile=Adreno732.cat
 PnpLockdown=1
 
@@ -97,6 +97,12 @@ StartType=3
 ErrorControl=1
 LoadOrderGroup=Video
 ServiceBinary=%12%\Adreno732.sys
+AddReg=Adreno732_Power
+
+[Adreno732_Power]
+HKR,Parameters,GpuD3PowerCollapse,0x00010003,1
+HKR,Parameters,DispPanelSleep,0x00010003,1
+HKR,Parameters,DispCollapseMdss,0x00010003,0
 
 [Strings]
 Provider="Uke"
