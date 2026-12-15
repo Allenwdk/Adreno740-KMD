@@ -348,7 +348,15 @@ VOID      HwBindInterruptLock(A740_ADAPTER *Adapter);
 VOID      TgIdle(A740_ADAPTER *Adapter, UINT ComponentIndex);
 VOID      HwDcvsWake(VOID);
 VOID      HwPreloadFirmwareCache(VOID);
-VOID      HwAdapterSuspend(BOOLEAN Hibernate);
+NTSTATUS  HwAdapterSuspend(BOOLEAN ColdPowerDown);
+typedef struct _A740_POWER_VALUE {
+    PCWSTR Name;
+    ULONG Value;
+} A740_POWER_VALUE;
+VOID TgWritePowerStats(const A740_POWER_VALUE *Stats, ULONG Count);
+#ifdef ADRENO_TARGET_UKE
+extern BOOLEAN g_GpuD3PowerCollapse;
+#endif
 NTSTATUS  HwAdapterResume(VOID);
 BOOLEAN   HwIsAdapterInD3(VOID);
 VOID      HwBeginStop(VOID);

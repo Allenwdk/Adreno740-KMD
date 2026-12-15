@@ -806,19 +806,58 @@ NTSTATUS A740BoundedIoctl(A740_IOCTL_ENDPOINT Endpoint, PCUNICODE_STRING DeviceN
 }
 #endif
 
+#ifdef ADRENO_TARGET_UKE
+BOOLEAN g_GpuD3PowerCollapse = TRUE;
+#endif
+
+/* Volatile diagnostics do not dirty the system hive or force storage IO
+ * during a power transition. Counters are per driver load. */
+VOID TgWritePowerStats(const A740_POWER_VALUE *Stats, ULONG Count)
+{
+#ifdef ADRENO_TARGET_UKE
+    UNICODE_STRING path;
+    RtlInitUnicodeString(&path,
+        L"\\Registry\\Machine\\SYSTEM\\CurrentControlSet\\Services\\Adreno732\\Power");
+    OBJECT_ATTRIBUTES oa;
+    HANDLE key;
+    NT_ASSERT(KeGetCurrentIrql() == PASSIVE_LEVEL);
+    InitializeObjectAttributes(&oa, &path, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, NULL, NULL);
+    NTSTATUS st = ZwCreateKey(&key, KEY_SET_VALUE, &oa, 0, NULL, REG_OPTION_VOLATILE, NULL);
+    if (NT_SUCCESS(st)) {
+        for (ULONG i = 0; i < Count; ++i) {
+            UNICODE_STRING name;
+            RtlInitUnicodeString(&name, Stats[i].Name);
+            st = ZwSetValueKey(key, &name, 0, REG_DWORD, (PVOID)&Stats[i].Value, sizeof(ULONG));
+            if (!NT_SUCCESS(st)) break;
+        }
+        ZwClose(key);
+    }
+    if (!NT_SUCCESS(st)) LogPrint("power: registry diagnostics failed %08x\n", st);
+#else
+    UNREFERENCED_PARAMETER(Stats);
+    UNREFERENCED_PARAMETER(Count);
+#endif
+}
+
 static NTSTATUS TgSetPowerState(const PVOID Ctx, ULONG Uid, DEVICE_POWER_STATE Ps, POWER_ACTION Action)
 {
     UNREFERENCED_PARAMETER(Ctx);
+    if (KeGetCurrentIrql() != PASSIVE_LEVEL) return STATUS_INVALID_DEVICE_STATE;
+    if (Ps < PowerDeviceD0 || Ps > PowerDeviceD3) return STATUS_INVALID_PARAMETER;
     if (Uid == DISPLAY_ADAPTER_HW_ID && Ps == PowerDeviceD0) {
-        DispResumeMdssSmmu();
         NTSTATUS hardware = HwAdapterResume();
         NTSTATUS display = DispSetPowerState(Uid, Ps, Action);
         return NT_SUCCESS(hardware) ? display : hardware;
     }
     NTSTATUS status = DispSetPowerState(Uid, Ps, Action);
-    if (Uid == DISPLAY_ADAPTER_HW_ID && Ps != PowerDeviceD0 && NT_SUCCESS(status)) {
-        BOOLEAN coldPowerDown = A740PowerIsSystemDown((unsigned)Action) != 0;
-        HwAdapterSuspend(coldPowerDown);
+    if (Uid == DISPLAY_ADAPTER_HW_ID && NT_SUCCESS(status)) {
+        BOOLEAN cold = A740PowerIsSystemDown((unsigned)Action) != 0;
+        status = HwAdapterSuspend(cold);
+        if (!NT_SUCCESS(status)) {
+            NTSTATUS gpu = HwAdapterResume();
+            NTSTATUS display = DispSetPowerState(Uid, PowerDeviceD0, PowerActionNone);
+            LogPrint("power: Dx rollback cause=%08x gpu=%08x display=%08x\n", status, gpu, display);
+        }
     }
     return status;
 }
@@ -3334,7 +3373,9 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
                 st = ZwOpenKey(&hParam, KEY_QUERY_VALUE, &oaParam);
             }
             if (NT_SUCCESS(st) && hParam != NULL) {
-                ULONG disable, tryOnce;
+                ULONG disable, tryOnce, collapse;
+                if (QueryServiceDword(hParam, L"GpuD3PowerCollapse", &collapse) && collapse <= 1u)
+                    g_GpuD3PowerCollapse = collapse != 0;
                 ULONG skip1 = 0u, skip2 = 0u;
                 if (QueryServiceDword(hParam, L"DisableHw3D", &disable)) {
                     HwSetDisableHw3D(disable != 0u);

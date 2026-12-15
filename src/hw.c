@@ -218,8 +218,10 @@ static volatile BOOLEAN g_HwReady = FALSE;
 static volatile BOOLEAN g_HwWedged = FALSE;
 static volatile LONG g_HwStopping = 1;
 static volatile LONG g_AdapterD3 = 0;
-static BOOLEAN g_RestartAfterHibernate = FALSE;
-static BOOLEAN g_S4ResumeNoDisk = FALSE;
+static BOOLEAN g_RestartAfterD3;
+static NTSTATUS g_BootFailure;
+static ULONG g_D3Collapses, g_D3Resumes;
+static BOOLEAN g_ResumeNoDisk = FALSE;
 static volatile LONG g_RuntimeOnline;
 
 typedef enum _A740_FW_KIND {
@@ -891,6 +893,7 @@ static __inline ULONG  Le32(const UCHAR *p)
 }
 
 /* CMD_DB & RPMh helpers */
+#ifndef ADRENO_TARGET_UKE
 typedef struct _CMD_DB_ARC {
     ULONG  Addr;
     USHORT Vlvls[16];
@@ -943,7 +946,6 @@ static BOOLEAN CmdDbLookupArc(PCSTR name, CMD_DB_ARC *out)
     return FALSE;
 }
 
-#ifndef ADRENO_TARGET_UKE
 typedef struct {
     ULONG  Addr;
     ULONG  Unit;
@@ -994,8 +996,6 @@ static BOOLEAN CmdDbLookupBcm(PCSTR name, CMD_DB_BCM *out)
     return FALSE;
 }
 
-#endif
-
 static ULONG FindArcIdx(const CMD_DB_ARC *arc, USHORT minVlvl)
 {
     for (ULONG i = 0; i < arc->NumVlvls; i++) {
@@ -1007,7 +1007,7 @@ static ULONG FindArcIdx(const CMD_DB_ARC *arc, USHORT minVlvl)
     return 0;
 }
 
-#ifdef ADRENO_TARGET_UKE
+#else
 /* Arbitrated RPMh client interface to uke-soc-arb.sys (ABI v1) so Adreno732 never races
  * uke-soc-arb on shared APPS RSC drv-2 (0x17A20000) TCS0/IRQ registers. */
 #define A740_UKE_ARB_IF_VERSION 1u
@@ -1060,6 +1060,12 @@ typedef struct _A740_UKE_ARB_CLIENT_CTX {
     A740_UKE_ARB_INTERFACE If;
     A740_UKE_ARB_CLIENT    Client;
     BOOLEAN                Connected;
+    BOOLEAN                Gmxc;
+    ULONG                  Votes;
+    ULONG                  GccVotes;
+    BOOLEAN                ConfigClock;
+    BOOLEAN                CxRequested;
+    BOOLEAN                CxAccessible;
 } A740_UKE_ARB_CLIENT_CTX;
 
 static A740_UKE_ARB_CLIENT_CTX g_UkeArb = { 0 };
@@ -1095,12 +1101,14 @@ static NTSTATUS UkeArbQueryInterface(PDEVICE_OBJECT TargetDev, A740_UKE_ARB_INTE
     return st;
 }
 
-static VOID UkeArbDisconnectLocked(VOID)
+static NTSTATUS UkeArbDisconnectLocked(VOID)
 {
-    if (!g_UkeArb.Connected) return;
+    NTSTATUS status = STATUS_SUCCESS;
+    if (!g_UkeArb.Connected) return status;
     if (g_UkeArb.If.UnregisterClient != NULL && g_UkeArb.Client != 0u) {
-        (void)g_UkeArb.If.UnregisterClient(g_UkeArb.If.InterfaceHeader.Context, g_UkeArb.Client, TRUE);
+        status = g_UkeArb.If.UnregisterClient(g_UkeArb.If.InterfaceHeader.Context, g_UkeArb.Client, TRUE);
     }
+    if (!NT_SUCCESS(status)) return status;
     if (g_UkeArb.If.InterfaceHeader.InterfaceDereference != NULL) {
         g_UkeArb.If.InterfaceHeader.InterfaceDereference(g_UkeArb.If.InterfaceHeader.Context);
     }
@@ -1108,6 +1116,7 @@ static VOID UkeArbDisconnectLocked(VOID)
         ObDereferenceObject(g_UkeArb.FileObj);
     }
     RtlZeroMemory(&g_UkeArb, sizeof(g_UkeArb));
+    return status;
 }
 
 static NTSTATUS UkeArbConnectLocked(ULONG MaxWaitMs)
@@ -1128,7 +1137,14 @@ static NTSTATUS UkeArbConnectLocked(ULONG MaxWaitMs)
                 A740_UKE_ARB_INTERFACE arbIf;
                 RtlZeroMemory(&arbIf, sizeof(arbIf));
                 st = UkeArbQueryInterface(targetDev, &arbIf);
-                if (NT_SUCCESS(st) && arbIf.RegisterClient != NULL && arbIf.VoteArc != NULL) {
+                if (NT_SUCCESS(st)) {
+                    if (!arbIf.RegisterClient || !arbIf.UnregisterClient || !arbIf.VoteArc ||
+                        !arbIf.InterfaceHeader.InterfaceDereference) {
+                        if (arbIf.InterfaceHeader.InterfaceDereference)
+                            arbIf.InterfaceHeader.InterfaceDereference(arbIf.InterfaceHeader.Context);
+                        ObDereferenceObject(fileObj);
+                        return STATUS_INVALID_DEVICE_REQUEST;
+                    }
                     A740_UKE_ARB_CLIENT cid = 0u;
                     st = arbIf.RegisterClient(arbIf.InterfaceHeader.Context, &kGuidUkeClientAdreno,
                                               "Adreno732", A740_UKE_ARB_IF_VERSION, &cid);
@@ -1140,16 +1156,15 @@ static NTSTATUS UkeArbConnectLocked(ULONG MaxWaitMs)
                         g_UkeArb.Connected = TRUE;
                         return STATUS_SUCCESS;
                     }
-                    if (arbIf.InterfaceHeader.InterfaceDereference != NULL) {
-                        arbIf.InterfaceHeader.InterfaceDereference(arbIf.InterfaceHeader.Context);
-                    }
+                    if (NT_SUCCESS(st)) st = STATUS_INVALID_HANDLE;
+                    arbIf.InterfaceHeader.InterfaceDereference(arbIf.InterfaceHeader.Context);
                 }
                 ObDereferenceObject(fileObj);
                 if (st != STATUS_DEVICE_NOT_READY && waited >= MaxWaitMs) return st;
             }
         } else {
             if (symList != NULL) ExFreePool(symList);
-            return STATUS_OBJECT_NAME_NOT_FOUND;
+            if (!NT_SUCCESS(st)) return st;
         }
         if (waited >= MaxWaitMs) return STATUS_DEVICE_NOT_READY;
         SleepMs(10u);
@@ -1168,8 +1183,39 @@ static NTSTATUS UkeArbVoteArcLocked(const char *ArcName, ULONG MinVlvl)
     }
     return st;
 }
+
+/* The client owns one vote per resource. Remember the spelling accepted
+ * by this command DB, including on a partial bring-up. Never write a
+ * shared RPMh TCS directly on Uke. */
+static NTSTATUS UkeArbRailsLocked(BOOLEAN Enable)
+{
+    static const char *const names[] = { "mx.lvl", "cx.lvl", "mxc.lvl", "gfx.lvl" };
+    NTSTATUS result = STATUS_SUCCESS;
+    for (ULONG n = 0; n < RTL_NUMBER_OF(names); ++n) {
+        ULONG i = Enable ? n : (ULONG)RTL_NUMBER_OF(names) - 1u - n;
+        if (!Enable && !(g_UkeArb.Votes & (1u << i))) continue;
+        PCSTR name = i == 2u && g_UkeArb.Gmxc ? "gmxc.lvl" : names[i];
+        ULONG level = Enable ? (i == 3u ? 0xc0u : 0x100u) : 0u;
+        NTSTATUS st = UkeArbVoteArcLocked(name, level);
+        if (Enable && i == 2u && st == STATUS_OBJECT_NAME_NOT_FOUND) {
+            g_UkeArb.Gmxc = TRUE;
+            st = UkeArbVoteArcLocked("gmxc.lvl", level);
+        }
+        if (!NT_SUCCESS(st)) {
+            LogPrint("hw: ARC %s=%x failed %08x\n", name, level, st);
+            if (Enable) return st;
+            if (NT_SUCCESS(result)) result = st;
+        } else if (Enable) {
+            g_UkeArb.Votes |= 1u << i;
+        } else {
+            g_UkeArb.Votes &= ~(1u << i);
+        }
+    }
+    return result;
+}
 #endif
 
+#ifndef ADRENO_TARGET_UKE
 #define RSC_TCS_OFF 0xD00U
 static BOOLEAN WaitTcs(ULONG off, ULONG mask, ULONG want, ULONG maxMs)
 {
@@ -1231,6 +1277,8 @@ static BOOLEAN RpmhWriteTcs0(ULONG addr, ULONG data)
     return ok && idle;
 }
 
+#endif
+
 /* Clock / PLL / RCG / Poll helpers */
 static BOOLEAN PollReg(volatile UCHAR * base, ULONG off, ULONG mask, ULONG exp, ULONG timeoutUs)
 {
@@ -1280,7 +1328,10 @@ static BOOLEAN ProgramRcg(volatile UCHAR * base, ULONG cmdOff, ULONG cfgVal)
         W32(base, cmdOff, cmd | 2u);
         forced = TRUE;
     }
-    if (!PollReg(base, cmdOff, 0x80000000u, 0u, 500u)) return FALSE;
+    if (!PollReg(base, cmdOff, 0x80000000u, 0u, 500u)) {
+        if (forced) W32(base, cmdOff, cmd);
+        return FALSE;
+    }
     cfg = R32(base, cmdOff + 4u);
     newCfg = (cfg & ~0x0010371Fu) | cfgVal;
     if (newCfg != cfg) W32(base, cmdOff + 4u, newCfg);
@@ -2118,7 +2169,9 @@ static BOOLEAN HfiSendWait(volatile ULONG * hfiVa, ULONG seq, ULONG msgId,
 
 static BOOLEAN BootPowerAndGmuLocked(PUCHAR fwBuf)
 {
+#ifndef ADRENO_TARGET_UKE
     CMD_DB_ARC cx, mx, mxc, gfx;
+#endif
     ULONG fwLen = 0, br, cxGds, off = 0, fwVer;
     volatile ULONGLONG *ptL1, *ptL2Lo, *ptL2Hi, *ptL3L0, *ptL3L1, *ptL3H;
     volatile UCHAR * dataVa;
@@ -2139,38 +2192,14 @@ static BOOLEAN BootPowerAndGmuLocked(PUCHAR fwBuf)
     }
 
 #ifdef ADRENO_TARGET_UKE
-    {
-        NTSTATUS arbSt = UkeArbConnectLocked(500u);
-        if (NT_SUCCESS(arbSt)) {
-            NTSTATUS sCx = UkeArbVoteArcLocked("cx.lvl", 0x100u);
-            NTSTATUS sMx = UkeArbVoteArcLocked("mx.lvl", 0x100u);
-            NTSTATUS sMxc = UkeArbVoteArcLocked("mxc.lvl", 0x100u);
-            if (sMxc == STATUS_OBJECT_NAME_NOT_FOUND) {
-                sMxc = UkeArbVoteArcLocked("gmxc.lvl", 0x100u);
-            }
-            NTSTATUS sGfx = UkeArbVoteArcLocked("gfx.lvl", 0x0C0u);
-            LogPrint("hw: uke-soc-arb ARC votes cx=%08x mx=%08x mxc=%08x gfx=%08x\n",
-                     sCx, sMx, sMxc, sGfx);
-            SleepMs(2u);
-        } else if (arbSt == STATUS_OBJECT_NAME_NOT_FOUND) {
-            /* Fallback only when uke-soc-arb is not installed on the system. */
-            g_Rsc = MapIo(PA_APPS_RSC_DRV2, SZ_APPS_RSC_DRV2);
-            if (g_Rsc != NULL) {
-                LogPrint("hw: uke-soc-arb absent, falling back to direct RSC drv-2\n");
-                if (CmdDbLookupArc("cx.lvl", &cx) && cx.Addr)   (void)RpmhWriteTcs0(cx.Addr, FindArcIdx(&cx, 0x100u));
-                if (CmdDbLookupArc("mx.lvl", &mx) && mx.Addr)   (void)RpmhWriteTcs0(mx.Addr, FindArcIdx(&mx, 0x100u));
-                if ((!CmdDbLookupArc("mxc.lvl", &mxc) || mxc.Addr == 0u) && !CmdDbLookupArc("gmxc.lvl", &mxc)) {
-                    RtlZeroMemory(&mxc, sizeof(mxc));
-                }
-                if (mxc.Addr != 0u) (void)RpmhWriteTcs0(mxc.Addr, FindArcIdx(&mxc, 0x100u));
-                if (CmdDbLookupArc("gfx.lvl", &gfx) && gfx.Addr)(void)RpmhWriteTcs0(gfx.Addr, FindArcIdx(&gfx, 0x0C0u));
-                SleepMs(2u);
-            }
-        } else {
-            LogPrint("hw: uke-soc-arb connect failed st=%08x (skipping unarbitrated RSC write)\n", arbSt);
-            return FALSE;
-        }
+    NTSTATUS arbSt = UkeArbConnectLocked(500u);
+    if (NT_SUCCESS(arbSt)) arbSt = UkeArbRailsLocked(TRUE);
+    if (!NT_SUCCESS(arbSt)) {
+        g_BootFailure = arbSt;
+        LogPrint("hw: uke-soc-arb bring-up failed %08x\n", arbSt);
+        return FALSE;
     }
+    SleepMs(2u);
 #else
     if (g_Rsc != NULL) {
         if (CmdDbLookupArc("cx.lvl", &cx) && cx.Addr)   (void)RpmhWriteTcs0(cx.Addr, FindArcIdx(&cx, 0x100u));
@@ -2181,18 +2210,29 @@ static BOOLEAN BootPowerAndGmuLocked(PUCHAR fwBuf)
     }
 #endif
 
+#ifdef ADRENO_TARGET_UKE
+    g_UkeArb.ConfigClock = TRUE;
+#endif
     if (!EnableBranch(g_Gcc, GCC_GPU_CFG_AHB_CBCR, TRUE, FALSE)) return FALSE;
     if ((R32(g_Gcc, GCC_APCS_GPLL_ENA_VOTE) & 1u) == 0u) {
         W32(g_Gcc, GCC_APCS_GPLL_ENA_VOTE, R32(g_Gcc, GCC_APCS_GPLL_ENA_VOTE) | 1u);
     }
     if (!PollReg(g_Gcc, GCC_GPLL0_MODE, 0x80000000u, 0x80000000u, 500u)) return FALSE;
     br = R32(g_Gcc, GCC_APCS_CLK_BR_ENA_VOTE);
+#ifdef ADRENO_TARGET_UKE
+    if (br == MAXULONG) return FALSE;
+    g_UkeArb.GccVotes = ~br & 0x00018000u;
+#endif
     if ((br & 0x00018000u) != 0x00018000u) {
         W32(g_Gcc, GCC_APCS_CLK_BR_ENA_VOTE, br | 0x00018000u);
         StallUs(10u);
     }
 
     cxGds = R32(g_Gpucc, GPUCC_CX_GDSCR);
+#ifdef ADRENO_TARGET_UKE
+    if (cxGds == MAXULONG) return FALSE;
+    g_UkeArb.CxRequested = TRUE;
+#endif
     if (cxGds & 1u) {
         W32(g_Gpucc, GPUCC_CX_GDSCR, cxGds & ~1u);
         StallUs(2u);
@@ -2205,32 +2245,34 @@ static BOOLEAN BootPowerAndGmuLocked(PUCHAR fwBuf)
         return FALSE;
     }
 
-    (void)EnableBranch(g_Gpucc, GPUCC_HLOS1_VOTE_SMMU_CBCR, FALSE, FALSE);
-    (void)EnableBranch(g_Gcc, GCC_GPU_MEMNOC_GFX_CBCR, TRUE, FALSE);
-    (void)EnableBranch(g_Gcc, GCC_GPU_SNOC_DVM_GFX_CBCR, FALSE, TRUE);
-    (void)EnableBranch(g_Gcc, GCC_DDRSS_GPU_AXI_CBCR, FALSE, TRUE);
+#ifdef ADRENO_TARGET_UKE
+    g_UkeArb.CxAccessible = TRUE;
+#endif
+    if (!EnableBranch(g_Gpucc, GPUCC_HLOS1_VOTE_SMMU_CBCR, FALSE, FALSE)) return FALSE;
+    if (!EnableBranch(g_Gcc, GCC_GPU_MEMNOC_GFX_CBCR, TRUE, FALSE)) return FALSE;
+    if (!EnableBranch(g_Gcc, GCC_GPU_SNOC_DVM_GFX_CBCR, FALSE, TRUE)) return FALSE;
+    if (!EnableBranch(g_Gcc, GCC_DDRSS_GPU_AXI_CBCR, FALSE, TRUE)) return FALSE;
 
-    (void)ProgramRcg(g_Gpucc, GPUCC_HUB_RCG_CMD, (5u << 8) | 5u | 0x00100000u);
-    (void)EnableBranch(g_Gpucc, GPUCC_HUB_AON_CBCR, FALSE, FALSE);
-    (void)EnableBranch(g_Gpucc, GPUCC_HUB_CX_INT_CBCR, FALSE, FALSE);
-    (void)EnableBranch(g_Gpucc, GPUCC_CRC_AHB_CBCR, FALSE, FALSE);
-    (void)EnableBranch(g_Gpucc, GPUCC_AHB_CBCR, FALSE, TRUE);
-    (void)ProgramRcg(g_Gpucc, GPUCC_FF_RCG_CMD, (5u << 8) | 5u | 0x00100000u);
-    (void)EnableBranch(g_Gpucc, GPUCC_CX_FF_CBCR, FALSE, FALSE);
-    (void)EnableBranch(g_Gpucc, GPUCC_MEMNOC_GFX_CBCR, FALSE, FALSE);
+    if (!ProgramRcg(g_Gpucc, GPUCC_HUB_RCG_CMD, (5u << 8) | 5u | 0x00100000u)) return FALSE;
+    if (!EnableBranch(g_Gpucc, GPUCC_HUB_AON_CBCR, FALSE, FALSE)) return FALSE;
+    if (!EnableBranch(g_Gpucc, GPUCC_HUB_CX_INT_CBCR, FALSE, FALSE)) return FALSE;
+    if (!EnableBranch(g_Gpucc, GPUCC_CRC_AHB_CBCR, FALSE, FALSE)) return FALSE;
+    if (!EnableBranch(g_Gpucc, GPUCC_AHB_CBCR, FALSE, TRUE)) return FALSE;
+    if (!ProgramRcg(g_Gpucc, GPUCC_FF_RCG_CMD, (5u << 8) | 5u | 0x00100000u)) return FALSE;
+    if (!EnableBranch(g_Gpucc, GPUCC_CX_FF_CBCR, FALSE, FALSE)) return FALSE;
+    if (!EnableBranch(g_Gpucc, GPUCC_MEMNOC_GFX_CBCR, FALSE, FALSE)) return FALSE;
 
 #ifdef ADRENO_TARGET_UKE
-    (void)ConfigLucidPll(GPUCC_PLL0_BASE, 0x1Au, 0x9000u, FALSE);
+    if (!ConfigLucidPll(GPUCC_PLL0_BASE, 0x1Au, 0x9000u, FALSE)) return FALSE;
 #else
-    (void)ConfigLucidPll(GPUCC_PLL0_BASE, 0x1Eu, 0xBAAAu, FALSE);
+    if (!ConfigLucidPll(GPUCC_PLL0_BASE, 0x1Eu, 0xBAAAu, FALSE)) return FALSE;
 #endif
-    if (ConfigLucidPll(GPUCC_PLL1_BASE, 0x16u, 0xEAAAu, TRUE)) {
-        (void)ProgramRcg(g_Gpucc, GPUCC_GMU_RCG_CMD, (3u << 8) | 3u | 0x00100000u);
-    }
-    (void)EnableBranch(g_Gpucc, GPUCC_CXO_AON_CBCR, FALSE, FALSE);
-    (void)EnableBranch(g_Gpucc, GPUCC_DEMET_CBCR, FALSE, FALSE);
-    (void)EnableBranch(g_Gpucc, GPUCC_CXO_CBCR, FALSE, FALSE);
-    (void)EnableBranch(g_Gpucc, GPUCC_CX_GMU_CBCR, FALSE, FALSE);
+    if (!ConfigLucidPll(GPUCC_PLL1_BASE, 0x16u, 0xEAAAu, TRUE)) return FALSE;
+    if (!ProgramRcg(g_Gpucc, GPUCC_GMU_RCG_CMD, (3u << 8) | 3u | 0x00100000u)) return FALSE;
+    if (!EnableBranch(g_Gpucc, GPUCC_CXO_AON_CBCR, FALSE, FALSE)) return FALSE;
+    if (!EnableBranch(g_Gpucc, GPUCC_DEMET_CBCR, FALSE, FALSE)) return FALSE;
+    if (!EnableBranch(g_Gpucc, GPUCC_CXO_CBCR, FALSE, FALSE)) return FALSE;
+    if (!EnableBranch(g_Gpucc, GPUCC_CX_GMU_CBCR, FALSE, FALSE)) return FALSE;
 
     if ((R32(g_Gpucc, GPUCC_GX_GDSCR) & 1u) == 0u) {
         W32(g_Gpucc, GPUCC_GX_GDSCR, R32(g_Gpucc, GPUCC_GX_GDSCR) | 1u);
@@ -2262,7 +2304,7 @@ static BOOLEAN BootPowerAndGmuLocked(PUCHAR fwBuf)
     if (!HwLoadFwCachedLocked(A740_FW_GMU,
                               L"\\??\\C:\\Windows\\System32\\drivers\\adreno732\\gen71100_gmu.bin",
                               L"\\??\\C:\\Users\\Public\\gen71100_gmu.bin",
-                              fwBuf, 131072u, &fwLen, (BOOLEAN)(!g_S4ResumeNoDisk))) {
+                              fwBuf, 131072u, &fwLen, (BOOLEAN)(!g_ResumeNoDisk))) {
         LogPrint("hw: missing gen71100_gmu.bin\n");
         return FALSE;
     }
@@ -2270,7 +2312,7 @@ static BOOLEAN BootPowerAndGmuLocked(PUCHAR fwBuf)
     if (!HwLoadFwCachedLocked(A740_FW_GMU,
                               L"\\??\\C:\\Windows\\System32\\drivers\\adreno740\\gmu_gen70200.bin",
                               L"\\??\\C:\\Users\\Public\\gmu_gen70200.bin",
-                              fwBuf, 131072u, &fwLen, (BOOLEAN)(!g_S4ResumeNoDisk))) {
+                              fwBuf, 131072u, &fwLen, (BOOLEAN)(!g_ResumeNoDisk))) {
         LogPrint("hw: missing gmu_gen70200.bin\n");
         return FALSE;
     }
@@ -3015,7 +3057,7 @@ static BOOLEAN ProgramA740AndStartCpLocked(PUCHAR fwBuf)
         if (!HwLoadFwCachedLocked(A740_FW_ZAP,
                                   L"\\??\\C:\\Windows\\System32\\drivers\\adreno732\\gen71100_zap.mbn",
                                   L"\\??\\C:\\Users\\Public\\gen71100_zap.mbn",
-                                  fwBuf, 131072u, &zapLen, (BOOLEAN)(!g_S4ResumeNoDisk)) || zapLen < 52u ||
+                                  fwBuf, 131072u, &zapLen, (BOOLEAN)(!g_ResumeNoDisk)) || zapLen < 52u ||
             fwBuf[0] != 0x7F || fwBuf[1] != 'E' || fwBuf[2] != 'L' || fwBuf[3] != 'F') {
             LogPrint("hw: invalid/missing gen71100_zap.mbn\n");
             return FALSE;
@@ -3024,7 +3066,7 @@ static BOOLEAN ProgramA740AndStartCpLocked(PUCHAR fwBuf)
         if (!HwLoadFwCachedLocked(A740_FW_ZAP,
                                   L"\\??\\C:\\Windows\\System32\\drivers\\adreno740\\a740_zap.mbn",
                                   L"\\??\\C:\\Users\\Public\\a740_zap.mbn",
-                                  fwBuf, 131072u, &zapLen, (BOOLEAN)(!g_S4ResumeNoDisk)) || zapLen < 52u ||
+                                  fwBuf, 131072u, &zapLen, (BOOLEAN)(!g_ResumeNoDisk)) || zapLen < 52u ||
             fwBuf[0] != 0x7F || fwBuf[1] != 'E' || fwBuf[2] != 'L' || fwBuf[3] != 'F') {
             LogPrint("hw: invalid/missing a740_zap.mbn\n");
             return FALSE;
@@ -3595,7 +3637,7 @@ static BOOLEAN DisableCb0Locked(VOID)
         (R32(g_Smmu, CB0_OFF + 0x7F4u) & 1u) != 0) {
         ok = FALSE;
     }
-    g_Cb0Active = FALSE;
+    g_Cb0Active = !ok;
     g_Cb0SafeFree = ok;
     g_ActiveTtbr0Pa = 0ULL;
     g_ActiveAsid = 0u;
@@ -3628,8 +3670,82 @@ static BOOLEAN HwStopSyncNoopCb(PVOID Context)
     UNREFERENCED_PARAMETER(Context);
     return TRUE;
 }
-static VOID HwStopLockedEx(BOOLEAN PreserveUserAs)
+#ifdef ADRENO_TARGET_UKE
+static BOOLEAN UkeDisableBranch(volatile UCHAR *Base, ULONG Offset)
 {
+    ULONG value = R32(Base, Offset);
+    if (value == MAXULONG) return FALSE;
+    if (value & 1u) W32(Base, Offset, value & ~1u);
+    /* Shared and HW-gated clocks can remain running after our vote drops. */
+    return PollReg(Base, Offset, 1u, 0u, 500u);
+}
+
+/* No CP, GMU, translation or interrupt references remain. Reverse the
+ * dependency order in BootPowerAndGmuLocked, keeping CFG AHB to the end. */
+static NTSTATUS UkePowerOffLocked(VOID)
+{
+    static const ULONG branches[] = {
+        GPUCC_CX_GMU_CBCR, GPUCC_CXO_CBCR, GPUCC_DEMET_CBCR,
+        GPUCC_CXO_AON_CBCR, GPUCC_MEMNOC_GFX_CBCR, GPUCC_CX_FF_CBCR,
+        GPUCC_AHB_CBCR, GPUCC_CRC_AHB_CBCR, GPUCC_HUB_CX_INT_CBCR,
+        GPUCC_HUB_AON_CBCR, GPUCC_HLOS1_VOTE_SMMU_CBCR
+    };
+    static const ULONG gcc[] = {
+        GCC_DDRSS_GPU_AXI_CBCR, GCC_GPU_SNOC_DVM_GFX_CBCR, GCC_GPU_MEMNOC_GFX_CBCR
+    };
+    BOOLEAN ok = TRUE;
+    if (g_UkeArb.CxAccessible) {
+        ULONG gx = R32(g_Gpucc, GPUCC_GX_GDSCR);
+        if (gx != MAXULONG) W32(g_Gpucc, GPUCC_GX_GDSCR, gx | 1u);
+        if (!PollReg(g_Gpucc, GPUCC_GX_CFG_GDSCR, 1u << 15, 1u << 15, 3000u)) ok = FALSE;
+        for (ULONG i = 0; i < RTL_NUMBER_OF(branches); ++i)
+            if (!UkeDisableBranch(g_Gpucc, branches[i])) ok = FALSE;
+        for (ULONG i = 0; i < 2; ++i) {
+            ULONG pll = i ? GPUCC_PLL1_BASE : GPUCC_PLL0_BASE;
+            ULONG mode = R32(g_Gpucc, pll + PLL_OFF_MODE);
+            if (mode == MAXULONG) {
+                ok = FALSE;
+                continue;
+            }
+            W32(g_Gpucc, pll + PLL_OFF_MODE, mode & ~1u);
+            DsbSy();
+            W32(g_Gpucc, pll + PLL_OFF_OPMODE, 0u);
+            W32(g_Gpucc, pll + PLL_OFF_MODE, mode & ~5u);
+            if (!PollReg(g_Gpucc, pll + PLL_OFF_MODE, 0x80000005u, 0u, 1500u)) ok = FALSE;
+        }
+        for (ULONG i = 0; i < RTL_NUMBER_OF(gcc); ++i)
+            if (!UkeDisableBranch(g_Gcc, gcc[i])) ok = FALSE;
+    }
+    if (g_UkeArb.CxRequested) {
+        ULONG cx = R32(g_Gpucc, GPUCC_CX_GDSCR);
+        DsbSy();
+        if (cx != MAXULONG) W32(g_Gpucc, GPUCC_CX_GDSCR, cx | 1u);
+        /* Cliffs declares no-status-check-on-disable for CX. Check the
+         * software collapse request, not an aggregate hardware vote. */
+        if (!PollReg(g_Gpucc, GPUCC_CX_GDSCR, 1u, 1u, 1500u)) ok = FALSE;
+    }
+    if (g_UkeArb.GccVotes) {
+        ULONG br = R32(g_Gcc, GCC_APCS_CLK_BR_ENA_VOTE);
+        if (br == MAXULONG) ok = FALSE;
+        else W32(g_Gcc, GCC_APCS_CLK_BR_ENA_VOTE, br & ~g_UkeArb.GccVotes);
+    }
+    if (g_UkeArb.ConfigClock && !UkeDisableBranch(g_Gcc, GCC_GPU_CFG_AHB_CBCR)) ok = FALSE;
+    DsbSy();
+    NTSTATUS rails = UkeArbRailsLocked(FALSE);
+    g_UkeArb.CxAccessible = FALSE;
+    g_UkeArb.CxRequested = FALSE;
+    g_UkeArb.GccVotes = 0;
+    g_UkeArb.ConfigClock = FALSE;
+    NTSTATUS close = UkeArbDisconnectLocked();
+    if (!NT_SUCCESS(rails)) return rails;
+    if (!NT_SUCCESS(close)) return close;
+    return ok ? STATUS_SUCCESS : STATUS_IO_TIMEOUT;
+}
+#endif
+
+static NTSTATUS HwStopLockedEx(BOOLEAN PreserveUserAs)
+{
+    NTSTATUS status = STATUS_SUCCESS;
     BOOLEAN safeFreeCb0 = TRUE, safeFreeGmu = TRUE;
 
     HwQuiesceRuntimeLocked(NULL);
@@ -3672,14 +3788,20 @@ static VOID HwStopLockedEx(BOOLEAN PreserveUserAs)
     }
 
     if (g_Gmu != NULL) {
+        W32(g_Gmu, GMU_G2H_INTR_MASK, MAXULONG);
+        W32(g_Gmu, GMU_AO_HOST_INTR_MASK, 0x7fu);
         if (g_OobHeld) {
             W32(g_Gmu, GMU_H2G_SET, 1u << 31);
+            DsbSy();
             StallUs(200u);
             g_OobHeld = FALSE;
         }
         W32(g_Gmu, GMU_CM3_SYSRESET, 1u);
         (void)PollReg(g_Gmu, GMU_CM3_SYSRESET, 1u, 1u, 1000u);
         if (R32(g_Gmu, GMU_CM3_SYSRESET) != 1u) safeFreeGmu = FALSE;
+        W32(g_Gmu, GMU_G2H_INTR_CLEAR, MAXULONG);
+        W32(g_Gmu, GMU_AO_HOST_INTR_CLR, MAXULONG);
+        DsbSy();
     }
 
     if (g_Cb2Active && g_Smmu != NULL) {
@@ -3691,8 +3813,17 @@ static VOID HwStopLockedEx(BOOLEAN PreserveUserAs)
         W32(g_Smmu, 0x0808u, 0u);
         W32(g_Smmu, 0x0C08u, 0x00020000u);
         if (R32(g_Smmu, CB2_OFF) != 0 || (R32(g_Smmu, CB2_OFF + 0x7F4u) & 1u) != 0) safeFreeGmu = FALSE;
-        g_Cb2Active = FALSE;
+        g_Cb2Active = !safeFreeGmu;
     }
+
+    if (!safeFreeCb0 || !safeFreeGmu || g_ZapState != A740_ZAP_OFF)
+        status = STATUS_DEVICE_HARDWARE_ERROR;
+#ifdef ADRENO_TARGET_UKE
+    if (safeFreeCb0 && safeFreeGmu) {
+        NTSTATUS off = UkePowerOffLocked();
+        if (!NT_SUCCESS(off)) status = off;
+    }
+#endif
 
     if (safeFreeCb0) {
         HwReapRetiredAsLocked(TRUE);
@@ -3745,14 +3876,17 @@ static VOID HwStopLockedEx(BOOLEAN PreserveUserAs)
     g_ActiveRings = 1u;
     g_IfpcEnabled = FALSE;
 
+    if (!safeFreeCb0 || !safeFreeGmu) {
+        /* Keep the MMIO and the arbiter client for a shutdown retry. */
+        g_HwWedged = TRUE;
+        KeReleaseMutex(&g_DcvsLock, FALSE);
+        return status;
+    }
     UnmapIo(&g_Kgsl, SZ_KGSL);     UnmapIo(&g_Gmu, SZ_GMU_CORE);
     UnmapIo(&g_Smmu, SZ_KGSL_SMMU);UnmapIo(&g_Pdc, SZ_GMU_PDC);
     UnmapIo(&g_Rscc, SZ_RSCC);     UnmapIo(&g_CxMisc, SZ_CX_MISC);
     UnmapIo(&g_Gpucc, SZ_GPUCC);   UnmapIo(&g_Gcc, SZ_GCC);
     UnmapIo(&g_Rsc, SZ_APPS_RSC_DRV2); UnmapIo(&g_CmdDb, SZ_CMD_DB);
-#ifdef ADRENO_TARGET_UKE
-    UkeArbDisconnectLocked();
-#endif
     UnmapIo(&g_Tsens2, SZ_TSENS2);     UnmapIo(&g_Gicd, SZ_GICD);
     UnmapIo(&g_Llcc0, A740_SZ_LLCC_MMIO);
     g_LlccBanks[0] = NULL;
@@ -3763,13 +3897,15 @@ static VOID HwStopLockedEx(BOOLEAN PreserveUserAs)
     UnmapIo(&g_LlccBcastAnd, A740_SZ_LLCC_MMIO);
     g_LlccGpuActive = FALSE;
     g_LlccHtwActive = FALSE;
-    g_HwWedged = FALSE;
+    g_HwWedged = !NT_SUCCESS(status);
     KeReleaseMutex(&g_DcvsLock, FALSE);
+    return status;
 }
 
 static VOID HwStopLocked(VOID)
 {
-    HwStopLockedEx(FALSE);
+    NTSTATUS status = HwStopLockedEx(FALSE);
+    if (!NT_SUCCESS(status)) LogPrint("hw: stop failed %08x\n", status);
 }
 
 static VOID HwDcvsResetStateLocked(VOID);
@@ -3900,6 +4036,9 @@ static BOOLEAN HwStartAttemptLocked(VOID)
     ULONGLONG ecatsPa = 0ULL;
 
     if (g_HwReady) return TRUE;
+    /* Never overwrite a pool retained after a failed DMA shutdown. */
+    if ((!g_Cb0SafeFree || g_GmuPoolVa || g_ZapState != A740_ZAP_OFF) &&
+        !NT_SUCCESS(HwStopLockedEx(TRUE))) return FALSE;
     const BOOLEAN retained = g_DefaultAs != NULL;
     g_CpHalted = FALSE;
     g_Cb0SafeFree = TRUE;
@@ -3912,7 +4051,7 @@ static BOOLEAN HwStartAttemptLocked(VOID)
     if (!HwLoadFwCachedLocked(A740_FW_SQE,
                               L"\\??\\C:\\Windows\\System32\\drivers\\adreno732\\gen71100_sqe.fw",
                               L"\\??\\C:\\Users\\Public\\gen71100_sqe.fw",
-                              fwBuf, 131072u, &sqeLen, (BOOLEAN)(!g_S4ResumeNoDisk)) || sqeLen < 8u || (sqeLen - 4u) > 0x13000u) {
+                              fwBuf, 131072u, &sqeLen, (BOOLEAN)(!g_ResumeNoDisk)) || sqeLen < 8u || (sqeLen - 4u) > 0x13000u) {
         LogPrint("hw: missing/invalid gen71100_sqe.fw\n");
         goto fail;
     }
@@ -3920,7 +4059,7 @@ static BOOLEAN HwStartAttemptLocked(VOID)
     if (!HwLoadFwCachedLocked(A740_FW_SQE,
                               L"\\??\\C:\\Windows\\System32\\drivers\\adreno740\\a740_sqe.fw",
                               L"\\??\\C:\\Users\\Public\\a740_sqe.fw",
-                              fwBuf, 131072u, &sqeLen, (BOOLEAN)(!g_S4ResumeNoDisk)) || sqeLen < 8u || (sqeLen - 4u) > 0x13000u) {
+                              fwBuf, 131072u, &sqeLen, (BOOLEAN)(!g_ResumeNoDisk)) || sqeLen < 8u || (sqeLen - 4u) > 0x13000u) {
         LogPrint("hw: missing/invalid a740_sqe.fw\n");
         goto fail;
     }
@@ -4083,7 +4222,10 @@ static BOOLEAN HwStartAttemptLocked(VOID)
     }
 
 fail:
-    if (!ok) HwStopLockedEx(retained);
+    if (!ok) {
+        NTSTATUS status = HwStopLockedEx(retained);
+        if (!NT_SUCCESS(status)) g_BootFailure = status;
+    }
     ExFreePoolWithTag(fwBuf, A740_POOL_TAG);
     return ok;
 }
@@ -4093,6 +4235,7 @@ static BOOLEAN HwStartLocked(VOID)
     /* A failed CP switch test downgrades exactly once per attempt. Never
      * retry other failures or restart with a live translation context. */
     for (;;) {
+        g_BootFailure = STATUS_DEVICE_HARDWARE_ERROR;
         A740_SWITCH_MODE attempted = g_SwitchMode;
         if (HwStartAttemptLocked()) return TRUE;
         if (attempted == g_SwitchMode || !g_Cb0SafeFree) return FALSE;
@@ -4122,8 +4265,8 @@ VOID HwBindInterruptLock(A740_ADAPTER *Adapter)
         g_DxgkSyncBound = TRUE;
         InterlockedExchange(&g_HwStopping, 0);
         InterlockedExchange(&g_AdapterD3, 0);
-        g_RestartAfterHibernate = FALSE;
-        g_S4ResumeNoDisk = FALSE;
+        g_RestartAfterD3 = FALSE;
+        g_ResumeNoDisk = FALSE;
     } else if (g_DxgkSyncBound) {
         ExWaitForRundownProtectionRelease(&g_DxgkSyncRundown);
         RtlZeroMemory(&g_DxgkSync, sizeof(g_DxgkSync));
@@ -5669,77 +5812,163 @@ BOOLEAN HwIsAdapterInD3(VOID)
     return (BOOLEAN)(InterlockedCompareExchange(&g_AdapterD3, 0, 0) != 0);
 }
 
-VOID HwAdapterSuspend(BOOLEAN Hibernate)
+static VOID HwD3Stats(NTSTATUS Status)
 {
-    /* Block new submissions, recoveries, DCVS ticks, and async F-state work first. */
-    LONG prevD3 = InterlockedExchange(&g_AdapterD3, 1);
+    const A740_POWER_VALUE stats[] = {
+        { L"GpuD3CollapseCount", g_D3Collapses },
+        { L"GpuD3ResumeCount", g_D3Resumes },
+        { L"GpuD3LastStatus", (ULONG)Status }
+    };
+    TgWritePowerStats(stats, RTL_NUMBER_OF(stats));
+    LogPrint("hw: D3 collapse=%u resume=%u status=%08x\n", g_D3Collapses, g_D3Resumes, Status);
+}
+
+/* g_HwLock has excluded new doorbells. Keep preemption and fence IRQs
+ * live until all priority queues have retired and the current CP is idle. */
+static BOOLEAN HwD3IdleSync(PVOID Context)
+{
+    BOOLEAN *idle = Context;
+    if (g_PreemptState == A740_PREEMPT_FAULTED || g_HwWedged) return FALSE;
+    if (g_ActiveRings > 1u) {
+        HwRepairPreemptStopDirql();
+        HwPreemptTriggerDirql();
+        if (HwAnyOtherRingPendingDirql()) return TRUE;
+    }
+    DmbSy();
+    for (ULONG r = 0; r < g_ActiveRings; ++r) {
+        ULONG done = g_MemptrsVa[MEMPTRS_RING(r) + MEMPTRS_OFF_FENCE_BR];
+        if ((LONG)(done - g_RingSubmittedFence[r]) < 0 ||
+            g_MemptrsVa[MEMPTRS_RING(r) + MEMPTRS_OFF_ACTIVE_IB]) return TRUE;
+    }
+    ULONG rp = KgslR32(A740_CP_RB_RPTR);
+    *idle = rp == g_RingWptr[g_CurRing] && rp == KgslR32(A740_CP_RB_WPTR) &&
+            (KgslR32(0x0210u) & ~1u) == 0;
+    return TRUE;
+}
+
+static NTSTATUS HwDrainD3Locked(VOID)
+{
+    if (!HwKeepaliveVote(TRUE)) return STATUS_DEVICE_NOT_READY;
+    NTSTATUS st;
+    ULONGLONG deadline = KeQueryInterruptTime() + 5000000ULL;
+    do {
+        BOOLEAN idle = FALSE;
+        st = HwSynchronizeRuntime(HwD3IdleSync, &idle);
+        if (!NT_SUCCESS(st) || idle) break;
+        st = STATUS_IO_TIMEOUT;
+        SleepMs(1u);
+    } while (KeQueryInterruptTime() < deadline);
+    (void)HwKeepaliveVote(FALSE);
+    return st;
+}
+
+NTSTATUS HwAdapterSuspend(BOOLEAN ColdPowerDown)
+{
+    BOOLEAN collapse = ColdPowerDown;
+#ifdef ADRENO_TARGET_UKE
+    collapse = collapse || g_GpuD3PowerCollapse;
+#endif
+    NTSTATUS status = STATUS_SUCCESS;
+    NT_ASSERT(KeGetCurrentIrql() == PASSIVE_LEVEL);
+    KeWaitForSingleObject(&g_HwLock, Executive, KernelMode, FALSE, NULL);
+    if (HwIsAdapterInD3() && (!collapse || !g_HwReady)) {
+        KeReleaseMutex(&g_HwLock, FALSE);
+        return STATUS_SUCCESS;
+    }
+    /* Serialize with TDR first. The DCVS mutex is a barrier against an
+     * in-flight HFI transaction. The worker parks indefinitely on its
+     * event in D3, so no thread join is needed under either mutex. */
+    InterlockedExchange(&g_AdapterD3, 1);
     EngInterruptTelemetry();
     EngCancelPendingFState();
+    KeWaitForSingleObject(&g_DcvsLock, Executive, KernelMode, FALSE, NULL);
+    KeReleaseMutex(&g_DcvsLock, FALSE);
+    HwDcvsWake();
+
+    if (g_HwReady) {
+        status = HwDrainD3Locked();
+        if (!NT_SUCCESS(status) && !ColdPowerDown) {
+            InterlockedExchange(&g_AdapterD3, 0);
+            KeReleaseMutex(&g_HwLock, FALSE);
+            HwDcvsWake();
+            HwD3Stats(status);
+            return status;
+        }
+        if (!NT_SUCCESS(status)) LogPrint("hw: system shutdown forced CP stop %08x\n", status);
+    }
+
+    if (collapse && (g_HwReady || g_Cb0Active || g_Cb2Active || g_Gmu || g_Kgsl)) {
+        g_RestartAfterD3 = TRUE;
+        InterlockedExchange64(&g_PreemptDeadlineQpc, 0);
+        InterlockedExchange(&g_PreemptRecoveryPending, 0);
+        status = HwStopLockedEx(TRUE);
+        if (NT_SUCCESS(status)) {
+            ++g_D3Collapses;
+            InterlockedIncrement(&g_SuspendCount);
+            InterlockedExchange(&g_CurrentFState, 2);
+            InterlockedExchange64(&g_CurrentFreqHz, 0);
+        }
+    } else if (g_HwReady && g_HfiVa) {
+        uint32_t gpu, bw;
+        uint64_t hz;
+        A740IfpcFStateToOpp(2, &gpu, &bw, &hz);
+        KeWaitForSingleObject(&g_DcvsLock, Executive, KernelMode, FALSE, NULL);
+        if (g_Sched.active_fstate != 2u) {
+            if (HwDcvsSendVoteLocked(gpu, bw, hz, "ADAPTER_D3")) {
+                g_Sched.active_fstate = 2;
+                InterlockedExchange(&g_CurrentFState, 2);
+                InterlockedIncrement(&g_SuspendCount);
+            } else {
+                status = STATUS_IO_TIMEOUT;
+            }
+        }
+        KeReleaseMutex(&g_DcvsLock, FALSE);
+    }
     KIRQL irql;
     KeAcquireSpinLock(&g_BusyAcctLock, &irql);
     HwResetBusyLocked(g_HwEpoch);
     KeReleaseSpinLock(&g_BusyAcctLock, irql);
-    if (Hibernate) {
-        /* Stop HwDcvsThread outside g_HwLock/g_DcvsLock to prevent lock-order deadlocks. */
-        HwDcvsThreadStop();
-    }
-    KeWaitForSingleObject(&g_HwLock, Executive, KernelMode, FALSE, NULL);
-    KeWaitForSingleObject(&g_DcvsLock, Executive, KernelMode, FALSE, NULL);
-    if (prevD3 == 0 && g_HwReady && !g_HwWedged && g_HfiVa != NULL) {
-        uint32_t gpuLevel, bwLevel;
-        uint64_t hz;
-        A740IfpcFStateToOpp(2u, &gpuLevel, &bwLevel, &hz);
-        if (g_Sched.active_fstate != 2u &&
-            HwDcvsSendVoteLocked(gpuLevel, bwLevel, hz, "ADAPTER_D3")) {
-            g_Sched.active_fstate = 2u;
-            InterlockedExchange(&g_CurrentFState, 2);
-            InterlockedIncrement(&g_SuspendCount);
-        }
-    }
-    KeReleaseMutex(&g_DcvsLock, FALSE);
-    if (Hibernate && (g_HwReady || g_Cb0Active || g_Cb2Active || g_Gmu != NULL || g_Kgsl != NULL)) {
-        if (g_HwReady) {
-            g_RestartAfterHibernate = TRUE;
-        }
-        HwStopLockedEx(TRUE);
-        LogPrint("hw: S4 GMU/CP/SMMU stopped (restart=%u, retained GPU address spaces & FW cache)\n",
-                 g_RestartAfterHibernate ? 1u : 0u);
-    }
     KeReleaseMutex(&g_HwLock, FALSE);
-    if (!Hibernate) {
-        HwDcvsWake();
-    }
+    HwD3Stats(status);
+    return status;
 }
 
 NTSTATUS HwAdapterResume(VOID)
 {
+    NTSTATUS status = STATUS_SUCCESS;
     BOOLEAN restarted = FALSE;
-    BOOLEAN ok = TRUE;
-
+    NT_ASSERT(KeGetCurrentIrql() == PASSIVE_LEVEL);
     KeWaitForSingleObject(&g_HwLock, Executive, KernelMode, FALSE, NULL);
-    if (g_RestartAfterHibernate) {
-        g_S4ResumeNoDisk = TRUE;
-        ok = InterlockedCompareExchange(&g_HwStopping, 0, 0) == 0 && HwStartLocked();
-        g_S4ResumeNoDisk = FALSE;
-        if (ok) {
-            g_RestartAfterHibernate = FALSE;
+    if (!HwIsAdapterInD3()) {
+        KeReleaseMutex(&g_HwLock, FALSE);
+        return STATUS_SUCCESS;
+    }
+    if (g_HwStopping) status = STATUS_DEVICE_NOT_READY;
+    else if (g_RestartAfterD3) {
+        g_ResumeNoDisk = TRUE;
+        if (!HwStartLocked()) status = g_BootFailure;
+        g_ResumeNoDisk = FALSE;
+        if (NT_SUCCESS(status)) {
+            g_RestartAfterD3 = FALSE;
             restarted = TRUE;
-        }
-        LogPrint("hw: S4 GMU/GPU cold start ok=%u\n", ok ? 1u : 0u);
-    }
-    if (ok) {
-        InterlockedExchange(&g_AdapterD3, 0);
-        if (restarted || (g_HwReady && g_DcvsThread == NULL)) {
-            HwDcvsThreadStart();
+            ++g_D3Resumes;
         }
     }
+    if (NT_SUCCESS(status)) InterlockedExchange(&g_AdapterD3, 0);
     KeReleaseMutex(&g_HwLock, FALSE);
     if (restarted) {
         HwWakeFenceWaiters(TRUE);
         MsmNotifyScanout();
     }
-    HwDcvsWake();
-    return ok ? STATUS_SUCCESS : STATUS_DEVICE_HARDWARE_ERROR;
+    if (NT_SUCCESS(status)) {
+        KIRQL irql;
+        KeAcquireSpinLock(&g_RuntimeAdapter->PolicyLock, &irql);
+        EngNotifyFState(A740SharedFState(g_RuntimeAdapter->EngineIdle));
+        KeReleaseSpinLock(&g_RuntimeAdapter->PolicyLock, irql);
+        HwDcvsWake();
+    }
+    HwD3Stats(status);
+    return status;
 }
 
 BOOLEAN HwStart(VOID)
@@ -5747,13 +5976,17 @@ BOOLEAN HwStart(VOID)
     BOOLEAN ok;
     if (g_DisableHw3D || InterlockedCompareExchange(&g_HwStopping, 0, 0) != 0 ||
         InterlockedCompareExchange(&g_AdapterD3, 0, 0) != 0) return FALSE;
-    if (g_HwReady) return TRUE;
+    if (g_HwReady && g_DcvsThread) return TRUE;
     KeWaitForSingleObject(&g_HwLock, Executive, KernelMode, FALSE, NULL);
     ok = InterlockedCompareExchange(&g_HwStopping, 0, 0) == 0 &&
          InterlockedCompareExchange(&g_AdapterD3, 0, 0) == 0 &&
          HwStartLocked();
     if (ok) {
         HwDcvsThreadStart();
+        if (g_DcvsThread == NULL) {
+            (void)HwStopLockedEx(TRUE);
+            ok = FALSE;
+        }
     }
     KeReleaseMutex(&g_HwLock, FALSE);
     return ok;
@@ -6201,8 +6434,8 @@ static BOOLEAN HwRecoverInternal(BOOLEAN PreemptOnly, ULONG TimeoutFence, ULONG 
         LogPrint("hw: GPU recovery reverting to ring-level preemption\n");
     }
     /* Keep the GX vote through the dump. The following reset drops it. */
-    HwStopLockedEx(TRUE);
-    ok = InterlockedCompareExchange(&g_HwStopping, 0, 0) == 0 &&
+    NTSTATUS stopped = HwStopLockedEx(TRUE);
+    ok = NT_SUCCESS(stopped) && InterlockedCompareExchange(&g_HwStopping, 0, 0) == 0 &&
          InterlockedCompareExchange(&g_AdapterD3, 0, 0) == 0 &&
          HwStartLocked();
     KeReleaseMutex(&g_HwLock, FALSE);
@@ -7030,7 +7263,7 @@ UINT HwCurrentFState(VOID)
 ULONGLONG HwCurrentFreqHz(VOID)
 {
     LONGLONG hz = InterlockedCompareExchange64(&g_CurrentFreqHz, 0, 0);
-    return (hz > 0) ? (ULONGLONG)hz : A740_MAX_FREQ_HZ;
+    return hz > 0 ? (ULONGLONG)hz : 0ULL;
 }
 
 BOOLEAN HwIfpcEnabled(VOID)
