@@ -2227,11 +2227,17 @@ static BOOLEAN BootPowerAndGmuLocked(PUCHAR fwBuf)
 #ifdef ADRENO_TARGET_UKE
     g_UkeArb.ConfigClock = TRUE;
 #endif
-    if (!EnableBranch(g_Gcc, GCC_GPU_CFG_AHB_CBCR, TRUE, FALSE)) return FALSE;
+    if (!EnableBranch(g_Gcc, GCC_GPU_CFG_AHB_CBCR, TRUE, FALSE)) {
+        LogPrint("hw: GCC_GPU_CFG_AHB_CBCR enable failed\n");
+        return FALSE;
+    }
     if ((R32(g_Gcc, GCC_APCS_GPLL_ENA_VOTE) & 1u) == 0u) {
         W32(g_Gcc, GCC_APCS_GPLL_ENA_VOTE, R32(g_Gcc, GCC_APCS_GPLL_ENA_VOTE) | 1u);
     }
-    if (!PollReg(g_Gcc, GCC_GPLL0_MODE, 0x80000000u, 0x80000000u, 500u)) return FALSE;
+    if (!PollReg(g_Gcc, GCC_GPLL0_MODE, 0x80000000u, 0x80000000u, 500u)) {
+        LogPrint("hw: GCC_GPLL0_MODE lock failed\n");
+        return FALSE;
+    }
     br = R32(g_Gcc, GCC_APCS_CLK_BR_ENA_VOTE);
 #ifdef ADRENO_TARGET_UKE
     if (br == MAXULONG) return FALSE;
@@ -2262,31 +2268,39 @@ static BOOLEAN BootPowerAndGmuLocked(PUCHAR fwBuf)
 #ifdef ADRENO_TARGET_UKE
     g_UkeArb.CxAccessible = TRUE;
 #endif
-    if (!EnableBranch(g_Gpucc, GPUCC_HLOS1_VOTE_SMMU_CBCR, FALSE, FALSE)) return FALSE;
-    if (!EnableBranch(g_Gcc, GCC_GPU_MEMNOC_GFX_CBCR, TRUE, FALSE)) return FALSE;
-    if (!EnableBranch(g_Gcc, GCC_GPU_SNOC_DVM_GFX_CBCR, FALSE, TRUE)) return FALSE;
-    if (!EnableBranch(g_Gcc, GCC_DDRSS_GPU_AXI_CBCR, FALSE, TRUE)) return FALSE;
+    /* HW-gated / vote-only branches can report CLK_OFF until consumer traffic
+     * begins; preserve v2.19.4.8 tolerance and let CxAxiGateOpen() be the
+     * authoritative readiness gate. */
+    if (!EnableBranch(g_Gpucc, GPUCC_HLOS1_VOTE_SMMU_CBCR, FALSE, FALSE))
+        LogPrint("hw: warn GPUCC_HLOS1_VOTE_SMMU_CBCR=%08x\n", R32(g_Gpucc, GPUCC_HLOS1_VOTE_SMMU_CBCR));
+    if (!EnableBranch(g_Gcc, GCC_GPU_MEMNOC_GFX_CBCR, TRUE, FALSE))
+        LogPrint("hw: warn GCC_GPU_MEMNOC_GFX_CBCR=%08x\n", R32(g_Gcc, GCC_GPU_MEMNOC_GFX_CBCR));
+    (void)EnableBranch(g_Gcc, GCC_GPU_SNOC_DVM_GFX_CBCR, FALSE, TRUE);
+    (void)EnableBranch(g_Gcc, GCC_DDRSS_GPU_AXI_CBCR, FALSE, TRUE);
 
-    if (!ProgramRcg(g_Gpucc, GPUCC_HUB_RCG_CMD, (5u << 8) | 5u | 0x00100000u)) return FALSE;
-    if (!EnableBranch(g_Gpucc, GPUCC_HUB_AON_CBCR, FALSE, FALSE)) return FALSE;
-    if (!EnableBranch(g_Gpucc, GPUCC_HUB_CX_INT_CBCR, FALSE, FALSE)) return FALSE;
-    if (!EnableBranch(g_Gpucc, GPUCC_CRC_AHB_CBCR, FALSE, FALSE)) return FALSE;
-    if (!EnableBranch(g_Gpucc, GPUCC_AHB_CBCR, FALSE, TRUE)) return FALSE;
-    if (!ProgramRcg(g_Gpucc, GPUCC_FF_RCG_CMD, (5u << 8) | 5u | 0x00100000u)) return FALSE;
-    if (!EnableBranch(g_Gpucc, GPUCC_CX_FF_CBCR, FALSE, FALSE)) return FALSE;
-    if (!EnableBranch(g_Gpucc, GPUCC_MEMNOC_GFX_CBCR, FALSE, FALSE)) return FALSE;
+    (void)ProgramRcg(g_Gpucc, GPUCC_HUB_RCG_CMD, (5u << 8) | 5u | 0x00100000u);
+    (void)EnableBranch(g_Gpucc, GPUCC_HUB_AON_CBCR, FALSE, FALSE);
+    (void)EnableBranch(g_Gpucc, GPUCC_HUB_CX_INT_CBCR, FALSE, FALSE);
+    (void)EnableBranch(g_Gpucc, GPUCC_CRC_AHB_CBCR, FALSE, FALSE);
+    (void)EnableBranch(g_Gpucc, GPUCC_AHB_CBCR, FALSE, TRUE);
+    (void)ProgramRcg(g_Gpucc, GPUCC_FF_RCG_CMD, (5u << 8) | 5u | 0x00100000u);
+    (void)EnableBranch(g_Gpucc, GPUCC_CX_FF_CBCR, FALSE, FALSE);
+    (void)EnableBranch(g_Gpucc, GPUCC_MEMNOC_GFX_CBCR, FALSE, FALSE);
 
 #ifdef ADRENO_TARGET_UKE
-    if (!ConfigLucidPll(GPUCC_PLL0_BASE, 0x1Au, 0x9000u, FALSE)) return FALSE;
+    (void)ConfigLucidPll(GPUCC_PLL0_BASE, 0x1Au, 0x9000u, FALSE);
 #else
-    if (!ConfigLucidPll(GPUCC_PLL0_BASE, 0x1Eu, 0xBAAAu, FALSE)) return FALSE;
+    (void)ConfigLucidPll(GPUCC_PLL0_BASE, 0x1Eu, 0xBAAAu, FALSE);
 #endif
-    if (!ConfigLucidPll(GPUCC_PLL1_BASE, 0x16u, 0xEAAAu, TRUE)) return FALSE;
-    if (!ProgramRcg(g_Gpucc, GPUCC_GMU_RCG_CMD, (3u << 8) | 3u | 0x00100000u)) return FALSE;
-    if (!EnableBranch(g_Gpucc, GPUCC_CXO_AON_CBCR, FALSE, FALSE)) return FALSE;
-    if (!EnableBranch(g_Gpucc, GPUCC_DEMET_CBCR, FALSE, FALSE)) return FALSE;
-    if (!EnableBranch(g_Gpucc, GPUCC_CXO_CBCR, FALSE, FALSE)) return FALSE;
-    if (!EnableBranch(g_Gpucc, GPUCC_CX_GMU_CBCR, FALSE, FALSE)) return FALSE;
+    if (ConfigLucidPll(GPUCC_PLL1_BASE, 0x16u, 0xEAAAu, TRUE)) {
+        (void)ProgramRcg(g_Gpucc, GPUCC_GMU_RCG_CMD, (3u << 8) | 3u | 0x00100000u);
+    } else {
+        LogPrint("hw: warn GPUCC_PLL1 lock mode=%08x\n", R32(g_Gpucc, GPUCC_PLL1_BASE + PLL_OFF_MODE));
+    }
+    (void)EnableBranch(g_Gpucc, GPUCC_CXO_AON_CBCR, FALSE, FALSE);
+    (void)EnableBranch(g_Gpucc, GPUCC_DEMET_CBCR, FALSE, FALSE);
+    (void)EnableBranch(g_Gpucc, GPUCC_CXO_CBCR, FALSE, FALSE);
+    (void)EnableBranch(g_Gpucc, GPUCC_CX_GMU_CBCR, FALSE, FALSE);
 
     if ((R32(g_Gpucc, GPUCC_GX_GDSCR) & 1u) == 0u) {
         W32(g_Gpucc, GPUCC_GX_GDSCR, R32(g_Gpucc, GPUCC_GX_GDSCR) | 1u);
@@ -3695,14 +3709,17 @@ static BOOLEAN UkeDisableBranch(volatile UCHAR *Base, ULONG Offset)
 }
 
 /* No CP, GMU, translation or interrupt references remain. Reverse the
- * dependency order in BootPowerAndGmuLocked, keeping CFG AHB to the end. */
+ * dependency order in BootPowerAndGmuLocked, keeping GPUCC AHB/AON clocks
+ * intact (they are CLK_IS_CRITICAL / AON on SM7675 cliffs and cutting them
+ * before PLL or GDSCR accesses hangs the GPUCC AHB bus) and gating
+ * GCC_GPU_CFG_AHB_CBCR only as the very last MMIO write. */
 static NTSTATUS UkePowerOffLocked(VOID)
 {
     static const ULONG branches[] = {
         GPUCC_CX_GMU_CBCR, GPUCC_CXO_CBCR, GPUCC_DEMET_CBCR,
-        GPUCC_CXO_AON_CBCR, GPUCC_MEMNOC_GFX_CBCR, GPUCC_CX_FF_CBCR,
-        GPUCC_AHB_CBCR, GPUCC_CRC_AHB_CBCR, GPUCC_HUB_CX_INT_CBCR,
-        GPUCC_HUB_AON_CBCR, GPUCC_HLOS1_VOTE_SMMU_CBCR
+        GPUCC_MEMNOC_GFX_CBCR, GPUCC_CX_FF_CBCR,
+        GPUCC_CRC_AHB_CBCR, GPUCC_HUB_CX_INT_CBCR,
+        GPUCC_HLOS1_VOTE_SMMU_CBCR
     };
     static const ULONG gcc[] = {
         GCC_DDRSS_GPU_AXI_CBCR, GCC_GPU_SNOC_DVM_GFX_CBCR, GCC_GPU_MEMNOC_GFX_CBCR
@@ -3712,8 +3729,7 @@ static NTSTATUS UkePowerOffLocked(VOID)
         ULONG gx = R32(g_Gpucc, GPUCC_GX_GDSCR);
         if (gx != MAXULONG) W32(g_Gpucc, GPUCC_GX_GDSCR, gx | 1u);
         if (!PollReg(g_Gpucc, GPUCC_GX_CFG_GDSCR, 1u << 15, 1u << 15, 3000u)) ok = FALSE;
-        for (ULONG i = 0; i < RTL_NUMBER_OF(branches); ++i)
-            if (!UkeDisableBranch(g_Gpucc, branches[i])) ok = FALSE;
+        /* Disable PLLs while GPUCC AHB/AON clocks are still running. */
         for (ULONG i = 0; i < 2; ++i) {
             ULONG pll = i ? GPUCC_PLL1_BASE : GPUCC_PLL0_BASE;
             ULONG mode = R32(g_Gpucc, pll + PLL_OFF_MODE);
@@ -3727,6 +3743,8 @@ static NTSTATUS UkePowerOffLocked(VOID)
             W32(g_Gpucc, pll + PLL_OFF_MODE, mode & ~5u);
             if (!PollReg(g_Gpucc, pll + PLL_OFF_MODE, 0x80000005u, 0u, 1500u)) ok = FALSE;
         }
+        for (ULONG i = 0; i < RTL_NUMBER_OF(branches); ++i)
+            if (!UkeDisableBranch(g_Gpucc, branches[i])) ok = FALSE;
         for (ULONG i = 0; i < RTL_NUMBER_OF(gcc); ++i)
             if (!UkeDisableBranch(g_Gcc, gcc[i])) ok = FALSE;
     }

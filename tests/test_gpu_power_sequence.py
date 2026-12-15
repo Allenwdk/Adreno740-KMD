@@ -53,7 +53,10 @@ static void W32(volatile UCHAR *base,ULONG off,ULONG v) {
         } else if(off==PLL_OFF_OPMODE||off==GPUCC_PLL1_BASE+PLL_OFF_OPMODE) {
             assert(!(REG(base,off-4)&1)&&!v);
         } else {
-            assert(gx&&!(v&1));
+            /* Critical/AON GPUCC clocks must never be gated in UkePowerOffLocked,
+             * and consumer branches must only be disabled after both PLLs. */
+            assert(off!=GPUCC_AHB_CBCR && off!=GPUCC_HUB_AON_CBCR && off!=GPUCC_CXO_AON_CBCR);
+            assert(gx&&masks==3&&!(v&1));
             if(fault==3&&off==GPUCC_CX_GMU_CBCR)return;
         }
     } else if(off==GCC_APCS_CLK_BR_ENA_VOTE) {
