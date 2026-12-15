@@ -8,9 +8,11 @@ MODEL = r"""
 #include <stdio.h>
 #define ADRENO_TARGET_UKE 1
 #include "a740_sched.c"
+#include "a740_power_ioctl.h"
 #define VOID void
 typedef void *PVOID;
 typedef unsigned int ULONG, BOOLEAN, KIRQL;
+typedef unsigned int DEVICE_POWER_STATE, POWER_ACTION;
 typedef int32_t LONG, NTSTATUS;
 typedef uint64_t ULONGLONG;
 typedef const char *PCSTR;
@@ -18,11 +20,18 @@ typedef const char *PCSTR;
 #define STATUS_IO_TIMEOUT -1
 #define STATUS_OBJECT_NAME_NOT_FOUND -2
 #define STATUS_DEVICE_NOT_READY -3
+#define STATUS_INVALID_DEVICE_STATE -5
+#define STATUS_INVALID_PARAMETER -6
+#define DISPLAY_ADAPTER_HW_ID UINT32_MAX
+#define PowerDeviceD0 1
+#define PowerDeviceD3 4
+#define PowerActionNone 0
+#define A740_ZAP_OFF 0
 #define NT_SUCCESS(s) ((s)>=0)
 #define TRUE 1
 #define FALSE 0
 #define RTL_NUMBER_OF(x) (sizeof(x)/sizeof(*(x)))
-#define LogPrint(...) ((void)0)
+static void LogPrint(const char *message, ...){(void)message;}
 #define NT_ASSERT assert
 #define KeGetCurrentIrql() 0
 #define PASSIVE_LEVEL 0
@@ -33,7 +42,7 @@ typedef const char *PCSTR;
 #define KeReleaseSpinLock(l,i) do {assert(*(l)&&!(i));*(l)=0;}while(0)
 #define KeWaitForSingleObject(l,a,b,c,d) do {assert(!*(l));*(l)=1;}while(0)
 #define KeReleaseMutex(l,f) do {assert(*(l));*(l)=0;}while(0)
-static struct {unsigned Gmxc, Votes;} g_UkeArb;
+static struct {unsigned Gmxc, Votes, Connected;} g_UkeArb;
 static unsigned levels[4], failUp, failDown, alias, drops;
 static int UkeArbVoteArcLocked(PCSTR name,ULONG level) {
     const char *names[]={"mx.lvl","cx.lvl","mxc.lvl","gfx.lvl"};
@@ -52,6 +61,19 @@ static int g_Cb0Active,g_Cb2Active,g_Gmu,g_Kgsl,g_HfiVa=1,g_RestartAfterD3,g_Res
 static int g_D3Collapses,g_D3Resumes,g_SuspendCount,g_CurrentFState,g_CurrentFreqHz;
 static int g_PreemptDeadlineQpc,g_PreemptRecoveryPending,g_HwEpoch,g_GpuD3PowerCollapse=1;
 static int g_BootFailure=-4, bootFail, drainFail, stops, boots;
+static int g_ZapState, stopFail, wakeFail, panelOff;
+static int HwReady(void){return g_HwReady;}
+#define UNREFERENCED_PARAMETER(p) ((void)(p))
+static int DispSetPowerState(ULONG id,DEVICE_POWER_STATE state,POWER_ACTION action){
+    assert(id==DISPLAY_ADAPTER_HW_ID);
+    (void)action;
+    if(state==PowerDeviceD0){
+        assert(g_HwReady&&!g_AdapterD3);
+        if(wakeFail)return -7;
+    }
+    panelOff=state!=PowerDeviceD0;
+    return 0;
+}
 static struct {unsigned active_fstate;} g_Sched;
 static struct {int PolicyLock;uint8_t EngineIdle[3];} adapter,*g_RuntimeAdapter=&adapter;
 static int HwIsAdapterInD3(void){return g_AdapterD3;}
@@ -63,7 +85,11 @@ static void HwWakeFenceWaiters(int b){assert(b);}
 static void MsmNotifyScanout(void){}
 static void EngNotifyFState(unsigned f){assert(!f);}
 static int HwDrainD3Locked(void){assert(g_AdapterD3&&g_HwLock&&!g_DcvsLock);return drainFail?-1:0;}
-static int HwStopLockedEx(int retain){assert(g_HwLock&&retain);++stops;g_HwReady=0;return 0;}
+static int HwStopLockedEx(int retain){
+    assert(g_HwLock&&retain);++stops;g_HwReady=0;
+    g_UkeArb.Connected=stopFail;
+    return stopFail?-8:0;
+}
 static int HwStartLocked(void){assert(g_ResumeNoDisk&&g_HwLock&&g_AdapterD3);++boots;return g_HwReady=!bootFail;}
 static int HwDcvsSendVoteLocked(unsigned gpu,unsigned bw,uint64_t hz,PCSTR reason){
     assert(g_DcvsLock&&gpu==1&&bw==1&&hz==255000000&&reason);return 1;
@@ -101,11 +127,31 @@ int main(void) {
     assert(HwAdapterResume()==-4&&g_AdapterD3&&g_RestartAfterD3&&!g_ResumeNoDisk);
     bootFail=0;
     assert(!HwAdapterResume()&&g_D3Resumes==101);
-    puts("PASS: all ARC unwind points, alias, release retry, 100 D3 cycles, timeout, S4 escalation and D0 retry");
+    assert(!TgSetPowerState(NULL,DISPLAY_ADAPTER_HW_ID,PowerDeviceD3,A740_POWER_HIBERNATE));
+    wakeFail=1;
+    assert(TgSetPowerState(NULL,DISPLAY_ADAPTER_HW_ID,PowerDeviceD0,0)==-7);
+    assert(panelOff&&g_AdapterD3&&!g_HwReady);
+    wakeFail=0;
+    assert(!TgSetPowerState(NULL,DISPLAY_ADAPTER_HW_ID,PowerDeviceD0,0)&&!panelOff);
+    assert(!TgSetPowerState(NULL,DISPLAY_ADAPTER_HW_ID,PowerDeviceD3,0));
+    wakeFail=1;
+    assert(TgSetPowerState(NULL,DISPLAY_ADAPTER_HW_ID,PowerDeviceD0,0)==-7);
+    assert(panelOff&&g_AdapterD3&&g_HwReady);
+    wakeFail=0;
+    assert(!TgSetPowerState(NULL,DISPLAY_ADAPTER_HW_ID,PowerDeviceD0,0)&&!panelOff);
+    g_GpuD3PowerCollapse=1;
+    stopFail=bootFail=1;
+    assert(TgSetPowerState(NULL,DISPLAY_ADAPTER_HW_ID,PowerDeviceD3,0)==-8);
+    assert(panelOff&&g_AdapterD3&&!g_HwReady&&g_UkeArb.Connected);
+    stopFail=bootFail=0;
+    assert(!TgSetPowerState(NULL,DISPLAY_ADAPTER_HW_ID,PowerDeviceD3,0)&&!g_UkeArb.Connected);
+    assert(!TgSetPowerState(NULL,DISPLAY_ADAPTER_HW_ID,PowerDeviceD0,0)&&!panelOff);
+    puts("PASS: ARC unwind, alias, release retry, 100 D3 cycles, timeout, S4, display and GPU rollback");
 }
 """
 if __name__ == "__main__":
     hw = (SRC / "hw.c").read_text()
     run_host_test("gpu_d3", MODEL + routine(hw, "static NTSTATUS UkeArbRailsLocked(") +
                   routine(hw, "NTSTATUS HwAdapterSuspend(") +
-                  routine(hw, "NTSTATUS HwAdapterResume(") + CASES)
+                  routine(hw, "NTSTATUS HwAdapterResume(") +
+                  routine((SRC / "ddi.c").read_text(), "static NTSTATUS TgSetPowerState(") + CASES)

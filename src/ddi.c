@@ -351,6 +351,7 @@ static NTSTATUS TgStartDevice(const PVOID Ctx, PDXGK_START_INFO StartInfo, PDXGK
     RtlCopyMemory(&a->Dxgk, Dxgk, sizeof(a->Dxgk));
     a->DpuLine = TgHasDpuLine(a);
     RtlZeroMemory(a->EngineIdle, sizeof(a->EngineIdle));
+    InterlockedExchange(&a->SubmitReference, 0);
     HwBindInterruptLock(a);
     HwPreloadFirmwareCache();
     if (!g_GartLockInit) {
@@ -845,9 +846,18 @@ static NTSTATUS TgSetPowerState(const PVOID Ctx, ULONG Uid, DEVICE_POWER_STATE P
     if (KeGetCurrentIrql() != PASSIVE_LEVEL) return STATUS_INVALID_DEVICE_STATE;
     if (Ps < PowerDeviceD0 || Ps > PowerDeviceD3) return STATUS_INVALID_PARAMETER;
     if (Uid == DISPLAY_ADAPTER_HW_ID && Ps == PowerDeviceD0) {
+        BOOLEAN wasD3 = HwIsAdapterInD3();
+        BOOLEAN wasCollapsed = wasD3 && !HwReady();
         NTSTATUS hardware = HwAdapterResume();
+        if (!NT_SUCCESS(hardware)) return hardware;
         NTSTATUS display = DispSetPowerState(Uid, Ps, Action);
-        return NT_SUCCESS(hardware) ? display : hardware;
+        if (!NT_SUCCESS(display) && wasD3) {
+            /* The display transaction restored its previous request. Match
+             * that state even for S4 with runtime collapse disabled. */
+            NTSTATUS rollback = HwAdapterSuspend(wasCollapsed);
+            LogPrint("power: D0 rollback cause=%08x gpu=%08x\n", display, rollback);
+        }
+        return display;
     }
     NTSTATUS status = DispSetPowerState(Uid, Ps, Action);
     if (Uid == DISPLAY_ADAPTER_HW_ID && NT_SUCCESS(status)) {
@@ -855,7 +865,8 @@ static NTSTATUS TgSetPowerState(const PVOID Ctx, ULONG Uid, DEVICE_POWER_STATE P
         status = HwAdapterSuspend(cold);
         if (!NT_SUCCESS(status)) {
             NTSTATUS gpu = HwAdapterResume();
-            NTSTATUS display = DispSetPowerState(Uid, PowerDeviceD0, PowerActionNone);
+            NTSTATUS display = NT_SUCCESS(gpu) ?
+                DispSetPowerState(Uid, PowerDeviceD0, PowerActionNone) : STATUS_DEVICE_NOT_READY;
             LogPrint("power: Dx rollback cause=%08x gpu=%08x display=%08x\n", status, gpu, display);
         }
     }
@@ -924,7 +935,8 @@ static NTSTATUS QueryAdapterInfoInner(const A740_ADAPTER *A, const DXGKARG_QUERY
     switch (Q->Type) {
     case DXGKQAITYPE_DRIVERCAPS: {
         DXGK_DRIVERCAPS *c = (DXGK_DRIVERCAPS *)Q->pOutputData;
-        if ((SIZE_T)Q->OutputDataSize < FIELD_OFFSET(DXGK_DRIVERCAPS, SupportSmoothRotation)) {
+        if ((SIZE_T)Q->OutputDataSize < RTL_SIZEOF_THROUGH_FIELD(
+                DXGK_DRIVERCAPS, MaxQueuedMultiPlaneOverlayFlipVSync)) {
             return STATUS_BUFFER_TOO_SMALL;
         }
         RtlZeroMemory(c, Q->OutputDataSize);
@@ -965,11 +977,6 @@ static NTSTATUS QueryAdapterInfoInner(const A740_ADAPTER *A, const DXGKARG_QUERY
         c->PresentationCaps.AlignmentShift = 2;
         c->PresentationCaps.MaxTextureWidthShift = 2;
         c->PresentationCaps.MaxTextureHeightShift = 2;
-        if ((SIZE_T)Q->OutputDataSize >= FIELD_OFFSET(DXGK_DRIVERCAPS, SupportSurpriseRemoval) + sizeof(c->SupportSurpriseRemoval)) {
-            c->HybridIntegrated = FALSE;
-            c->InternalGpuVirtualAddressRangeStart = 0;
-            c->InternalGpuVirtualAddressRangeEnd = 0;
-        }
         if ((SIZE_T)Q->OutputDataSize >= FIELD_OFFSET(DXGK_DRIVERCAPS, MiscCaps) + sizeof(c->MiscCaps)) {
             c->MiscCaps.IndependentVidPnVSyncControl = 1u;
         }
@@ -1181,13 +1188,19 @@ static NTSTATUS QueryAdapterInfoInner(const A740_ADAPTER *A, const DXGKARG_QUERY
         *(UINT *)Q->pOutputData = A->PowerCount;
         return STATUS_SUCCESS;
     case DXGKQAITYPE_POWERCOMPONENTINFO: {
-        static const char *const names[] = { "3D", "PAGING", "3D_VA", "DSI_PANEL", "DP" };
+        static const char *const names[A740_POWER_COUNT] = { "3D", "PAGING", "3D_VA", "DSI_PANEL", "DP" };
+        /* Stable per-component identities for PEP and tracing. */
+        static const GUID component = {
+            0xf1fbd1e7, 0x7420, 0x4c35, { 0xa5, 0xe2, 0x05, 0xbd, 0x63, 0xf8, 0x1d, 0 }
+        };
         DXGK_POWER_RUNTIME_COMPONENT *pc = Q->pOutputData;
         if (Q->OutputDataSize < sizeof(*pc)) return STATUS_BUFFER_TOO_SMALL;
         if (!Q->pInputData || Q->InputDataSize < sizeof(UINT)) return STATUS_INVALID_PARAMETER;
         UINT index = *(const UINT *)Q->pInputData;
         if (index >= A->PowerCount) return STATUS_INVALID_PARAMETER;
         RtlZeroMemory(pc, sizeof(*pc));
+        pc->ComponentGuid = component;
+        pc->ComponentGuid.Data4[7] = (UCHAR)index;
         pc->Flags.DriverCompletesFStateTransition = FALSE;
         if (index < A740_NUM_NODES) {
             /* Three logical votes on one GMU. F0 permits dynamic scaling.

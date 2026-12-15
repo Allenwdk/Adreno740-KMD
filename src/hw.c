@@ -221,6 +221,7 @@ static volatile LONG g_AdapterD3 = 0;
 static BOOLEAN g_RestartAfterD3;
 static NTSTATUS g_BootFailure;
 static ULONG g_D3Collapses, g_D3Resumes;
+static volatile LONG g_D3LastError;
 static BOOLEAN g_ResumeNoDisk = FALSE;
 static volatile LONG g_RuntimeOnline;
 
@@ -3727,7 +3728,10 @@ static NTSTATUS UkePowerOffLocked(VOID)
     if (g_UkeArb.GccVotes) {
         ULONG br = R32(g_Gcc, GCC_APCS_CLK_BR_ENA_VOTE);
         if (br == MAXULONG) ok = FALSE;
-        else W32(g_Gcc, GCC_APCS_CLK_BR_ENA_VOTE, br & ~g_UkeArb.GccVotes);
+        else {
+            W32(g_Gcc, GCC_APCS_CLK_BR_ENA_VOTE, br & ~g_UkeArb.GccVotes);
+            if (!PollReg(g_Gcc, GCC_APCS_CLK_BR_ENA_VOTE, g_UkeArb.GccVotes, 0, 500u)) ok = FALSE;
+        }
     }
     if (g_UkeArb.ConfigClock && !UkeDisableBranch(g_Gcc, GCC_GPU_CFG_AHB_CBCR)) ok = FALSE;
     DsbSy();
@@ -3826,6 +3830,16 @@ static NTSTATUS HwStopLockedEx(BOOLEAN PreserveUserAs)
 #endif
 
     if (safeFreeCb0) {
+        /* Ring, SQE and preemption pages are replaced at the next boot.
+         * The legacy address space survives alongside client mappings. */
+        if (!g_SplitPagetables && g_DefaultAs) {
+            KeWaitForSingleObject(&g_DefaultAs->Lock, Executive, KernelMode, FALSE, NULL);
+            (void)AsUnmapRangeLocked(g_DefaultAs, A740_OFF_SQE, SQE_POOL_PAGES, FALSE);
+            (void)AsUnmapRangeLocked(g_DefaultAs, A740_OFF_RING, 32u, FALSE);
+            (void)AsUnmapRangeLocked(g_DefaultAs, A740_OFF_MEMPTRS, 4u, FALSE);
+            (void)AsUnmapRangeLocked(g_DefaultAs, A740_OFF_PREEMPT_SMMU, PREEMPT_SMMU_PAGES, FALSE);
+            KeReleaseMutex(&g_DefaultAs->Lock, FALSE);
+        }
         HwReapRetiredAsLocked(TRUE);
         KernTtbr1FreeLocked();
         if (!PreserveUserAs && g_DefaultAs != NULL) {
@@ -4037,7 +4051,7 @@ static BOOLEAN HwStartAttemptLocked(VOID)
 
     if (g_HwReady) return TRUE;
     /* Never overwrite a pool retained after a failed DMA shutdown. */
-    if ((!g_Cb0SafeFree || g_GmuPoolVa || g_ZapState != A740_ZAP_OFF) &&
+    if ((!g_Cb0SafeFree || g_Gmu || g_GmuPoolVa || g_ZapState != A740_ZAP_OFF) &&
         !NT_SUCCESS(HwStopLockedEx(TRUE))) return FALSE;
     const BOOLEAN retained = g_DefaultAs != NULL;
     g_CpHalted = FALSE;
@@ -4143,7 +4157,7 @@ static BOOLEAN HwStartAttemptLocked(VOID)
     } else {
         LogPrint("hw: QTB ECATS TTBR1 mismatch (out=%llx exp=%llx), falling back to legacy single-TTBR0\n",
                  ecatsPa, g_SqePoolPa);
-        (void)DisableCb0Locked();
+        if (!DisableCb0Locked()) goto fail;
         g_SplitPagetables = FALSE;
         g_KernVaBase = 0ULL;
         g_ActiveRings = 1u;
@@ -4251,6 +4265,7 @@ static BOOLEAN g_DxgkSyncBound;
 static BOOLEAN g_DxgkSyncDrained;
 
 static A740_ADAPTER *g_RuntimeAdapter;
+static VOID HwD3Stats(NTSTATUS Status);
 
 VOID HwBindInterruptLock(A740_ADAPTER *Adapter)
 {
@@ -4267,6 +4282,9 @@ VOID HwBindInterruptLock(A740_ADAPTER *Adapter)
         InterlockedExchange(&g_AdapterD3, 0);
         g_RestartAfterD3 = FALSE;
         g_ResumeNoDisk = FALSE;
+        g_D3Collapses = g_D3Resumes = 0;
+        InterlockedExchange(&g_D3LastError, 0);
+        HwD3Stats(STATUS_SUCCESS);
     } else if (g_DxgkSyncBound) {
         ExWaitForRundownProtectionRelease(&g_DxgkSyncRundown);
         RtlZeroMemory(&g_DxgkSync, sizeof(g_DxgkSync));
@@ -5814,7 +5832,9 @@ BOOLEAN HwIsAdapterInD3(VOID)
 
 static VOID HwD3Stats(NTSTATUS Status)
 {
+    if (!NT_SUCCESS(Status)) InterlockedExchange(&g_D3LastError, Status);
     const A740_POWER_VALUE stats[] = {
+        { L"GpuD3LastError", (ULONG)InterlockedCompareExchange(&g_D3LastError, 0, 0) },
         { L"GpuD3CollapseCount", g_D3Collapses },
         { L"GpuD3ResumeCount", g_D3Resumes },
         { L"GpuD3LastStatus", (ULONG)Status }
@@ -5828,7 +5848,8 @@ static VOID HwD3Stats(NTSTATUS Status)
 static BOOLEAN HwD3IdleSync(PVOID Context)
 {
     BOOLEAN *idle = Context;
-    if (g_PreemptState == A740_PREEMPT_FAULTED || g_HwWedged) return FALSE;
+    if (g_PreemptState == A740_PREEMPT_FAULTED || g_HwWedged || g_CurRing >= g_ActiveRings)
+        return FALSE;
     if (g_ActiveRings > 1u) {
         HwRepairPreemptStopDirql();
         HwPreemptTriggerDirql();
@@ -5871,7 +5892,14 @@ NTSTATUS HwAdapterSuspend(BOOLEAN ColdPowerDown)
     NTSTATUS status = STATUS_SUCCESS;
     NT_ASSERT(KeGetCurrentIrql() == PASSIVE_LEVEL);
     KeWaitForSingleObject(&g_HwLock, Executive, KernelMode, FALSE, NULL);
-    if (HwIsAdapterInD3() && (!collapse || !g_HwReady)) {
+    /* A failed shutdown can leave MMIO and DMA pools, or just the ARC
+     * client, pending release. A repeated Dx must retry that teardown. */
+    BOOLEAN needsStop = g_HwReady || g_Cb0Active || g_Cb2Active || g_Gmu || g_Kgsl ||
+                        g_ZapState != A740_ZAP_OFF;
+#ifdef ADRENO_TARGET_UKE
+    needsStop = needsStop || g_UkeArb.Connected;
+#endif
+    if (HwIsAdapterInD3() && (!collapse || !needsStop)) {
         KeReleaseMutex(&g_HwLock, FALSE);
         return STATUS_SUCCESS;
     }
@@ -5897,7 +5925,7 @@ NTSTATUS HwAdapterSuspend(BOOLEAN ColdPowerDown)
         if (!NT_SUCCESS(status)) LogPrint("hw: system shutdown forced CP stop %08x\n", status);
     }
 
-    if (collapse && (g_HwReady || g_Cb0Active || g_Cb2Active || g_Gmu || g_Kgsl)) {
+    if (collapse && needsStop) {
         g_RestartAfterD3 = TRUE;
         InterlockedExchange64(&g_PreemptDeadlineQpc, 0);
         InterlockedExchange(&g_PreemptRecoveryPending, 0);
@@ -7084,8 +7112,10 @@ static VOID HwDcvsThread(PVOID Ctx)
             if (g_PreemptState != A740_PREEMPT_FAULTED) {
                 LARGE_INTEGER noWait = { 0 };
                 if (KeWaitForSingleObject(&g_HwLock, Executive, KernelMode, FALSE, &noWait) == STATUS_SUCCESS) {
-                    BOOLEAN repair = TRUE;
-                    (void)HwSynchronizeRuntime(HwPreemptTriggerSyncCb, &repair);
+                    if (g_HwReady && !g_HwStopping && !HwIsAdapterInD3()) {
+                        BOOLEAN repair = TRUE;
+                        (void)HwSynchronizeRuntime(HwPreemptTriggerSyncCb, &repair);
+                    }
                     KeReleaseMutex(&g_HwLock, FALSE);
                 }
             }
@@ -7099,7 +7129,7 @@ static VOID HwDcvsThread(PVOID Ctx)
             HwCurrentFState() == 0u) {
             LARGE_INTEGER noWait = { 0 };
             if (KeWaitForSingleObject(&g_HwLock, Executive, KernelMode, FALSE, &noWait) == STATUS_SUCCESS) {
-                if (HwKeepaliveVote(TRUE)) {
+                if (g_HwReady && !g_HwStopping && !HwIsAdapterInD3() && HwKeepaliveVote(TRUE)) {
                     HwReapRetiredAsLocked(FALSE);
                     (void)HwKeepaliveVote(FALSE);
                 }
@@ -7109,7 +7139,10 @@ static VOID HwDcvsThread(PVOID Ctx)
         /* Detach before sampling. A producer racing the snapshot will
          * either leave its own reference or see the one we put back. */
         if (InterlockedExchange(&g_RuntimeAdapter->SubmitReference, 0)) {
-            BOOLEAN busy = ready && !g_HwWedged && HwDcvsHasWork();
+            /* A submit may have raced a D0 wake after the earlier sample.
+             * Re-evaluate readiness after taking ownership of its reference. */
+            BOOLEAN busy = g_HwReady && !g_HwStopping && !g_HwWedged &&
+                           !HwIsAdapterInD3() && HwDcvsHasWork();
             if (!busy || InterlockedExchange(&g_RuntimeAdapter->SubmitReference, 1))
                 TgIdle(g_RuntimeAdapter, A740_NODE_3D_VA);
             if (busy && waitMs > A740_DEVFREQ_POLL_MS) waitMs = A740_DEVFREQ_POLL_MS;
