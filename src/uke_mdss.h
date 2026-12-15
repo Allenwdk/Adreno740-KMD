@@ -137,6 +137,17 @@ static VOID UkePhyImage(ULONG Index, BOOLEAN Restore)
     UKE_REGS(g_Panel.Dsi[Index] + UKE_PLL_BASE, kPllCfg, h->Pll, Restore);
 }
 
+/* Both the sleep image and a fresh S4 firmware handoff must reference
+ * the reserved framebuffer before switching SMMU ownership. The power
+ * owner checks the domain and holds the scan lock before reading it. */
+static BOOLEAN UkeSplashAddressesValid(VOID)
+{
+    ULONG fb = (ULONG)g_PostInfo.PhysicAddress.QuadPart;
+    ULONG right = DispReadReg(g_MdpVa, g_RightSsppOff + DPU9_SSPP_SRC0_ADDR);
+    return DispReadReg(g_MdpVa, g_LeftSsppOff + DPU9_SSPP_SRC0_ADDR) == fb &&
+           (right == fb || right == fb + mdp_compute_dual_dsi_right_offset(g_PostInfo.Width, 4));
+}
+
 static NTSTATUS UkeSaveMdss(VOID)
 {
     if (!g_ZeroCopyHwVerified || !g_MpoTopologyVerified || !IsG116GateOpen(g_DispCcVa, TRUE))
@@ -147,11 +158,7 @@ static NTSTATUS UkeSaveMdss(VOID)
         MmioR32(g_MdpVa, g_ActiveCtlOff + DPU9_MPO_CTL_FETCH_PIPE_ACT) != (3u << 16) ||
         MmioR32(g_MdpVa, g_ActiveCtlOff + DPU_CTL_INTF_ACTIVE) != 6u)
         return STATUS_DEVICE_CONFIGURATION_ERROR;
-    ULONG fb = (ULONG)g_PostInfo.PhysicAddress.QuadPart;
-    ULONG right = MmioR32(g_MdpVa, g_RightSsppOff + DPU9_SSPP_SRC0_ADDR);
-    if (MmioR32(g_MdpVa, g_LeftSsppOff + DPU9_SSPP_SRC0_ADDR) != fb ||
-        (right != fb && right != fb + mdp_compute_dual_dsi_right_offset(g_PostInfo.Width, 4)))
-        return STATUS_DEVICE_BUSY;
+    if (!UkeSplashAddressesValid()) return STATUS_DEVICE_BUSY;
 
     g_MdssImage.Gdsc = MmioR32(g_DispCcVa, SHENG_CC_CORE_GDSCR) & ~0x80000000u;
     UKE_REGS(g_DispCcVa, kMdssCore, g_MdssImage.Core, FALSE);

@@ -7596,6 +7596,40 @@ static NTSTATUS UkeDpPower(BOOLEAN Off)
     return STATUS_SUCCESS;
 }
 
+/* S4 can return through a new GOP boot. Its running timing engine must
+ * be quiesced by the normal live SMMU swap, even if the hibernation image
+ * says the PLLs and INTF were off. Keep public MMIO blocked until the
+ * reserved splash, both video engines and frame progress are confirmed. */
+static NTSTATUS UkeCheckFirmwarePanelLocked(VOID)
+{
+    if (!IsG116GateOpenQuiet(g_DispCcVa)) return STATUS_SUCCESS;
+    ULONG en = DispReadReg(g_MdpVa, DPU_INTF1_OFFSET + DPU_INTF_TIMING_EN);
+    if (!(en & 1u)) return STATUS_SUCCESS;
+    if (en == MAXULONG || !IsG116GateOpen(g_DispCcVa, TRUE) ||
+        (MmioR32(g_DispCcVa, 0x803cu) & 0x80000001u) != 1u ||
+        !UkeSplashAddressesValid()) return STATUS_DEVICE_CONFIGURATION_ERROR;
+    for (ULONG i = 0; i < 2; ++i) {
+        ULONG ctrl = MmioR32(g_Panel.Dsi[i], DSI6G_CTRL);
+        if (ctrl == MAXULONG || (ctrl & 3u) != 3u) return STATUS_DEVICE_CONFIGURATION_ERROR;
+    }
+    if (UkeBacklightSetPct(0)) InterlockedExchange(&g_UkeAppliedPct, 0);
+    else g_Panel.LastError = STATUS_DEVICE_NOT_READY;
+    DispWriteReg(g_MdpVa, DPU_INTF1_OFFSET + DPU_INTF_FRAME_LINE_CNT_EN, 1u);
+    ULONG before = DispReadReg(g_MdpVa, DPU_INTF1_OFFSET + DPU_INTF_FRAME_COUNT_REG);
+    UkePanelDelay(35);
+    ULONG after = DispReadReg(g_MdpVa, DPU_INTF1_OFFSET + DPU_INTF_FRAME_COUNT_REG);
+    if (after == before || before == MAXULONG || after == MAXULONG) return STATUS_IO_TIMEOUT;
+
+    g_MdssImage.PoweredDown = FALSE;
+    g_Panel.VideoStopped = g_Panel.SleepIssued = g_Panel.OffIssued = FALSE;
+    if (g_Panel.Asleep) ++g_Panel.WakeCount;
+    g_Panel.Asleep = FALSE;
+    InterlockedExchange(&g_Panel.MmioBlocked, 0);
+    if (!DispHwSetRefreshHz(g_HwPanelHz) || !DispWaitPanelFlushPassive(1u << 31))
+        return STATUS_IO_TIMEOUT;
+    return STATUS_SUCCESS;
+}
+
 /* PowerLock serializes VidPn and child/adapter requests. Only suspend
  * the shared island after the last consumer has released its pipeline. */
 static NTSTATUS UkeApplyPowerLocked(UKE_DISPLAY_REQUEST Request)
@@ -7606,6 +7640,12 @@ static NTSTATUS UkeApplyPowerLocked(UKE_DISPLAY_REQUEST Request)
     BOOLEAN collapse = panelOff && dpOff && g_Panel.SleepEnabled && g_Panel.CollapseEnabled;
     NTSTATUS status;
     if (!Request.SystemDown) InterlockedExchange(&g_UkeSystemPowerDown, 0);
+    if (!Request.AdapterOff && g_MdssNeedResumeSmmu && g_Panel.VideoStopped) {
+        KeWaitForSingleObject(&g_ScanLock, Executive, KernelMode, FALSE, NULL);
+        status = UkeCheckFirmwarePanelLocked();
+        KeReleaseMutex(&g_ScanLock, FALSE);
+        if (!NT_SUCCESS(status)) return status;
+    }
     if (!collapse && g_Panel.MmioBlocked) {
         KeWaitForSingleObject(&g_ScanLock, Executive, KernelMode, FALSE, NULL);
         status = UkeRestoreMdssLocked();

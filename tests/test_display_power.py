@@ -135,7 +135,20 @@ static void DispWriteReg(volatile UCHAR *b,ULONG o,ULONG v) {
 #define MmioR32 DispReadReg
 #define MmioW32 DispWriteReg
 static int IsG116GateOpen(volatile UCHAR *b,int esc){return !blocked&&(!esc||MM(b,0x8038)==1);}
-static int DispWaitPanelFlushPassive(ULONG m){assert(m==3);return 1;}
+static int IsG116GateOpenQuiet(volatile UCHAR *b){return IsG116GateOpen(b,0);}
+static int retime, handoffs;
+static int DispHwSetRefreshHz(ULONG hz){
+    assert(hz==g_HwPanelHz && !backlight && !g_Panel.VideoStopped && !g_Panel.MmioBlocked);
+    assert(g_Panel.PowerLock && g_ScanLock && !retime);
+    ++handoffs;
+    retime=1;
+    return 1;
+}
+static int DispWaitPanelFlushPassive(ULONG m){
+    assert(m==(retime?1u<<31:3u));
+    retime=0;
+    return 1;
+}
 static ULONG DispWaitVBlankWindow(void){return 1;}
 static int UkeBacklightSetPct(int p){assert(!p||MM(mdp,0x35000));backlight=p;return 1;}
 static void DispRevertToSplashFb(void){assert(g_ScanLock&&!backlight);}
@@ -221,6 +234,29 @@ int main(void) {
     assert(UkeDisplayPower(0,1,0)==STATUS_IO_TIMEOUT&&!backlight&&!MM(mdp,0x35000));
     stallFrame=0;
     assert(!UkeDisplayPower(0,1,0)&&backlight==51);
+    /* Restore a live firmware splash independent of the retained KMD image.
+     * Do not reset its PHYs or issue DCS commands in video mode. */
+    static UCHAR bootMdp[sizeof(mdp)],bootDsi[sizeof(dsi)],bootCc[sizeof(cc)];
+    memcpy(bootMdp,mdp,sizeof(mdp));
+    memcpy(bootDsi,dsi,sizeof(dsi));
+    memcpy(bootCc,cc,sizeof(cc));
+    for(unsigned cold=0;cold<2;++cold){
+        g_Panel.CollapseEnabled=cold;
+        assert(!UkeDisplayPower(MAXULONG,4,3)&&blocked==(int)cold);
+        unsigned asleepCmds=cmds;
+        memcpy(mdp,bootMdp,sizeof(mdp));
+        memcpy(dsi,bootDsi,sizeof(dsi));
+        memcpy(cc,bootCc,sizeof(cc));
+        blocked=0;
+        backlight=80;
+        MM(mdp,0x4014)=0;
+        assert(UkeDisplayPower(MAXULONG,1,0)==STATUS_DEVICE_CONFIGURATION_ERROR);
+        assert(!g_MdssSmmuActive && g_Panel.VideoStopped && cmds==asleepCmds);
+        MM(mdp,0x4014)=g_PostInfo.PhysicAddress.QuadPart;
+        assert(!UkeDisplayPower(MAXULONG,1,0)&&!g_Panel.MmioBlocked);
+        assert(g_MdssSmmuActive&&!g_Panel.VideoStopped&&cmds==asleepCmds&&backlight==51);
+        assert(handoffs==(int)cold+1&&!retime);
+    }
     g_Panel.SleepEnabled=0;
     assert(!UkeDisplayPower(MAXULONG,4,0)&&!blocked&&!backlight&&!g_Panel.VideoStopped);
     assert(!UkeDisplayPower(MAXULONG,1,0)&&backlight==51);
