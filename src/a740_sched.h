@@ -57,9 +57,10 @@ static inline int A740RingFull(A740_RING_WAIT *w, uint64_t now100ns,
 #define A740_VA_LIMIT            (1ULL << A740_VA_BITS)  /* 512 GiB per-process VA */
 #define A740_PA_LIMIT            (1ULL << A740_OAS_BITS) /* 64 GiB SM8550 SMMU OAS */
 
-/* ASID space: 0=invalid/global, 1=kernel CB0, 2=GMU CB2, 16..255=primary pool, 256..1279=extended pool */
+/* ASID space: 0=invalid/global, 1=kernel CB0, 2=GMU CB2, 3=preemption test, 16..255=primary pool, 256..1279=extended pool */
 #define A740_ASID_KERNEL_CB0     1u
 #define A740_ASID_GMU_CB2        2u
+#define A740_ASID_PREEMPT_TEST   3u
 #define A740_ASID_MIN            16u
 #define A740_ASID_MAX            255u
 #define A740_ASID_SLOTS          (A740_ASID_MAX - A740_ASID_MIN + 1u)

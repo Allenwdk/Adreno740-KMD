@@ -489,6 +489,17 @@ static void test_uke_pipe_budget_and_iflip(void)
     CHECK(mock_find_last(&mdp, DPU9_MPO_LM1_OFF + DPU9_MPO_LM_OUT_SIZE, &value) &&
           value == ((2136U << 16) | 1600U));
 
+    /* The same four surfaces after S4 still need a full routing replay. */
+    A740_MPO_FRAME_PLAN suspended = first;
+    CHECK(a740_mpo_compute_write_flush_mask(&first, &suspended) == 0U);
+    suspended.valid = 0;
+    uint32_t replay = a740_mpo_compute_write_flush_mask(&first, &suspended);
+    CHECK(replay == result.flush_written && (replay & DPU9_MPO_FLUSH_CTL) != 0U);
+    memset(&mdp, 0, sizeof(mdp));
+    a740_mpo_commit_plan(&io, &first, &suspended, 0U, (1U << 31), &result);
+    CHECK(result.full_reconfig && result.flush_written == replay && !mdp.dp_pipe_touched);
+    CHECK(mock_find_last(&mdp, DPU9_MPO_CTL0_OFF + DPU9_MPO_CTL_FLUSH, &value) && value == replay);
+
     p[0].iova_base += 0x100000U;
     CHECK(a740_mpo_plan_frame(p, 4U, 3200U, 2136U, 1U, 0U, 0U, 1U, &next, NULL));
     memset(&mdp, 0, sizeof(mdp));

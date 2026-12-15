@@ -804,6 +804,22 @@ static void test_mainline_hangcheck_progress_policy(void) {
     printf("[PASS] test_mainline_hangcheck_progress_policy\n");
 }
 
+static void test_reserved_preempt_asid(void) {
+    A740_ASID_POOL pool;
+    A740AsidPoolInit(&pool);
+    assert(A740_ASID_PREEMPT_TEST > A740_ASID_GMU_CB2);
+    assert(A740_ASID_PREEMPT_TEST < A740_ASID_MIN);
+    for (unsigned id = A740_ASID_MIN; id <= A740_ASID_MAX; ++id) {
+        assert(A740AsidAlloc(&pool) == id);
+    }
+    A740AsidFree(&pool, A740_ASID_PREEMPT_TEST);
+    assert(A740AsidAlloc(&pool) == 0u);
+    A740AsidFree(&pool, 17u);
+    assert(A740AsidAlloc(&pool) == 17u);
+    assert(pool.active_count == A740_ASID_SLOTS);
+    puts("[PASS] test_reserved_preempt_asid");
+}
+
 #include "msm_validate.h"
 
 static void test_mem_stats_escape_validation(void) {
@@ -820,6 +836,7 @@ static void test_mem_stats_escape_validation(void) {
 }
 
 int main(void) {
+    test_reserved_preempt_asid();
     test_preempt_progress_and_bv_crossing();
     test_dcvs_wake_boost_policy();
     test_map_hash_bucket_distribution();
@@ -832,6 +849,6 @@ int main(void) {
     test_preempt_entry_progress_guard();
     test_mainline_hangcheck_progress_policy();
     test_mem_stats_escape_validation();
-    printf("ALL 12 mainline_perf + LLCC + GMU BW/ACD + SSPP + PREEMPT + HANGCHECK + MEM_STATS HOST SUITES PASSED!\n");
+    printf("ALL 13 mainline_perf + LLCC + GMU BW/ACD + SSPP + PREEMPT + HANGCHECK + MEM_STATS HOST SUITES PASSED!\n");
     return 0;
 }

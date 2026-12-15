@@ -292,6 +292,10 @@ BOOLEAN   HwIsDisableHw3D(VOID);
 VOID      HwSetSmcSkip(ULONG Fid1, ULONG Fid2);
 #endif
 VOID      HwBindInterruptLock(PDXGKRNL_INTERFACE Dxgk);
+VOID      HwPreloadFirmwareCache(VOID);
+VOID      HwAdapterSuspend(BOOLEAN Hibernate);
+NTSTATUS  HwAdapterResume(VOID);
+BOOLEAN   HwIsAdapterInD3(VOID);
 VOID      HwBeginStop(VOID);
 BOOLEAN   HwStart(VOID);
 VOID      HwHaltForCleanup(VOID);
@@ -417,6 +421,7 @@ A740_BO *MsmBoAcquireVidMmShell(ULONG Handle, SIZE_T ExpectedSize, PVOID Backing
 VOID     MsmBoVidMmCommitPages(A740_BO *Bo, PVOID BackingAlloc, PMDL Mdl);
 VOID     MsmBoVidMmEvictPages(A740_BO *Bo, PVOID BackingAlloc, BOOLEAN DetachOwner);
 VOID     MsmRemapAllBos(VOID);
+VOID     MsmClearAllMdssIovas(VOID);
 A740_BO *MsmBoAcquire(ULONG Name);
 VOID     MsmBoRelease(A740_BO *Bo);
 PVOID    MsmBoMapKernelVa(A740_BO *Bo);
@@ -446,6 +451,7 @@ NTSTATUS EngPreemptNode(ULONG NodeOrdinal, ULONG PreemptFence);
 VOID     EngPurgeNode(ULONG NodeOrdinal);
 VOID     EngKickScanout(VOID);
 VOID     EngNotifyFState(UINT FState);
+VOID     EngCancelPendingFState(VOID);
 
 /* disp.c */
 NTSTATUS DispStart(PDXGKRNL_INTERFACE Dxgk, BOOLEAN DpuLine);
@@ -479,6 +485,7 @@ NTSTATUS A740BoundedIoctl(A740_IOCTL_ENDPOINT Endpoint, PCUNICODE_STRING DeviceN
                           PVOID Output, ULONG OutputBytes, PULONG BytesReturned);
 #endif
 NTSTATUS DispSetPowerState(ULONG Uid, DEVICE_POWER_STATE Ps, POWER_ACTION Action);
+VOID     DispResumeMdssSmmu(VOID);
 NTSTATUS DispCommitVidPn(PDXGKRNL_INTERFACE Dxgk, const DXGKARG_COMMITVIDPN *A);
 UINT     DispGetCurrentRefreshHz(VOID);
 D3DDDI_ROTATION DispGetCurrentRotation(VOID);

@@ -209,14 +209,31 @@ static KMUTEX g_TlbLock;
 static volatile BOOLEAN g_HwReady = FALSE;
 static volatile BOOLEAN g_HwWedged = FALSE;
 static volatile LONG g_HwStopping = 1;
+static volatile LONG g_AdapterD3 = 0;
+static BOOLEAN g_RestartAfterHibernate = FALSE;
+static BOOLEAN g_S4ResumeNoDisk = FALSE;
 static volatile LONG g_RuntimeOnline;
+
+typedef enum _A740_FW_KIND {
+    A740_FW_GMU = 0,
+    A740_FW_SQE = 1,
+    A740_FW_ZAP = 2,
+    A740_FW_COUNT = 3
+} A740_FW_KIND;
+
+typedef struct _A740_FW_CACHE {
+    PUCHAR Data;
+    ULONG  Len;
+} A740_FW_CACHE;
+
+static A740_FW_CACHE g_FwCache[A740_FW_COUNT];
 static volatile LONG g_RuntimeUsers;
 static volatile LONG g_RbbmClosing;
 static LONG g_KeepaliveRef;
 static BOOLEAN g_Cb0Active = FALSE;
 static BOOLEAN g_Cb2Active = FALSE;
 static BOOLEAN g_OobHeld = FALSE;
-static BOOLEAN g_ZapLoaded = FALSE;
+static A740_ZAP_STATE g_ZapState = A740_ZAP_OFF;
 static BOOLEAN g_CpHalted = FALSE;
 static BOOLEAN g_Cb0SafeFree = TRUE;
 static BOOLEAN g_SplitPagetables = TRUE;
@@ -434,6 +451,8 @@ struct _A740_AS {
 };
 
 /* Unified 16-bit SMMU CB0 ASID allocator: prefers 16..255 (primary pool) and overflows into 256..1279 */
+C_ASSERT(A740_ASID_PREEMPT_TEST > A740_ASID_GMU_CB2 &&
+         A740_ASID_PREEMPT_TEST < A740_ASID_MIN);
 #define A740_EXT_ASID_BASE  256u
 #define A740_EXT_ASID_WORDS 16u /* 1024 extended 16-bit ASIDs (256..1279) */
 static A740_ASID_POOL g_HwAsidPool;
@@ -663,6 +682,42 @@ VOID HwSetSmcSkip(ULONG Fid1, ULONG Fid2)
 }
 #endif
 
+/* WPSS and ZAP use the same PAS backend on SM7675. The event is
+ * auto-reset and lives only while a loader holds or waits for a handle. */
+#ifdef ADRENO_TARGET_UKE
+typedef struct {
+    PKEVENT Ready;
+    HANDLE Handle;
+} A732_PAS_LOCK;
+
+static BOOLEAN A732EnterPas(A732_PAS_LOCK *lock, ULONG function)
+{
+    UNICODE_STRING path;
+    LARGE_INTEGER limit;
+    RtlInitUnicodeString(&path, L"\\KernelObjects\\UkePasImage");
+    if (KeGetCurrentIrql() != PASSIVE_LEVEL) return FALSE;
+    lock->Ready = IoCreateSynchronizationEvent(&path, &lock->Handle);
+    if (!lock->Ready) return FALSE;
+    limit.QuadPart = -2000LL * 10000LL;
+    ULONGLONG counter;
+    ULONGLONG begin = KeQueryInterruptTimePrecise(&counter);
+    NTSTATUS status = KeWaitForSingleObject(lock->Ready, Executive, KernelMode, FALSE, &limit);
+    if (status != STATUS_SUCCESS) {
+        ZwClose(lock->Handle);
+        LogPrint("hw: ZAP PAS wait failed 0x%08x\n", status);
+        return FALSE;
+    }
+    LogPrint("hw: SCM %x acquired in %llu us\n", function, (KeQueryInterruptTimePrecise(&counter) - begin) / 10u);
+    return TRUE;
+}
+
+static VOID A732LeavePas(A732_PAS_LOCK *lock)
+{
+    KeSetEvent(lock->Ready, IO_NO_INCREMENT, FALSE);
+    ZwClose(lock->Handle);
+}
+#endif
+
 /* SCM call with EBUSY/interrupted retry */
 static BOOLEAN ScmCall64(ULONGLONG fid, ULONGLONG arginfo,
                          ULONGLONG a0, ULONGLONG a1, ULONGLONG a2, ULONGLONG a3,
@@ -670,15 +725,31 @@ static BOOLEAN ScmCall64(ULONGLONG fid, ULONGLONG arginfo,
 {
     ULONGLONG regs[8];
     ULONG busy = 0;
+#ifdef ADRENO_TARGET_UKE
+    ULONG wakeAcks = 0;
+#endif
 
     regs[0] = fid; regs[1] = arginfo; regs[2] = a0; regs[3] = a1;
     regs[4] = a2;  regs[5] = a3;      regs[6] = 0;  regs[7] = 0;
     for (ULONG tries = 0; tries < 10000u; tries++) {
         A740SmcCall(regs);
         if (regs[0] == 1ULL) {
-            regs[0] = 1ULL;
+            /* Resume this invocation with the returned x6 session cookie. */
+            regs[1] = arginfo; regs[2] = a0; regs[3] = a1;
+            regs[4] = a2; regs[5] = a3; regs[7] = 0;
             continue;
         }
+#ifdef ADRENO_TARGET_UKE
+        if (A740PasWakeAck(regs, wakeAcks)) {
+            ++wakeAcks;
+            LogPrint("hw: SCM %llx WAITQ_WAKE acknowledged\n", fid);
+            fid = regs[0];
+            arginfo = regs[1];
+            a0 = regs[2];
+            a1 = a2 = a3 = 0;
+            continue;
+        }
+#endif
         if (regs[0] == (ULONGLONG)(LONGLONG)-12 && busy < 20u) {
             busy++;
             SleepMs(30u);
@@ -686,12 +757,21 @@ static BOOLEAN ScmCall64(ULONGLONG fid, ULONGLONG arginfo,
             regs[4] = a2;  regs[5] = a3;      regs[6] = 0;  regs[7] = 0;
             continue;
         }
+#ifdef ADRENO_TARGET_UKE
+        if (wakeAcks && (LONGLONG)regs[0] == -12) {
+            /* ACK never completed. The secure transaction is still pending. */
+            LogPrint("hw: WAITQ_ACK busy limit reached\n");
+            if (r0Out) *r0Out = regs[0];
+            if (r1Out) *r1Out = regs[1];
+            return FALSE;
+        }
+#endif
         if (r0Out) *r0Out = regs[0];
         if (r1Out) *r1Out = regs[1];
         return TRUE;
     }
     if (r0Out) *r0Out = regs[0];
-    if (r1Out) *r1Out = 0;
+    if (r1Out) *r1Out = regs[1];
     return FALSE;
 }
 
@@ -733,6 +813,58 @@ static BOOLEAN ReadFwPair(PCWSTR p1, PCWSTR p2, PUCHAR buf, ULONG cap, PULONG ou
         }
     }
     return FALSE;
+}
+
+static VOID HwFwCacheStoreLocked(A740_FW_KIND Kind, const UCHAR *Data, ULONG Len)
+{
+    if (Kind >= A740_FW_COUNT || Data == NULL || Len < 16u) {
+        return;
+    }
+    if (g_FwCache[Kind].Data != NULL && g_FwCache[Kind].Len == Len) {
+        RtlCopyMemory(g_FwCache[Kind].Data, Data, Len);
+        return;
+    }
+    PUCHAR copy = (PUCHAR)ExAllocatePool2(POOL_FLAG_NON_PAGED, Len, A740_POOL_TAG);
+    if (copy == NULL) {
+        return;
+    }
+    RtlCopyMemory(copy, Data, Len);
+    if (g_FwCache[Kind].Data != NULL) {
+        ExFreePoolWithTag(g_FwCache[Kind].Data, A740_POOL_TAG);
+    }
+    g_FwCache[Kind].Data = copy;
+    g_FwCache[Kind].Len = Len;
+}
+
+static VOID HwFreeFirmwareCacheLocked(VOID)
+{
+    for (ULONG i = 0u; i < (ULONG)A740_FW_COUNT; i++) {
+        if (g_FwCache[i].Data != NULL) {
+            ExFreePoolWithTag(g_FwCache[i].Data, A740_POOL_TAG);
+            g_FwCache[i].Data = NULL;
+            g_FwCache[i].Len = 0u;
+        }
+    }
+}
+
+static BOOLEAN HwLoadFwCachedLocked(A740_FW_KIND Kind, PCWSTR p1, PCWSTR p2,
+                                    PUCHAR buf, ULONG cap, PULONG outLen, BOOLEAN AllowDisk)
+{
+    if (Kind < A740_FW_COUNT && g_FwCache[Kind].Data != NULL &&
+        g_FwCache[Kind].Len >= 16u && g_FwCache[Kind].Len <= cap) {
+        RtlCopyMemory(buf, g_FwCache[Kind].Data, g_FwCache[Kind].Len);
+        *outLen = g_FwCache[Kind].Len;
+        return TRUE;
+    }
+    if (!AllowDisk) {
+        LogPrint("hw: firmware cache miss kind=%u during S4 resume (disk I/O blocked)\n", (ULONG)Kind);
+        return FALSE;
+    }
+    if (!ReadFwPair(p1, p2, buf, cap, outLen)) {
+        return FALSE;
+    }
+    HwFwCacheStoreLocked(Kind, buf, *outLen);
+    return TRUE;
 }
 
 static __inline USHORT Le16(const UCHAR *p) { return (USHORT)(p[0] | ((USHORT)p[1] << 8)); }
@@ -1917,16 +2049,18 @@ static BOOLEAN BootPowerAndGmuLocked(PUCHAR fwBuf)
     }
 
 #ifdef ADRENO_TARGET_UKE
-    if (!ReadFwPair(L"\\??\\C:\\Windows\\System32\\drivers\\adreno732\\gen71100_gmu.bin",
-                    L"\\??\\C:\\Users\\Public\\gen71100_gmu.bin",
-                    fwBuf, 131072u, &fwLen)) {
+    if (!HwLoadFwCachedLocked(A740_FW_GMU,
+                              L"\\??\\C:\\Windows\\System32\\drivers\\adreno732\\gen71100_gmu.bin",
+                              L"\\??\\C:\\Users\\Public\\gen71100_gmu.bin",
+                              fwBuf, 131072u, &fwLen, (BOOLEAN)(!g_S4ResumeNoDisk))) {
         LogPrint("hw: missing gen71100_gmu.bin\n");
         return FALSE;
     }
 #else
-    if (!ReadFwPair(L"\\??\\C:\\Windows\\System32\\drivers\\adreno740\\gmu_gen70200.bin",
-                    L"\\??\\C:\\Users\\Public\\gmu_gen70200.bin",
-                    fwBuf, 131072u, &fwLen)) {
+    if (!HwLoadFwCachedLocked(A740_FW_GMU,
+                              L"\\??\\C:\\Windows\\System32\\drivers\\adreno740\\gmu_gen70200.bin",
+                              L"\\??\\C:\\Users\\Public\\gmu_gen70200.bin",
+                              fwBuf, 131072u, &fwLen, (BOOLEAN)(!g_S4ResumeNoDisk))) {
         LogPrint("hw: missing gmu_gen70200.bin\n");
         return FALSE;
     }
@@ -2052,9 +2186,12 @@ static BOOLEAN BootPowerAndGmuLocked(PUCHAR fwBuf)
         LogPrint("hw: GPU_INIT_REGS (0x42002801) explicitly skipped by service configuration\n");
     } else {
         ULONGLONG r0 = ~0ULL, r1 = 0ULL;
+        A732_PAS_LOCK gpuInit;
+        if (!A732EnterPas(&gpuInit, A740_SCM_GPU_INIT_REGS_FID)) return FALSE;
         BOOLEAN completed = ScmCall64(A740_SCM_GPU_INIT_REGS_FID, 1ULL,
                                       UKE_QCOM_SCM_GPU_ALWAYS_EN_REQ | UKE_QCOM_SCM_GPU_BCL_EN_REQ,
                                       0ULL, 0ULL, 0ULL, &r0, &r1);
+        A732LeavePas(&gpuInit);
         LogPrint("hw: QCOM_SCM_SVC_GPU_INIT_REGS(3) r0=%llx r1=%llx\n", r0, r1);
         if (!completed || r0 != 0ULL) return FALSE;
     }
@@ -2642,8 +2779,15 @@ static BOOLEAN ProgramA740AndStartCpLocked(PUCHAR fwBuf)
 #endif
     {
         ULONGLONG r0 = ~0ULL, r1 = 0ULL;
+#ifdef ADRENO_TARGET_UKE
+        A732_PAS_LOCK aperture;
+        if (!A732EnterPas(&aperture, A740_SCM_CP_APERTURE_FID)) return FALSE;
+#endif
         BOOLEAN completed = ScmCall64(A740_SCM_CP_APERTURE_FID, 4ULL, 0xFFFF0000ULL, 0xFFFFFFFFULL,
                                       0xFFFFFFFFULL, 0xFFFFFFFFULL, &r0, &r1);
+#ifdef ADRENO_TARGET_UKE
+        A732LeavePas(&aperture);
+#endif
         A740_SCM_APERTURE_RESULT result = A740ScmApertureResult(completed, r0, r1);
         LogPrint("hw: CP_SMMU_APERTURE(CB0) r0=%llx r1=%llx\n", r0, r1);
         if (result == A740_SCM_APERTURE_FAILED) return FALSE;
@@ -2654,17 +2798,19 @@ static BOOLEAN ProgramA740AndStartCpLocked(PUCHAR fwBuf)
 
     if (KgslR32(0xF400u) != 0u) {
 #ifdef ADRENO_TARGET_UKE
-        if (!ReadFwPair(L"\\??\\C:\\Windows\\System32\\drivers\\adreno732\\gen71100_zap.mbn",
-                        L"\\??\\C:\\Users\\Public\\gen71100_zap.mbn",
-                        fwBuf, 131072u, &zapLen) || zapLen < 52u ||
+        if (!HwLoadFwCachedLocked(A740_FW_ZAP,
+                                  L"\\??\\C:\\Windows\\System32\\drivers\\adreno732\\gen71100_zap.mbn",
+                                  L"\\??\\C:\\Users\\Public\\gen71100_zap.mbn",
+                                  fwBuf, 131072u, &zapLen, (BOOLEAN)(!g_S4ResumeNoDisk)) || zapLen < 52u ||
             fwBuf[0] != 0x7F || fwBuf[1] != 'E' || fwBuf[2] != 'L' || fwBuf[3] != 'F') {
             LogPrint("hw: invalid/missing gen71100_zap.mbn\n");
             return FALSE;
         }
 #else
-        if (!ReadFwPair(L"\\??\\C:\\Windows\\System32\\drivers\\adreno740\\a740_zap.mbn",
-                        L"\\??\\C:\\Users\\Public\\a740_zap.mbn",
-                        fwBuf, 131072u, &zapLen) || zapLen < 52u ||
+        if (!HwLoadFwCachedLocked(A740_FW_ZAP,
+                                  L"\\??\\C:\\Windows\\System32\\drivers\\adreno740\\a740_zap.mbn",
+                                  L"\\??\\C:\\Users\\Public\\a740_zap.mbn",
+                                  fwBuf, 131072u, &zapLen, (BOOLEAN)(!g_S4ResumeNoDisk)) || zapLen < 52u ||
             fwBuf[0] != 0x7F || fwBuf[1] != 'E' || fwBuf[2] != 'L' || fwBuf[3] != 'F') {
             LogPrint("hw: invalid/missing a740_zap.mbn\n");
             return FALSE;
@@ -2692,6 +2838,7 @@ static BOOLEAN ProgramA740AndStartCpLocked(PUCHAR fwBuf)
         ULONG ehSz = Le32(fwBuf + phoff + 16u), hSz = Le32(fwBuf + phoff + hashIdx * 32u + 16u);
         ULONG hOff = Le32(fwBuf + phoff + hashIdx * 32u + 4u);
         ULONG metaPages = (ehSz + hSz + 0xFFFu) >> 12;
+        if (g_ZapState != A740_ZAP_OFF) return FALSE;
         ULONGLONG metaPa = 0;
         PUCHAR metaVa = (PUCHAR)AllocContig36(metaPages * PAGE_SIZE, &metaPa);
         if (metaVa == NULL) return FALSE;
@@ -2700,18 +2847,25 @@ static BOOLEAN ProgramA740AndStartCpLocked(PUCHAR fwBuf)
         DmbSy();
 
         ULONGLONG r0 = ~0ULL, r1 = 0;
-        (void)ScmCall64(0x42000201ULL, 2ULL | (2ULL << 6), 13ULL, metaPa, 0ULL, 0ULL, &r0, &r1);
+#ifdef ADRENO_TARGET_UKE
+        A732_PAS_LOCK pas;
+        if (!A732EnterPas(&pas, 0x42000201u)) {
+            MmFreeContiguousMemorySpecifyCache(metaVa, metaPages * PAGE_SIZE, MmNonCached);
+            return FALSE;
+        }
+#endif
+        BOOLEAN completed = ScmCall64(0x42000201ULL, 2ULL | (2ULL << 6), 13ULL, metaPa, 0ULL, 0ULL, &r0, &r1);
         LogPrint("hw: PAS_INIT_IMAGE(13) r0=%llx r1=%llx\n", r0, r1);
-        if (r0 == 0 && r1 == 0 && reloc) {
-            (void)ScmCall64(0x42000202ULL, 3ULL, 13ULL, PA_ZAP_REGION, zhi - zlo, 0ULL, &r0, &r1);
+        if (completed && r0 == 0 && r1 == 0 && reloc) {
+            completed = ScmCall64(0x42000202ULL, 3ULL, 13ULL, PA_ZAP_REGION, zhi - zlo, 0ULL, &r0, &r1);
             LogPrint("hw: PAS_MEM_SETUP(13) r0=%llx r1=%llx\n", r0, r1);
         }
-        if (r0 == 0 && r1 == 0) {
+        if (completed && r0 == 0 && r1 == 0) {
             volatile UCHAR * zreg = MapIo(PA_ZAP_REGION, SZ_ZAP_REGION);
             ULONGLONG zbase = reloc ? zlo : PA_ZAP_REGION;
             if (zreg == NULL) {
-                MmFreeContiguousMemorySpecifyCache(metaVa, metaPages * PAGE_SIZE, MmNonCached);
-                return FALSE;
+                r0 = ~0ULL;
+                goto zap_done;
             }
             for (ULONG i = 0; i < phnum; i++) {
                 ULONG pt = Le32(fwBuf + phoff + i * 32u + 0u), fl = Le32(fwBuf + phoff + i * 32u + 24u);
@@ -2724,12 +2878,23 @@ static BOOLEAN ProgramA740AndStartCpLocked(PUCHAR fwBuf)
             }
             DmbSy();
             MmUnmapIoSpace((PVOID)zreg, SZ_ZAP_REGION); /* MUST unmap BEFORE PAS_AUTH_RESET! */
-            (void)ScmCall64(0x42000205ULL, 1ULL, 13ULL, 0ULL, 0ULL, 0ULL, &r0, &r1);
+            completed = ScmCall64(0x42000205ULL, 1ULL, 13ULL, 0ULL, 0ULL, 0ULL, &r0, &r1);
             LogPrint("hw: PAS_AUTH_RESET(13) r0=%llx r1=%llx\n", r0, r1);
         }
+zap_done:
+#ifdef ADRENO_TARGET_UKE
+        A732LeavePas(&pas);
+        if (!completed || A740PasPending(r0)) {
+            /* Never hand pages assigned to a pending secure call back to
+             * Windows. Quarantine this one allocation until a cold boot. */
+            g_ZapState = A740_ZAP_PENDING;
+            LogPrint("hw: PAS outstanding, quarantined ZAP metadata\n");
+            return FALSE;
+        }
+#endif
         MmFreeContiguousMemorySpecifyCache(metaVa, metaPages * PAGE_SIZE, MmNonCached);
-        if (r0 != 0 || r1 != 0) return FALSE;
-        g_ZapLoaded = TRUE;
+        if (!completed || r0 != 0 || r1 != 0) return FALSE;
+        g_ZapState = A740_ZAP_RUNNING;
     }
 
     r0va[17] = Pm4Type7(0x66u, 1u); r0va[18] = 0u;
@@ -2826,8 +2991,10 @@ static BOOLEAN ProgramA740AndStartCpLocked(PUCHAR fwBuf)
         r2va[r2Wptr++] = 0u; r2va[r2Wptr++] = 0u; r2va[r2Wptr++] = 1u; r2va[r2Wptr++] = 0u;
 
         A740_CP_SMMU_INFO *sinfo2 = (A740_CP_SMMU_INFO *)((PUCHAR)g_PreemptSmmuVa + 2u * PAGE_SIZE);
-        ULONGLONG testAsid17Ttbr0 = g_DefaultAs->L1Pa | (17ULL << 48);
-        sinfo2->ttbr0 = testAsid17Ttbr0;
+        /* Process address spaces survive S4 and recovery. Never tag the
+         * default root with an ASID that a retained process can own. */
+        const ULONGLONG testTtbr0 = g_DefaultAs->L1Pa | ((ULONGLONG)A740_ASID_PREEMPT_TEST << 48);
+        sinfo2->ttbr0 = testTtbr0;
         sinfo2->context_idr = 0u;
         g_PreemptRecVa[2]->rptr = 0u;
         g_PreemptRecVa[2]->wptr = r2Wptr;
@@ -2871,8 +3038,7 @@ static BOOLEAN ProgramA740AndStartCpLocked(PUCHAR fwBuf)
         g_MemptrsVa[MEMPTRS_RING(2u) + MEMPTRS_OFF_RPTR] = r2Wptr;
         g_PreemptRecVa[2]->rptr = r2Wptr;
         g_PreemptRecVa[2]->wptr = r2Wptr;
-        USHORT preemptTestHwAsid = (USHORT)((((ULONGLONG)R32(g_Smmu, CB0_OFF + 0x24u) << 32) |
-                                             R32(g_Smmu, CB0_OFF + 0x20u)) >> 48);
+        const ULONGLONG testReadback = R64(g_Smmu, CB0_OFF + 0x020u);
         sinfo2->ttbr0 = initDefTtbr0;
         DsbSy();
 
@@ -3042,9 +3208,17 @@ static BOOLEAN ProgramA740AndStartCpLocked(PUCHAR fwBuf)
         g_MemptrsVa[MEMPTRS_RING(0u) + MEMPTRS_OFF_RPTR] = r0Wptr;
         g_PreemptRecVa[0]->rptr = r0Wptr;
         g_PreemptRecVa[0]->wptr = r0Wptr;
+        const ULONGLONG restored = R64(g_Smmu, CB0_OFF + 0x020u);
+        if (testReadback != testTtbr0 || restored != initDefTtbr0 ||
+            !Cb0TlbInvalidateAsid(A740_ASID_PREEMPT_TEST)) {
+            LogPrint("hw: preemption TTBR0 verification failed (test=%u restore=%u)\n",
+                     testReadback == testTtbr0 ? 1u : 0u, restored == initDefTtbr0 ? 1u : 0u);
+            g_PreemptSelfTestFailed = TRUE;
+            return FALSE;
+        }
         LogPrint("hw: 4-ring HW preemption SELF-TEST PASSED (0->2->1+IB1->2->0 in %uus, cntl=0x%x, int0=0x%x, r0=%u r1=%u r2=%u smmuSwAsid=%u)\n",
                  waitUs, KgslR32(REG_A7XX_CP_CONTEXT_SWITCH_CNTL), KgslR32(0x0201u),
-                 r0Wptr, r1Wptr, r2Wptr, (ULONG)preemptTestHwAsid);
+                 r0Wptr, r1Wptr, r2Wptr, (ULONG)(testReadback >> 48));
         baseFence = 4u;
     } else {
         /* Single-ring mode: disable ringbuffer protected mode ONCE at boot (mainline a7xx_preempt_start
@@ -3264,11 +3438,21 @@ static VOID HwStopLockedEx(BOOLEAN PreserveUserAs)
     }
     safeFreeCb0 = DisableCb0Locked();
 
-    if (g_ZapLoaded) {
+    if (g_ZapState == A740_ZAP_RUNNING) {
+        BOOLEAN completed = FALSE;
         ULONGLONG r0 = ~0ULL, r1 = 0;
-        (void)ScmCall64(0x42000206ULL, 1ULL, 13ULL, 0ULL, 0ULL, 0ULL, &r0, &r1);
+#ifdef ADRENO_TARGET_UKE
+        A732_PAS_LOCK pas;
+        if (A732EnterPas(&pas, 0x42000206u)) {
+#endif
+            completed = ScmCall64(0x42000206ULL, 1ULL, 13ULL, 0ULL, 0ULL, 0ULL, &r0, &r1);
+#ifdef ADRENO_TARGET_UKE
+            A732LeavePas(&pas);
+            if (!completed || A740PasPending(r0)) g_ZapState = A740_ZAP_PENDING;
+        }
+#endif
         LogPrint("hw: PAS_SHUTDOWN(13) r0=%llx r1=%llx\n", r0, r1);
-        g_ZapLoaded = FALSE;
+        if (completed && r0 == 0 && r1 == 0) g_ZapState = A740_ZAP_OFF;
     }
 
     if (g_Gmu != NULL) {
@@ -3505,16 +3689,18 @@ static BOOLEAN HwStartLocked(VOID)
     if (!BootPowerAndGmuLocked(fwBuf)) goto fail;
 
 #ifdef ADRENO_TARGET_UKE
-    if (!ReadFwPair(L"\\??\\C:\\Windows\\System32\\drivers\\adreno732\\gen71100_sqe.fw",
-                    L"\\??\\C:\\Users\\Public\\gen71100_sqe.fw",
-                    fwBuf, 131072u, &sqeLen) || sqeLen < 8u || (sqeLen - 4u) > 0x13000u) {
+    if (!HwLoadFwCachedLocked(A740_FW_SQE,
+                              L"\\??\\C:\\Windows\\System32\\drivers\\adreno732\\gen71100_sqe.fw",
+                              L"\\??\\C:\\Users\\Public\\gen71100_sqe.fw",
+                              fwBuf, 131072u, &sqeLen, (BOOLEAN)(!g_S4ResumeNoDisk)) || sqeLen < 8u || (sqeLen - 4u) > 0x13000u) {
         LogPrint("hw: missing/invalid gen71100_sqe.fw\n");
         goto fail;
     }
 #else
-    if (!ReadFwPair(L"\\??\\C:\\Windows\\System32\\drivers\\adreno740\\a740_sqe.fw",
-                    L"\\??\\C:\\Users\\Public\\a740_sqe.fw",
-                    fwBuf, 131072u, &sqeLen) || sqeLen < 8u || (sqeLen - 4u) > 0x13000u) {
+    if (!HwLoadFwCachedLocked(A740_FW_SQE,
+                              L"\\??\\C:\\Windows\\System32\\drivers\\adreno740\\a740_sqe.fw",
+                              L"\\??\\C:\\Users\\Public\\a740_sqe.fw",
+                              fwBuf, 131072u, &sqeLen, (BOOLEAN)(!g_S4ResumeNoDisk)) || sqeLen < 8u || (sqeLen - 4u) > 0x13000u) {
         LogPrint("hw: missing/invalid a740_sqe.fw\n");
         goto fail;
     }
@@ -3703,6 +3889,9 @@ VOID HwBindInterruptLock(PDXGKRNL_INTERFACE Dxgk)
         RtlCopyMemory(&g_DxgkSync, Dxgk, sizeof(g_DxgkSync));
         g_DxgkSyncBound = TRUE;
         InterlockedExchange(&g_HwStopping, 0);
+        InterlockedExchange(&g_AdapterD3, 0);
+        g_RestartAfterHibernate = FALSE;
+        g_S4ResumeNoDisk = FALSE;
     } else if (g_DxgkSyncBound) {
         ExWaitForRundownProtectionRelease(&g_DxgkSyncRundown);
         RtlZeroMemory(&g_DxgkSync, sizeof(g_DxgkSync));
@@ -3872,7 +4061,7 @@ VOID HwInit(VOID)
     g_HwReady = FALSE; g_HwWedged = FALSE; g_FaultCount = 0;
     g_SuspendCount = 0;
     RtlZeroMemory(&g_LastFaultInfo, sizeof(g_LastFaultInfo));
-    g_Cb0Active = FALSE; g_Cb2Active = FALSE; g_OobHeld = FALSE; g_ZapLoaded = FALSE;
+    g_Cb0Active = FALSE; g_Cb2Active = FALSE; g_OobHeld = FALSE;
     g_CpHalted = FALSE; g_Cb0SafeFree = TRUE;
     g_SplitPagetables = TRUE; g_KernVaBase = A740_TTBR1_BASE;
     g_ActiveTtbr0Pa = 0ULL; g_ActiveAsid = 0u;
@@ -5090,13 +5279,138 @@ VOID HwDebitPidBusyUs(ULONG Pid, ULONG OvershootUs)
     KeReleaseSpinLock(&g_BusyAcctLock, irql);
 }
 
+static BOOLEAN HwDcvsSendVoteLocked(ULONG GpuLvl, ULONG BwLvl, ULONGLONG FreqHz, PCSTR Label);
+
+VOID HwPreloadFirmwareCache(VOID)
+{
+    PUCHAR fwBuf;
+    ULONG gmuLen = 0u, sqeLen = 0u, zapLen = 0u;
+    BOOLEAN hasGmu = FALSE, hasSqe = FALSE, hasZap = FALSE;
+
+    if (KeGetCurrentIrql() != PASSIVE_LEVEL) {
+        return;
+    }
+    fwBuf = (PUCHAR)ExAllocatePool2(POOL_FLAG_NON_PAGED, 131072u, A740_POOL_TAG);
+    if (fwBuf == NULL) {
+        return;
+    }
+    KeWaitForSingleObject(&g_HwLock, Executive, KernelMode, FALSE, NULL);
+#ifdef ADRENO_TARGET_UKE
+    hasGmu = HwLoadFwCachedLocked(A740_FW_GMU,
+                                  L"\\??\\C:\\Windows\\System32\\drivers\\adreno732\\gen71100_gmu.bin",
+                                  L"\\??\\C:\\Users\\Public\\gen71100_gmu.bin",
+                                  fwBuf, 131072u, &gmuLen, TRUE);
+    hasSqe = HwLoadFwCachedLocked(A740_FW_SQE,
+                                  L"\\??\\C:\\Windows\\System32\\drivers\\adreno732\\gen71100_sqe.fw",
+                                  L"\\??\\C:\\Users\\Public\\gen71100_sqe.fw",
+                                  fwBuf, 131072u, &sqeLen, TRUE);
+    hasZap = HwLoadFwCachedLocked(A740_FW_ZAP,
+                                  L"\\??\\C:\\Windows\\System32\\drivers\\adreno732\\gen71100_zap.mbn",
+                                  L"\\??\\C:\\Users\\Public\\gen71100_zap.mbn",
+                                  fwBuf, 131072u, &zapLen, TRUE);
+#else
+    hasGmu = HwLoadFwCachedLocked(A740_FW_GMU,
+                                  L"\\??\\C:\\Windows\\System32\\drivers\\adreno740\\gmu_gen70200.bin",
+                                  L"\\??\\C:\\Users\\Public\\gmu_gen70200.bin",
+                                  fwBuf, 131072u, &gmuLen, TRUE);
+    hasSqe = HwLoadFwCachedLocked(A740_FW_SQE,
+                                  L"\\??\\C:\\Windows\\System32\\drivers\\adreno740\\a740_sqe.fw",
+                                  L"\\??\\C:\\Users\\Public\\a740_sqe.fw",
+                                  fwBuf, 131072u, &sqeLen, TRUE);
+    hasZap = HwLoadFwCachedLocked(A740_FW_ZAP,
+                                  L"\\??\\C:\\Windows\\System32\\drivers\\adreno740\\a740_zap.mbn",
+                                  L"\\??\\C:\\Users\\Public\\a740_zap.mbn",
+                                  fwBuf, 131072u, &zapLen, TRUE);
+#endif
+    KeReleaseMutex(&g_HwLock, FALSE);
+    ExFreePoolWithTag(fwBuf, A740_POOL_TAG);
+    LogPrint("hw: firmware cache preloaded gmu=%u(%uB) sqe=%u(%uB) zap=%u(%uB)\n",
+             hasGmu ? 1u : 0u, gmuLen, hasSqe ? 1u : 0u, sqeLen, hasZap ? 1u : 0u, zapLen);
+}
+
+BOOLEAN HwIsAdapterInD3(VOID)
+{
+    return (BOOLEAN)(InterlockedCompareExchange(&g_AdapterD3, 0, 0) != 0);
+}
+
+VOID HwAdapterSuspend(BOOLEAN Hibernate)
+{
+    /* Block new submissions, recoveries, DCVS ticks, and async F-state work first. */
+    LONG prevD3 = InterlockedExchange(&g_AdapterD3, 1);
+    EngCancelPendingFState();
+    if (Hibernate) {
+        /* Stop HwDcvsThread outside g_HwLock/g_DcvsLock to prevent lock-order deadlocks. */
+        HwDcvsThreadStop();
+    }
+    KeWaitForSingleObject(&g_HwLock, Executive, KernelMode, FALSE, NULL);
+    KeWaitForSingleObject(&g_DcvsLock, Executive, KernelMode, FALSE, NULL);
+    if (prevD3 == 0 && g_HwReady && !g_HwWedged && g_HfiVa != NULL) {
+        uint32_t gpuLevel, bwLevel;
+        uint64_t hz;
+        A740IfpcFStateToOpp(2u, &gpuLevel, &bwLevel, &hz);
+        if (g_Sched.active_fstate != 2u &&
+            HwDcvsSendVoteLocked(gpuLevel, bwLevel, hz, "ADAPTER_D3")) {
+            g_Sched.active_fstate = 2u;
+            InterlockedExchange(&g_CurrentFState, 2);
+            InterlockedIncrement(&g_SuspendCount);
+        }
+    }
+    KeReleaseMutex(&g_DcvsLock, FALSE);
+    if (Hibernate && (g_HwReady || g_Cb0Active || g_Cb2Active || g_Gmu != NULL || g_Kgsl != NULL)) {
+        if (g_HwReady) {
+            g_RestartAfterHibernate = TRUE;
+        }
+        HwStopLockedEx(TRUE);
+        LogPrint("hw: S4 GMU/CP/SMMU stopped (restart=%u, retained GPU address spaces & FW cache)\n",
+                 g_RestartAfterHibernate ? 1u : 0u);
+    }
+    KeReleaseMutex(&g_HwLock, FALSE);
+    if (!Hibernate) {
+        HwDcvsWake();
+    }
+}
+
+NTSTATUS HwAdapterResume(VOID)
+{
+    BOOLEAN restarted = FALSE;
+    BOOLEAN ok = TRUE;
+
+    KeWaitForSingleObject(&g_HwLock, Executive, KernelMode, FALSE, NULL);
+    if (g_RestartAfterHibernate) {
+        g_S4ResumeNoDisk = TRUE;
+        ok = InterlockedCompareExchange(&g_HwStopping, 0, 0) == 0 && HwStartLocked();
+        g_S4ResumeNoDisk = FALSE;
+        if (ok) {
+            g_RestartAfterHibernate = FALSE;
+            restarted = TRUE;
+        }
+        LogPrint("hw: S4 GMU/GPU cold start ok=%u\n", ok ? 1u : 0u);
+    }
+    if (ok) {
+        InterlockedExchange(&g_AdapterD3, 0);
+        if (restarted || (g_HwReady && g_DcvsThread == NULL)) {
+            HwDcvsThreadStart();
+        }
+    }
+    KeReleaseMutex(&g_HwLock, FALSE);
+    if (restarted) {
+        MsmRemapAllBos();
+        HwWakeFenceWaiters(TRUE);
+    }
+    HwDcvsWake();
+    return ok ? STATUS_SUCCESS : STATUS_DEVICE_HARDWARE_ERROR;
+}
+
 BOOLEAN HwStart(VOID)
 {
     BOOLEAN ok;
-    if (g_DisableHw3D || InterlockedCompareExchange(&g_HwStopping, 0, 0) != 0) return FALSE;
+    if (g_DisableHw3D || InterlockedCompareExchange(&g_HwStopping, 0, 0) != 0 ||
+        InterlockedCompareExchange(&g_AdapterD3, 0, 0) != 0) return FALSE;
     if (g_HwReady) return TRUE;
     KeWaitForSingleObject(&g_HwLock, Executive, KernelMode, FALSE, NULL);
-    ok = InterlockedCompareExchange(&g_HwStopping, 0, 0) == 0 && HwStartLocked();
+    ok = InterlockedCompareExchange(&g_HwStopping, 0, 0) == 0 &&
+         InterlockedCompareExchange(&g_AdapterD3, 0, 0) == 0 &&
+         HwStartLocked();
     if (ok) {
         HwDcvsThreadStart();
     }
@@ -5121,6 +5435,7 @@ VOID HwStop(VOID)
     HwDcvsThreadStop();
     KeWaitForSingleObject(&g_HwLock, Executive, KernelMode, FALSE, NULL);
     HwStopLocked();
+    HwFreeFirmwareCacheLocked();
     KeReleaseMutex(&g_HwLock, FALSE);
 }
 
@@ -5506,6 +5821,7 @@ static BOOLEAN HwRecoverInternal(BOOLEAN PreemptOnly, ULONG TimeoutFence, ULONG 
     BOOLEAN ok;
     KeWaitForSingleObject(&g_HwLock, Executive, KernelMode, FALSE, NULL);
     if (InterlockedCompareExchange(&g_HwStopping, 0, 0) != 0 ||
+        InterlockedCompareExchange(&g_AdapterD3, 0, 0) != 0 ||
         (PreemptOnly && !HwPreemptRecoveryDue()) ||
         (TimeoutFence != 0u && HwIsFenceDone(TimeoutFence))) {
         KeReleaseMutex(&g_HwLock, FALSE);
@@ -5516,7 +5832,8 @@ static BOOLEAN HwRecoverInternal(BOOLEAN PreemptOnly, ULONG TimeoutFence, ULONG 
         g_FaultCount++;
     }
     LogPrint("hw: attempting full GPU reset/recovery (mainline a6xx_recover)...\n");
-    BOOLEAN capture = g_HwReady && HwKeepaliveVote(TRUE);
+    BOOLEAN capture = g_HwReady && InterlockedCompareExchange(&g_RuntimeOnline, 0, 0) != 0 &&
+                      g_Kgsl != NULL && g_Gmu != NULL && HwKeepaliveVote(TRUE);
     A740_IRQ_SHUTDOWN beforeClose = {0};
     g_HwWedged = TRUE;
     HwQuiesceRuntimeLocked(capture ? &beforeClose : NULL);
@@ -5538,7 +5855,9 @@ static BOOLEAN HwRecoverInternal(BOOLEAN PreemptOnly, ULONG TimeoutFence, ULONG 
     InterlockedExchange(&g_PreemptRecoveryPending, 0);
     /* Keep the GX vote through the dump. The following reset drops it. */
     HwStopLockedEx(TRUE);
-    ok = InterlockedCompareExchange(&g_HwStopping, 0, 0) == 0 && HwStartLocked();
+    ok = InterlockedCompareExchange(&g_HwStopping, 0, 0) == 0 &&
+         InterlockedCompareExchange(&g_AdapterD3, 0, 0) == 0 &&
+         HwStartLocked();
     KeReleaseMutex(&g_HwLock, FALSE);
     if (ok) {
         MsmRemapAllBos();
@@ -5564,7 +5883,7 @@ BOOLEAN HwReadGpuTimestamp(PULONGLONG Value)
 
 ULONGLONG HwTimestamp(VOID)
 {
-    if (g_HwReady) {
+    if (g_HwReady && InterlockedCompareExchange(&g_AdapterD3, 0, 0) == 0) {
         /* Callers include both DIRQL VSync ISRs (serialized by DxgkCbSynchronizeExecution)
          * and PASSIVE_LEVEL queries (ddi.c/msm.c, guarded by g_HwMemRundown). */
         BOOLEAN acquired = FALSE;
@@ -6022,7 +6341,8 @@ static BOOLEAN HwDcvsTickLocked(VOID)
     LONG peakMc = 20000;
     BOOLEAN passiveActive = FALSE;
 
-    if (!g_HwReady || g_HwWedged || g_HfiVa == NULL || g_Gmu == NULL || g_HwStopping) {
+    if (!g_HwReady || g_HwWedged || g_HfiVa == NULL || g_Gmu == NULL ||
+        g_HwStopping || InterlockedCompareExchange(&g_AdapterD3, 0, 0) != 0) {
         return FALSE;
     }
 
@@ -6175,10 +6495,12 @@ static VOID HwDcvsThread(PVOID Ctx)
     for (;;) {
         LONGLONG now = (LONGLONG)KeQueryInterruptTime();
         KeWaitForSingleObject(&g_DcvsLock, Executive, KernelMode, FALSE, NULL);
-        BOOLEAN sampled = resetSample || now >= nextSample || g_DcvsWakeBoostPending != 0;
+        BOOLEAN ready = g_HwReady && !g_HwStopping &&
+                        InterlockedCompareExchange(&g_AdapterD3, 0, 0) == 0;
+        BOOLEAN sampled = ready && (resetSample || now >= nextSample || g_DcvsWakeBoostPending != 0);
         if (sampled) {
             if (resetSample) g_DcvsDownStreak = 0u;
-            if (resetSample && g_HwReady && !g_HwWedged && !g_HwStopping &&
+            if (resetSample && ready && !g_HwWedged &&
                 g_Sched.active_fstate == 0u) {
                 g_DcvsLastQpc = KeQueryPerformanceCounter(NULL).QuadPart;
                 g_DcvsLastBusy = HwReadGpuBusyCycles();
@@ -6186,7 +6508,6 @@ static VOID HwDcvsThread(PVOID Ctx)
             (void)HwDcvsTickLocked();
             nextSample = now + samplePeriod;
         }
-        BOOLEAN ready = g_HwReady && !g_HwStopping;
         BOOLEAN preempt = ready && g_PreemptState != A740_PREEMPT_NONE;
         ULONG coolState = g_GpuCoolState;
         if (g_GpuThermState.trip0_active || g_GpuThermState.trip1_active) coolState = max(coolState, 1u);
@@ -6196,7 +6517,9 @@ static VOID HwDcvsThread(PVOID Ctx)
         if (preempt && waitMs > 2u) waitMs = 2u;
         KeReleaseMutex(&g_DcvsLock, FALSE);
 
-        if (g_HwReady && !g_HwStopping && g_PreemptState != A740_PREEMPT_NONE) {
+        if (ready && g_HwReady && !g_HwStopping &&
+            InterlockedCompareExchange(&g_AdapterD3, 0, 0) == 0 &&
+            g_PreemptState != A740_PREEMPT_NONE) {
             if (g_PreemptState != A740_PREEMPT_FAULTED) {
                 LARGE_INTEGER noWait = { 0 };
                 if (KeWaitForSingleObject(&g_HwLock, Executive, KernelMode, FALSE, &noWait) == STATUS_SUCCESS) {
@@ -6209,8 +6532,10 @@ static VOID HwDcvsThread(PVOID Ctx)
                 (void)HwRecoverInternal(TRUE, 0u, 0u);
             }
         }
-        if ((sampled || waitMs == A740_DCVS_WAIT_INFINITE) && g_RetiredAsCount != 0 &&
-            g_HwReady && !g_HwStopping && HwCurrentFState() == 0u) {
+        if (ready && (sampled || waitMs == A740_DCVS_WAIT_INFINITE) && g_RetiredAsCount != 0 &&
+            g_HwReady && !g_HwStopping &&
+            InterlockedCompareExchange(&g_AdapterD3, 0, 0) == 0 &&
+            HwCurrentFState() == 0u) {
             LARGE_INTEGER noWait = { 0 };
             if (KeWaitForSingleObject(&g_HwLock, Executive, KernelMode, FALSE, &noWait) == STATUS_SUCCESS) {
                 if (HwKeepaliveVote(TRUE)) {
@@ -6296,6 +6621,13 @@ NTSTATUS HwSetPowerFState(UINT FState)
         KeWaitForSingleObject(&g_HwLock, Executive, KernelMode, FALSE, NULL);
     }
     KeWaitForSingleObject(&g_DcvsLock, Executive, KernelMode, FALSE, NULL);
+    if (InterlockedCompareExchange(&g_AdapterD3, 0, 0) != 0) {
+        KeReleaseMutex(&g_DcvsLock, FALSE);
+        if (needResumeHw) {
+            KeReleaseMutex(&g_HwLock, FALSE);
+        }
+        return STATUS_SUCCESS;
+    }
     if (clamped == 0u) {
         ULONG maxOpp = A740_ACTIVE_OPP_COUNT - 1u;
         ULONG maxAllowed = (g_GpuCoolState < maxOpp) ? (maxOpp - g_GpuCoolState) : 0u;
@@ -6390,6 +6722,7 @@ typedef struct {
 static BOOLEAN HwSubmitAllowed(VOID)
 {
     return g_HwReady && !g_HwWedged &&
+           InterlockedCompareExchange(&g_AdapterD3, 0, 0) == 0 &&
            InterlockedCompareExchange(&g_HwStopping, 0, 0) == 0;
 }
 

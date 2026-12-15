@@ -895,8 +895,16 @@ VOID EngKickScanout(VOID)
 
 VOID EngNotifyFState(UINT FState)
 {
+    if (HwIsAdapterInD3()) {
+        return;
+    }
     if (g_Thread != NULL) {
         InterlockedExchange(&g_FStatePending, (LONG)FState);
         KeSetEvent(&g_Kick, IO_NO_INCREMENT, FALSE);
     }
+}
+
+VOID EngCancelPendingFState(VOID)
+{
+    InterlockedExchange(&g_FStatePending, -1);
 }

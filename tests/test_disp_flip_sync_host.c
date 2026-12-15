@@ -176,6 +176,12 @@ static void test_three_stage_flip_protocol(void) {
     sim_commit(&s, 2, 13u, 1);
     /* Early VSync before frame 14 -> MUST still report 1 so DWM doesn't overwrite frame 1! */
     assert(sim_vsync(&s, mask, mask, 13u) == 1);
+    /* During blanking, even four software ticks cannot retire a pending
+     * frame. Resume must wait for the matching hardware flush. */
+    for (unsigned tick = 0; tick < 4; ++tick) {
+        assert(sim_vsync(&s, mask, mask, 13u) == 1);
+        assert(s.flush_pending_seq != 0);
+    }
     /* Frame 14 VBlank -> now safely reports 2! */
     assert(sim_vsync(&s, 0u, mask, 14u) == 2);
 

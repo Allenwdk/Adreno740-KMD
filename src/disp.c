@@ -189,6 +189,8 @@ static BOOLEAN                  g_MdssSmmuAllocatedSmr[8];
 static BOOLEAN                  g_MdssSmmuAttempted = FALSE;
 static BOOLEAN                  g_MdssSmmuActive = FALSE;
 static volatile LONG            g_MdssSmmuStage1 = 0;
+static BOOLEAN                  g_MdssNeedResumeSmmu = FALSE;
+static BOOLEAN                  g_DpNeedResumeResync = FALSE;
 static KMUTEX                   g_MdssIovaLock;
 static BOOLEAN                  g_MdssIovaLockInit = FALSE;
 static ULONGLONG               *g_MdssL1Va = NULL;
@@ -2722,6 +2724,7 @@ static LONGLONG g_WaveLastNotify[2]; /* serialized by DxgkCbSynchronizeExecution
 static BOOLEAN g_WaveLastWasHw[2];
 static LONGLONG g_WaveQpcFrequency;
 static KDPC g_WaveDpc;
+static KDPC g_WaveWakeDpc;
 static KEVENT g_WaveWake;
 static KEVENT g_WaveStop;
 static HANDLE g_WaveThread;
@@ -2811,6 +2814,11 @@ static BOOLEAN DispWaveDeliver(ULONG Target, BOOLEAN Hardware)
             A740VblankDelivered(&g_WaveTarget[Target], (uint64_t)now,
                                 (uint64_t)g_WaveQpcFrequency * A740_VBLANK_WATCH_MS / 1000u);
             DispWaveUnlock(irql);
+        } else if (mode == A740_VBLANK_FAILED) {
+            KIRQL irql = DispWaveLock();
+            int first = A740VblankFallbackDelivered(&g_WaveTarget[Target], (uint64_t)now);
+            DispWaveUnlock(irql);
+            if (first) KeInsertQueueDpc(&g_WaveWakeDpc, NULL, NULL);
         }
     }
     return notified;
@@ -2848,13 +2856,12 @@ static VOID DispWaveDpc(PKDPC Dpc, PVOID Context, PVOID Arg1, PVOID Arg2)
          InterlockedCompareExchange(&g_MpoScanWaiters, 0, 0) > 0)) {
         KeSetEvent(&g_MpoScanReleaseEvt, IO_NO_INCREMENT, FALSE);
     }
-    if (g_MpoFlush.Initialized && InterlockedCompareExchange(&g_MpoFlushPendingSeq, 0, 0) != 0) {
+    if (g_MpoFlush.Initialized && (notifyMask & 1) != 0) {
         KeSetEvent(&g_MpoFlush.Event, IO_NO_INCREMENT, FALSE);
     }
 }
 
 static KDEFERRED_ROUTINE DispWaveWakeDpc;
-static KDPC g_WaveWakeDpc;
 
 static VOID DispWaveWakeDpc(PKDPC Dpc, PVOID Context, PVOID Arg1, PVOID Arg2)
 {
@@ -3000,13 +3007,12 @@ static KSTART_ROUTINE DispWaveThread;
 static VOID DispWaveThread(PVOID Context)
 {
     PVOID waits[] = { &g_WaveStop, &g_WaveWake };
-    A740_VBLANK_MODE logged[2] = { A740_VBLANK_OFF, A740_VBLANK_OFF };
+    A740_VBLANK logged[2] = { 0 };
     UNREFERENCED_PARAMETER(Context);
 
     while (KeReadStateEvent(&g_WaveStop) == 0) {
         uint64_t deadline = 0;
-        A740_VBLANK_MODE modes[2];
-        uint64_t counts[2];
+        A740_VBLANK snapshot[2];
         ULONG reasons[2];
         KIRQL vsIrql;
         KeAcquireSpinLock(&g_VsyncLock, &vsIrql);
@@ -3025,8 +3031,7 @@ static VOID DispWaveThread(PVOID Context)
             if (v->deadline != 0 && (deadline == 0 || v->deadline < deadline)) {
                 deadline = v->deadline;
             }
-            modes[target] = v->mode;
-            counts[target] = v->count;
+            snapshot[target] = *v;
             reasons[target] = g_WaveReason[target];
         }
         DispWaveUnlock(irql);
@@ -3036,10 +3041,21 @@ static VOID DispWaveThread(PVOID Context)
         KeReleaseSpinLock(&g_VsyncLock, vsIrql);
 
         for (ULONG target = 0; target < RTL_NUMBER_OF(logged); ++target) {
-            if (logged[target] != modes[target]) {
-                LogPrint("disp: DPU VBlank target=%u mode=%s hw-count=%llu reason=%s\n", target,
-                         kWaveModeName[modes[target]], counts[target], kWaveReasonName[reasons[target]]);
-                logged[target] = modes[target];
+            const A740_VBLANK *v = &snapshot[target];
+            if (logged[target].mode != v->mode || logged[target].started != v->started ||
+                logged[target].firstFallback != v->firstFallback) {
+                LogPrint("disp: DPU VBlank target=%u mode=%s hw-count=%llu reason=%s "
+                         "qpc=%llu freq=%lld start=%llu pulse=%llu delivered=%llu sw=%llu "
+                         "frame=%u gate=%u blank=%ld low=%ld mpo=%ld committed=%ld retry=%ld\n",
+                         target, kWaveModeName[v->mode], v->count, kWaveReasonName[reasons[target]],
+                         now, g_WaveQpcFrequency, v->started, v->lastPulse, v->lastDelivery,
+                         v->firstFallback, v->frame, ready ? 1u : 0u,
+                         InterlockedCompareExchange(&g_DisplayBlank, 0, 0),
+                         InterlockedCompareExchange(&g_DispLowPower, 0, 0),
+                         InterlockedCompareExchange(&g_MpoLayerSeq, 0, 0),
+                         InterlockedCompareExchange(&g_MpoLastCommittedSeq, 0, 0),
+                         InterlockedCompareExchange(&g_MpoFlush.RetrySeq, 0, 0));
+                logged[target] = *v;
             }
         }
         LARGE_INTEGER timeout = { 0 };
@@ -6795,7 +6811,7 @@ NTSTATUS DispSetSourceAddress(const DXGKARG_SETVIDPNSOURCEADDRESS *A)
 
 static volatile LONG g_VsyncSuspended = 0;
 
-static VOID DispEnterLowPower(VOID)
+static VOID DispEnterLowPowerEx(BOOLEAN NotifyFState)
 {
     KIRQL irql;
     if (InterlockedExchange(&g_DispLowPower, 1) != 0) {
@@ -6804,7 +6820,13 @@ static VOID DispEnterLowPower(VOID)
 #ifdef ADRENO_TARGET_UKE
     if (g_WaveVblank) {
         DispWaveRefresh();
-        EngNotifyFState(2u);
+        if (NotifyFState) {
+            if (!HwIsAdapterInD3()) {
+                EngNotifyFState(2u);
+            }
+        } else {
+            EngCancelPendingFState();
+        }
         return;
     }
 #endif
@@ -6825,7 +6847,18 @@ static VOID DispEnterLowPower(VOID)
         (VOID)ExCancelTimer(g_DpVsyncTimer, NULL);
     }
     KeReleaseSpinLock(&g_VsyncLock, irql);
-    EngNotifyFState(2u);
+    if (NotifyFState) {
+        if (!HwIsAdapterInD3()) {
+            EngNotifyFState(2u);
+        }
+    } else {
+        EngCancelPendingFState();
+    }
+}
+
+static VOID DispEnterLowPower(VOID)
+{
+    DispEnterLowPowerEx(TRUE);
 }
 
 BOOLEAN DispIsLowPower(VOID)
@@ -6877,6 +6910,60 @@ static NTSTATUS DispConsoleDisplayCb(LPCGUID SettingGuid, PVOID Value, ULONG Val
         DispExitLowPower();
     }
     return STATUS_SUCCESS;
+}
+
+static VOID DispSuspendMdssSmmuLocked(VOID)
+{
+    if (g_MdssIovaLockInit) {
+        KeWaitForSingleObject(&g_MdssIovaLock, Executive, KernelMode, FALSE, NULL);
+    }
+    DispRestoreMdssSmmu();
+    g_MdssSmmuAttempted = FALSE;
+    g_MdssNeedResumeSmmu = TRUE;
+    /* Even if the gate was already closed and no splash flip was possible,
+     * hardware will not retain the pre-S4 overlay configuration. */
+    InterlockedExchange(&g_MpoLastCommittedSeq, 0);
+    InterlockedExchange(&g_MpoFlush.RetrySeq, 0);
+    if (g_MdssIovaLockInit) {
+        KeReleaseMutex(&g_MdssIovaLock, FALSE);
+    }
+    LogPrint("disp: S4 MDSS SMMU torn down (active=0 stage1=0)\n");
+}
+
+VOID DispResumeMdssSmmu(VOID)
+{
+    if (KeGetCurrentIrql() != PASSIVE_LEVEL || !g_DispStarted) {
+        return;
+    }
+    if (!g_MdssNeedResumeSmmu && g_MdssSmmuActive) {
+        return;
+    }
+    if (g_ScanLockInit) {
+        KeWaitForSingleObject(&g_ScanLock, Executive, KernelMode, FALSE, NULL);
+    }
+    if (g_MdssNeedResumeSmmu) {
+        /* Worker excluded by g_ScanLock, immediate flips excluded by the
+         * inactive SMMU. The restored DPU cannot use a pre-S4 delta plan. */
+        DispMpoResetPlanLocked();
+        InterlockedExchange(&g_MpoLastCommittedSeq, 0);
+        RtlZeroMemory(g_PanelScan, sizeof(g_PanelScan));
+        RtlZeroMemory(&g_DpScan, sizeof(g_DpScan));
+        g_LastDirectPa = 0;
+        g_LastDirectPitch = g_PostInfo.Pitch;
+        g_CurLeftUnpack = g_OrigLeftUnpack;
+        g_CurRightUnpack = g_OrigRightUnpack;
+        g_MdssNeedResumeSmmu = FALSE;
+    }
+    if (!g_MdssSmmuActive && g_DispCcVa != NULL && IsG116GateOpen(g_DispCcVa, FALSE)) {
+        g_MdssSmmuAttempted = TRUE;
+        BOOLEAN ok = DispSetupMdssSmmuBypass();
+        LogPrint("disp: S4 MDSS SMMU rebuild ok=%u active=%u stage1=%ld\n",
+                 ok ? 1u : 0u, g_MdssSmmuActive ? 1u : 0u,
+                 InterlockedCompareExchange(&g_MdssSmmuStage1, 0, 0));
+    }
+    if (g_ScanLockInit) {
+        KeReleaseMutex(&g_ScanLock, FALSE);
+    }
 }
 
 C_ASSERT((int)PowerActionHibernate == A740_POWER_HIBERNATE);
@@ -6958,12 +7045,31 @@ NTSTATUS DispSetPowerState(ULONG Uid, DEVICE_POWER_STATE Ps, POWER_ACTION Action
             }
 #endif
             if (Uid == DISPLAY_ADAPTER_HW_ID) {
-                if (KeGetCurrentIrql() == PASSIVE_LEVEL && g_ScanLockInit &&
-                    InterlockedCompareExchange(&g_DpActive, 0, 0) != 0 &&
-                    DispDpQuiescePipelineBeforeClockGate()) {
-                    DpStopVideoStream();
+                if (KeGetCurrentIrql() == PASSIVE_LEVEL) {
+                    if (g_ScanLockInit && InterlockedCompareExchange(&g_DpActive, 0, 0) != 0 &&
+                        DispDpQuiescePipelineBeforeClockGate()) {
+                        if (systemDown) {
+                            DpSuspendForPowerDown();
+                            g_DpNeedResumeResync = TRUE;
+                        } else {
+                            DpStopVideoStream();
+                        }
+                    } else if (systemDown) {
+                        DpSuspendForPowerDown();
+                        g_DpNeedResumeResync = TRUE;
+                    }
+                    if (systemDown) {
+                        if (g_ScanLockInit) {
+                            KeWaitForSingleObject(&g_ScanLock, Executive, KernelMode, FALSE, NULL);
+                            DispSuspendMdssSmmuLocked();
+                            KeReleaseMutex(&g_ScanLock, FALSE);
+                        } else {
+                            DispSuspendMdssSmmuLocked();
+                        }
+                        MsmClearAllMdssIovas();
+                    }
                 }
-                DispEnterLowPower();
+                DispEnterLowPowerEx(FALSE);
             } else if (InterlockedCompareExchange(&g_DpActive, 0, 0) == 0 &&
                        InterlockedCompareExchange(&g_Tgt1SrcId, 0, 0) < 0) {
                 /* Only pause VSync / drop GPU to F2 when Target 1 (DP) is NOT active!
@@ -6974,6 +7080,9 @@ NTSTATUS DispSetPowerState(ULONG Uid, DEVICE_POWER_STATE Ps, POWER_ACTION Action
             LONG pct = InterlockedCompareExchange(&g_BrightnessPct, 0, 0);
             if (pct < 0) pct = 0;
             if (pct > 100) pct = 100;
+            if (Uid == DISPLAY_ADAPTER_HW_ID) {
+                DispResumeMdssSmmu();
+            }
             DispExitLowPower();
             InterlockedExchange(&g_DisplayBlank, 0);
 #ifdef ADRENO_TARGET_UKE
@@ -7000,6 +7109,11 @@ NTSTATUS DispSetPowerState(ULONG Uid, DEVICE_POWER_STATE Ps, POWER_ACTION Action
                 KeSetEvent(&g_BrightKick, IO_NO_INCREMENT, FALSE);
             }
 #endif
+            if (Uid == DISPLAY_ADAPTER_HW_ID && g_DpNeedResumeResync &&
+                KeGetCurrentIrql() == PASSIVE_LEVEL) {
+                g_DpNeedResumeResync = FALSE;
+                DpResumeFromPowerDown();
+            }
         }
     } else if (Uid == 1u) {
         if (Ps != PowerDeviceD0) {
