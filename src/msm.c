@@ -1558,10 +1558,21 @@ static ULONGLONG MsmMaxBoBytes(VOID)
     return s_MaxBoBytes;
 }
 
+/* A scanout retry needs a low physical run large enough for the whole
+ * image. Apply exactly the same lifetime and VAD rules as ordinary purge. */
+static BOOLEAN BoCanPurgeLocked(A740_BO *Bo, SIZE_T MinContiguousBytes)
+{
+    if (MinContiguousBytes && (!Bo->Contiguous || Bo->Size < MinContiguousBytes)) return FALSE;
+    return Bo->Madv == MSM_MADV_DONTNEED && !Bo->VidMmBacked &&
+           !Bo->HasVmBind && IsListEmpty(&Bo->VmBinds) && Bo->Mdl != NULL &&
+           Bo->Refs == 1 && Bo->SubmitPins == 0u && Bo->DmaBufPins == 0u &&
+           IsListEmpty(&Bo->Maps) && BoFencesIdleLocked(Bo);
+}
+
 /* Mainline drivers/gpu/drm/msm/msm_gem_shrinker.c equivalent:
  * Purges idle MSM_MADV_DONTNEED BOs (including unreferenced contiguous 25 MB cache BOs) in LRU order,
  * returning physical RAM immediately to Windows! Active scanout primaries hold Refs>=2 so are never purged. */
-SIZE_T MsmShrinkPurge(SIZE_T TargetBytes)
+static SIZE_T MsmPurgeIdle(SIZE_T TargetBytes, SIZE_T MinContiguousBytes)
 {
     SIZE_T purgedBytes = 0;
     ULONG purgedCount = 0;
@@ -1581,18 +1592,9 @@ SIZE_T MsmShrinkPurge(SIZE_T TargetBytes)
              * to the process VAD allocator immediately; a subsequent new Mmap() can reuse
              * that exact UserVa and then Mesa's stale munmap(old_va) matches & unmaps the
              * NEW live BO out from under dwm.exe (0xC0000005 crash -> 1s black screen)! */
-            if (cand->Madv == MSM_MADV_DONTNEED &&
-                !cand->VidMmBacked &&
-                !cand->HasVmBind &&
-                IsListEmpty(&cand->VmBinds) &&
-                cand->Mdl != NULL &&
-                cand->Refs == 1 &&
-                cand->SubmitPins == 0u && cand->DmaBufPins == 0u &&
-                IsListEmpty(&cand->Maps)) {
-                if (BoFencesIdleLocked(cand)) {
-                    victim = cand;
-                    break;
-                }
+            if (BoCanPurgeLocked(cand, MinContiguousBytes)) {
+                victim = cand;
+                break;
             }
         }
         if (victim == NULL) {
@@ -1653,6 +1655,11 @@ SIZE_T MsmShrinkPurge(SIZE_T TargetBytes)
                  purgedCount, (ULONGLONG)purgedBytes / 1024ULL, liveKb, contigKb, dnKb);
     }
     return purgedBytes;
+}
+
+SIZE_T MsmShrinkPurge(SIZE_T TargetBytes)
+{
+    return MsmPurgeIdle(TargetBytes, 0);
 }
 
 /* ---- Linux mainline drivers/gpu/drm/msm/msm_gem_shrinker.c Phase 2: msm_gem_evict() ----
@@ -2465,6 +2472,27 @@ static VOID MsmSetScanoutHint(PVOID Tid, BOOLEAN Enable)
     }
 }
 
+/* The general LRU can spend the entire budget on scattered pages, and
+ * WILLNEED eviction excludes contiguous BOs. Try one eligible low run
+ * first, then spend only the balance of the existing reclaim budget. */
+static PMDL MsmAllocContiguousScanout(SIZE_T Size, PVOID *KernelVa)
+{
+    if (Size > (64ULL * 1024ULL * 1024ULL)) return NULL;
+    PMDL mdl = TgAllocContiguousMdl(Size, KernelVa);
+    if (mdl) return mdl;
+
+    SIZE_T target = max(Size * 4, 128ULL * 1024ULL * 1024ULL);
+    SIZE_T low = MsmPurgeIdle(Size, Size);
+    if (low) {
+        mdl = TgAllocContiguousMdl(Size, KernelVa);
+        if (mdl || low >= target) return mdl;
+        target -= low;
+    }
+    SIZE_T freed = MsmShrinkPurge(target);
+    if (freed < target) freed += MsmShrinkEvict(target - freed, 10000000ULL);
+    return freed ? TgAllocContiguousMdl(Size, KernelVa) : NULL;
+}
+
 /* Lock-free physical allocation + per-process TTBR0 mapping + shrink-on-pressure!
  * Called OUTSIDE g_BoLock; acquires g_BoLock only briefly to insert handle & update counters. */
 static NTSTATUS GemNew(struct drm_msm_gem_new *A, PVOID Owner)
@@ -2635,16 +2663,7 @@ static NTSTATUS GemNew(struct drm_msm_gem_new *A, PVOID Owner)
         if (mdl == NULL &&
             (((A->flags & MSM_BO_SCANOUT) != 0u) ||
              DispNeedsContiguousScanout(alignedSize, scanoutHint, seenHint, isCritical))) {
-            mdl = TgAllocContiguousMdl(alignedSize, &kva);
-            if (mdl == NULL) {
-                SIZE_T target = (alignedSize * 4 > (128ULL * 1024ULL * 1024ULL))
-                                ? (alignedSize * 4) : (128ULL * 1024ULL * 1024ULL);
-                SIZE_T freed = MsmShrinkPurge(target);
-                if (freed < target) freed += MsmShrinkEvict(target - freed, 10000000ULL);
-                if (freed > 0) {
-                    mdl = TgAllocContiguousMdl(alignedSize, &kva);
-                }
-            }
+            mdl = MsmAllocContiguousScanout(alignedSize, &kva);
             if (mdl != NULL) {
                 contig = TRUE;
             } else {
@@ -2657,8 +2676,9 @@ static NTSTATUS GemNew(struct drm_msm_gem_new *A, PVOID Owner)
         }
     }
     if (mdl == NULL) {
-        /* Iris writes these pages through a non-coherent SMMU. Match the
-         * GPU PTE and CPU cache type even on the allocation retry. */
+        /* In identity mode a scattered primary is a CPU blit source. Keep
+         * those reads cached. Only external Iris DMA requires WC here,
+         * including on the physical allocation retry. */
         MEMORY_CACHING_TYPE cacheType = externalWc ? MmWriteCombined : MmCached;
         scatteredWc = externalWc;
         mdl = TgAllocPhysicalMdl(alignedSize, cacheType);

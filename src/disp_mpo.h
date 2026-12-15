@@ -336,7 +336,7 @@ typedef struct _A740_MPO_HW_IO {
 
 typedef struct _A740_MPO_COMMIT_RESULT {
     uint32_t flush_written;  /* Value written to CTL0_FLUSH (0 if no-op) */
-    uint32_t fast_iflip;     /* 1 if address-only Independent Flip fast-path was used */
+    uint32_t fast_iflip;     /* 1 for an independent SSPP update with unchanged mixer routing */
     uint32_t full_reconfig;  /* 1 if full CTL/LM/SSPP atomic reconfig was performed */
     uint32_t layer_flushed_mask; /* Bit (1<<layer_index) for layers whose regs changed */
 } A740_MPO_COMMIT_RESULT;
@@ -373,6 +373,7 @@ void a740_mpo_build_single_plane_plan(
     uint32_t pitch_bytes,
     uint32_t iova_base,
     uint32_t right_uses_src_xy,
+    uint32_t layer_index,
     A740_MPO_FRAME_PLAN *out_plan
 );
 

@@ -153,6 +153,54 @@ static A740_MPO_PLANE_IN make_rgb_plane(
     return p;
 }
 
+/* Uke fullscreen game buffer alternating with a fixed BGRA CPU buffer. */
+static void test_cpu_stage_iflip(void)
+{
+    A740_MPO_PLANE_IN game = make_rgb_plane(0, A740_MPO_FMT_A8B8G8R8, 0, 0, 0, 3200, 2136, 0xecfb4000U);
+    A740_MPO_FRAME_PLAN direct, stage;
+    MOCK_MDP mdp;
+    A740_MPO_HW_IO io = { &mdp, mock_rd32, mock_wr32, NULL };
+    A740_MPO_COMMIT_RESULT res;
+    uint32_t vig = DPU9_MPO_FLUSH_VIG0 | DPU9_MPO_FLUSH_VIG1;
+    CHECK(a740_mpo_plan_frame(&game, 1, 3200, 2136, 1, 0, 0, 1, &direct, NULL));
+    a740_mpo_build_single_plane_plan(3200, 2136, A740_MPO_FMT_X8R8G8B8, 12800, 0x90000000U, 1, 0, &stage);
+    for (unsigned i = 0; i < 2; ++i) {
+        const A740_MPO_FRAME_PLAN *next = i ? &direct : &stage;
+        const A740_MPO_FRAME_PLAN *prev = i ? &stage : &direct;
+        memset(&mdp, 0, sizeof(mdp));
+        CHECK(a740_mpo_compute_write_flush_mask(next, prev) == vig);
+        a740_mpo_commit_plan(&io, next, prev, 0, 0, &res);
+        CHECK(res.fast_iflip && !res.full_reconfig && res.flush_written == vig);
+        CHECK(mdp.write_cnt == 5 && res.layer_flushed_mask == 1);
+        for (unsigned j = 0; j < 2; ++j) {
+            uint32_t off = next->pipes[j].sspp_off;
+            CHECK(mock_rd32(&mdp, off + DPU9_MPO_SSPP_SRC_UNPACK) ==
+                  (i ? DPU9_MPO_UNPACK_RGBA : DPU9_MPO_UNPACK_BGRA));
+            CHECK(mock_rd32(&mdp, off + DPU9_MPO_SSPP_SRC0_ADDR) == next->pipes[j].src0_addr);
+        }
+        CHECK(mdp.writes[4].off == DPU9_MPO_CTL0_OFF + DPU9_MPO_CTL_FLUSH);
+    }
+    a740_mpo_build_single_plane_plan(3200, 2136, A740_MPO_FMT_X8R8G8B8, 13056, 0x90000000U, 1, 0, &stage);
+    memset(&mdp, 0, sizeof(mdp));
+    a740_mpo_commit_plan(&io, &stage, &direct, 0, 0, &res);
+    CHECK(res.fast_iflip && res.flush_written == vig && mdp.write_cnt == 7);
+    for (unsigned j = 0; j < 2; ++j) {
+        CHECK(mock_rd32(&mdp, stage.pipes[j].sspp_off + DPU9_MPO_SSPP_SRC_YSTRIDE0) == 13056);
+    }
+    /* D0 replay and actual geometry changes must still program hardware. */
+    stage.needs_reprogram = 1;
+    CHECK(a740_mpo_compute_write_flush_mask(&direct, &stage) & DPU9_MPO_FLUSH_CTL);
+    a740_mpo_build_single_plane_plan(3200, 2136, A740_MPO_FMT_X8R8G8B8, 12800, 0x90000000U, 0, 0, &stage);
+    memset(&mdp, 0, sizeof(mdp));
+    a740_mpo_commit_plan(&io, &stage, &direct, 0, 0, &res);
+    CHECK(mock_count(&mdp, DPU9_MPO_SSPP_VIG1_OFF + DPU9_MPO_SSPP_SRC_XY, 4) == 1);
+    CHECK(mock_rd32(&mdp, DPU9_MPO_SSPP_VIG1_OFF + DPU9_MPO_SSPP_SRC0_ADDR) == 0x90001900U);
+    a740_mpo_build_single_plane_plan(3200, 2136, A740_MPO_FMT_X8R8G8B8, 12800, 0x90000000U, 1, 1, &stage);
+    CHECK(stage.layer_visible_mask == 2 && stage.layer_flush_mask[1] == vig && !stage.layer_flush_mask[0]);
+    CHECK(stage.pipes[0].layer_index == 1 && stage.pipes[1].layer_index == 1);
+    CHECK(a740_mpo_compute_write_flush_mask(&direct, &stage) & DPU9_MPO_FLUSH_CTL);
+}
+
 /* ============================================================================
  * 1. Single-plane full-screen 3048x2032 Dual-LM (matches ABL boot config)
  * ========================================================================== */
@@ -442,7 +490,7 @@ static void test_safety_rejections(void)
     /* Single-plane revert builder sanity */
     {
         A740_MPO_FRAME_PLAN rev;
-        a740_mpo_build_single_plane_plan(3048U, 2032U, A740_MPO_FMT_X8R8G8B8, 12192U, 0xB8000000U, 1U, &rev);
+        a740_mpo_build_single_plane_plan(3048U, 2032U, A740_MPO_FMT_X8R8G8B8, 12192U, 0xB8000000U, 1U, 0U, &rev);
         CHECK(rev.valid == 1U && rev.stage_count == 1U && rev.pipe_count == 2U);
         CHECK(rev.pipes[0].src0_addr == 0xB8000000U && rev.pipes[1].src0_addr == 0xB8000000U);
         CHECK(rev.pipes[1].src_x == 1524U && rev.pipes[1].out_x == 1524U);
@@ -1015,6 +1063,7 @@ int main(void)
     test_scaled_desktop();
     test_stretch_fill_and_sharp_de();
     test_single_plane_fullscreen();
+    test_cpu_stage_iflip();
 #ifdef ADRENO_TARGET_UKE
     CHECK(a740_mpo_primary_size(1669ULL * 4096, 1600, 1068));
     CHECK(a740_mpo_primary_size(6400ULL * 1088, 1600, 1068));

@@ -894,13 +894,14 @@ void a740_mpo_build_single_plane_plan(
     uint32_t pitch_bytes,
     uint32_t iova_base,
     uint32_t right_uses_src_xy,
+    uint32_t layer_index,
     A740_MPO_FRAME_PLAN *out_plan
 )
 {
     uint32_t half_w;
     A740_MPO_HW_PIPE *hl, *hr;
 
-    if (!out_plan || panel_w < 2U || panel_h < 2U) {
+    if (!out_plan || panel_w < 2U || panel_h < 2U || layer_index >= DPU9_MPO_MAX_PLANES) {
         return;
     }
     mpo_zero_mem(out_plan, sizeof(*out_plan));
@@ -912,7 +913,7 @@ void a740_mpo_build_single_plane_plan(
     out_plan->stage_count          = 1U;
     out_plan->ctl_layer[0]         = DPU9_MPO_CTL_BORDER_OUT;
     out_plan->lm_color3_mask       = (1U << 1); /* DPU_STAGE_0 */
-    out_plan->layer_visible_mask   = 1U;
+    out_plan->layer_visible_mask   = 1U << layer_index;
     for (uint32_t s = 0U; s < DPU9_MPO_MAX_PLANES; s++) {
         out_plan->stage_blend_op[s]    = DPU9_MPO_BLEND_OP_OPAQUE;
         out_plan->stage_const_alpha[s] = DPU9_MPO_BLEND_ALPHA_OPAQUE;
@@ -920,7 +921,7 @@ void a740_mpo_build_single_plane_plan(
 
     hl = &out_plan->pipes[out_plan->pipe_count++];
     mpo_fill_hw_pipe(
-        hl, A740_PIPE_VIG0, 0U, 0U,
+        hl, A740_PIPE_VIG0, 0U, (uint8_t)layer_index,
         format, 0U, (uint8_t)A740_CSC_NONE,
         0U, 0U, half_w, panel_h,
         0U, 0U, half_w, panel_h,
@@ -929,11 +930,11 @@ void a740_mpo_build_single_plane_plan(
     mpo_ctl_stage_pipe(out_plan->ctl_layer, A740_PIPE_VIG0, 0U);
     out_plan->fetch_pipe_active |= hl->fetch_bit;
     out_plan->sspp_flush_mask   |= hl->flush_bit;
-    out_plan->layer_flush_mask[0] |= hl->flush_bit;
+    out_plan->layer_flush_mask[layer_index] |= hl->flush_bit;
 
     hr = &out_plan->pipes[out_plan->pipe_count++];
     mpo_fill_hw_pipe(
-        hr, A740_PIPE_VIG1, 0U, 0U,
+        hr, A740_PIPE_VIG1, 0U, (uint8_t)layer_index,
         format, 0U, (uint8_t)A740_CSC_NONE,
         right_uses_src_xy ? half_w : 0U, 0U, panel_w - half_w, panel_h,
         half_w, 0U, panel_w - half_w, panel_h,
@@ -942,7 +943,7 @@ void a740_mpo_build_single_plane_plan(
     mpo_ctl_stage_pipe(out_plan->ctl_layer, A740_PIPE_VIG1, 0U);
     out_plan->fetch_pipe_active |= hr->fetch_bit;
     out_plan->sspp_flush_mask   |= hr->flush_bit;
-    out_plan->layer_flush_mask[0] |= hr->flush_bit;
+    out_plan->layer_flush_mask[layer_index] |= hr->flush_bit;
 }
 
 /* ============================================================================
@@ -1162,12 +1163,13 @@ static int mpo_pipe_geometry_equal(const A740_MPO_HW_PIPE *pa, const A740_MPO_HW
             pa->src_w == pb->src_w && pa->src_h == pb->src_h &&
             pa->out_x == pb->out_x && pa->out_y == pb->out_y &&
             pa->out_w == pb->out_w && pa->out_h == pb->out_h &&
-            pa->src_format == pb->src_format && pa->src_unpack == pb->src_unpack) ? 1 : 0;
+            pa->src_format == pb->src_format) ? 1 : 0;
 }
 
-static int mpo_pipe_addr_equal(const A740_MPO_HW_PIPE *pa, const A740_MPO_HW_PIPE *pb)
+static int mpo_pipe_buffer_equal(const A740_MPO_HW_PIPE *pa, const A740_MPO_HW_PIPE *pb)
 {
-    return (pa->src0_addr == pb->src0_addr &&
+    return (pa->src_unpack == pb->src_unpack &&
+            pa->src0_addr == pb->src0_addr &&
             pa->src1_addr == pb->src1_addr &&
             pa->ystride0  == pb->ystride0) ? 1 : 0;
 }
@@ -1185,7 +1187,7 @@ uint32_t a740_mpo_compute_write_flush_mask(
         for (uint32_t p = 0U; p < plan->pipe_count; p++) {
             const A740_MPO_HW_PIPE *np = &plan->pipes[p];
             const A740_MPO_HW_PIPE *op = &prev_plan->pipes[p];
-            if (!mpo_pipe_geometry_equal(np, op) || !mpo_pipe_addr_equal(np, op)) {
+            if (!mpo_pipe_geometry_equal(np, op) || !mpo_pipe_buffer_equal(np, op)) {
                 fm |= np->flush_bit;
             }
         }
@@ -1226,12 +1228,21 @@ void a740_mpo_commit_plan(
                 mpo_program_sspp_full(io, np);
                 flush_mask |= np->flush_bit;
                 res.layer_flushed_mask |= (1U << np->layer_index);
-            } else if (!mpo_pipe_addr_equal(np, op)) {
+            } else if (!mpo_pipe_buffer_equal(np, op)) {
+                /* An opaque RGBA primary and BGRA staging buffer share
+                 * SRC_FORMAT, geometry, scaling and mixer configuration. */
+                if (np->src_unpack != op->src_unpack) {
+                    mpo_wr32(io, np->sspp_off + DPU9_MPO_SSPP_SRC_UNPACK, np->src_unpack);
+                }
                 mpo_wr32(io, np->sspp_off + DPU9_MPO_SSPP_SRC0_ADDR, np->src0_addr);
                 if (np->is_yuv) {
                     mpo_wr32(io, np->sspp_off + DPU9_MPO_SSPP_SRC1_ADDR, np->src1_addr);
                 }
-                mpo_wr32(io, np->sspp_off + DPU9_MPO_SSPP_SRC_YSTRIDE0, np->ystride0);
+                /* Keep the address/stride pair on ordinary flips. A channel
+                 * order switch can reuse the existing pitch when it matches. */
+                if (np->src_unpack == op->src_unpack || np->ystride0 != op->ystride0) {
+                    mpo_wr32(io, np->sspp_off + DPU9_MPO_SSPP_SRC_YSTRIDE0, np->ystride0);
+                }
                 flush_mask |= np->flush_bit;
                 res.layer_flushed_mask |= (1U << np->layer_index);
             }
