@@ -262,6 +262,17 @@ static void test_present_target_primary_guard(void) {
 }
 
 static void test_bo_scan_wait_predicate(void) {
+    /* V1: a staged replacement can span two hardware boundaries and
+     * 25 ms of producer + CPU work. No extension for an idle queue. */
+    for (uint32_t hz = 30; hz <= 120; hz *= 2) {
+        uint32_t frame = (10000000u + hz - 1u) / hz;
+        assert(a740_panel_latch_budget(hz) >= frame + 40000u);
+        assert(a740_scanout_wait_budget(25, hz, 1) == 250000u + 2u * frame);
+        assert(a740_scanout_wait_budget(25, hz, 0) == 250000u);
+    }
+    assert(a740_scanout_wait_budget(UINT32_MAX, 0, 1) < 1000000u);
+    assert(a740_scanout_wait_budget(0, 144, 0) == 250000u);
+
     /* 1. BO not scanning or pending -> no wait */
     assert(a740_disp_bo_scan_wait_needed(0, 0, 0, 0, 0) == 0);
     assert(a740_disp_bo_scan_wait_needed(0, 0, 1, 1, 1) == 0);
