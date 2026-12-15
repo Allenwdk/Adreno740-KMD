@@ -71,6 +71,40 @@ ULONG DispGetPanelStretchFill(VOID)
 
 #ifdef ADRENO_TARGET_UKE
 static BOOLEAN g_WideQseedEnabled;
+typedef struct {
+    BOOLEAN AdapterOff, TargetOff, PathOff, DpOff, DpPathOff, DpRouted, SystemDown, ConsoleOff;
+} UKE_DISPLAY_REQUEST;
+static struct {
+    volatile UCHAR *Dsi[2];
+    ULONG Timing[2], Video[2];
+    BOOLEAN SleepEnabled, CollapseEnabled;
+    KMUTEX PowerLock;
+    UKE_DISPLAY_REQUEST Request;
+    volatile LONG MmioUsers, MmioBlocked;
+    BOOLEAN VideoStopped, OffIssued, SleepIssued, Asleep;
+    volatile LONG Off;
+    ULONG SleepCount, WakeCount, CollapseCount;
+    NTSTATUS LastError;
+} g_Panel;
+
+static NTSTATUS UkeApplyPowerLocked(UKE_DISPLAY_REQUEST Request);
+static NTSTATUS UkeTransitionLocked(UKE_DISPLAY_REQUEST Request);
+static VOID UkeDisplayStats(NTSTATUS Status);
+static BOOLEAN DispReadPowerFlag(HANDLE Key, PCWSTR Name, BOOLEAN Default)
+{
+    UNICODE_STRING value;
+    ULONG bytes, buf[8];
+    RtlInitUnicodeString(&value, Name);
+    if (NT_SUCCESS(ZwQueryValueKey(Key, &value, KeyValuePartialInformation, buf, sizeof(buf), &bytes))) {
+        const KEY_VALUE_PARTIAL_INFORMATION *v = (const KEY_VALUE_PARTIAL_INFORMATION *)buf;
+        ULONG flag;
+        if (v->Type == REG_DWORD && v->DataLength == sizeof(flag)) {
+            RtlCopyMemory(&flag, v->Data, sizeof(flag));
+            if (flag <= 1u) return flag != 0;
+        }
+    }
+    return Default;
+}
 #endif
 
 static VOID DispLoadPanelSettings(VOID)
@@ -86,6 +120,8 @@ static VOID DispLoadPanelSettings(VOID)
     InitializeObjectAttributes(&oa, &keyPath, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, NULL, NULL);
     if (!NT_SUCCESS(ZwOpenKey(&hKey, KEY_READ, &oa)) || hKey == NULL) return;
 #ifdef ADRENO_TARGET_UKE
+    g_Panel.SleepEnabled = DispReadPowerFlag(hKey, L"DispPanelSleep", TRUE);
+    g_Panel.CollapseEnabled = DispReadPowerFlag(hKey, L"DispCollapseMdss", FALSE);
     RtlInitUnicodeString(&valName, L"WideQseedEnabled");
     if (NT_SUCCESS(ZwQueryValueKey(hKey, &valName, KeyValuePartialInformation, buf, sizeof(buf), &retLen))) {
         KEY_VALUE_PARTIAL_INFORMATION *kv = (KEY_VALUE_PARTIAL_INFORMATION *)buf;
@@ -189,7 +225,7 @@ static BOOLEAN                  g_MdssSmmuAttempted = FALSE;
 static BOOLEAN                  g_MdssSmmuActive = FALSE;
 static volatile LONG            g_MdssSmmuStage1 = 0;
 static BOOLEAN                  g_MdssNeedResumeSmmu = FALSE;
-static BOOLEAN                  g_DpNeedResumeResync = FALSE;
+static volatile BOOLEAN         g_DpNeedResumeResync = FALSE;
 static KMUTEX                   g_MdssIovaLock;
 static BOOLEAN                  g_MdssIovaLockInit = FALSE;
 static ULONGLONG               *g_MdssL1Va = NULL;
@@ -534,7 +570,9 @@ static ULONG                    g_Tgt0LastScaledSrcW = 0u;
 static ULONG                    g_Tgt0LastScaledSrcH = 0u;
 
 static VOID DispExitLowPower(VOID);
+#ifndef ADRENO_TARGET_UKE
 static VOID DispEnterLowPower(VOID);
+#endif
 
 /* Mainline Linux ktz8866.c BACKLIGHT_SCALE_LINEAR mapping (100..2047):
  * Xiaomi Pad 6S Pro ABL already configures dual KTZ8866A/B in hardware exponential mode
@@ -557,7 +595,7 @@ static const USHORT g_PctToDbv[101] = {
 };
 #endif
 
-static __inline ULONG MmioR32(volatile UCHAR *Base, ULONG Off)
+static __inline ULONG DispReadReg(volatile UCHAR *Base, ULONG Off)
 {
     ULONG v;
     __dmb(_ARM64_BARRIER_SY);
@@ -566,11 +604,40 @@ static __inline ULONG MmioR32(volatile UCHAR *Base, ULONG Off)
     return v;
 }
 
-static __inline VOID MmioW32(volatile UCHAR *Base, ULONG Off, ULONG Val)
+static __inline VOID DispWriteReg(volatile UCHAR *Base, ULONG Off, ULONG Val)
 {
     __dmb(_ARM64_BARRIER_SY);
     *(volatile ULONG *)(Base + Off) = Val;
     __dmb(_ARM64_BARRIER_SY);
+}
+
+/* Scanline reads and software VBlank callbacks can run outside g_ScanLock
+ * at elevated IRQL. Close admission before draining these short accesses.
+ * The normal (retained MDSS) path needs no interlocked operations. */
+static __inline ULONG MmioR32(volatile UCHAR *Base, ULONG Off)
+{
+#ifdef ADRENO_TARGET_UKE
+    if (g_Panel.CollapseEnabled && Base == g_MdpVa) {
+        InterlockedIncrement(&g_Panel.MmioUsers);
+        ULONG v = g_Panel.MmioBlocked ? MAXULONG : DispReadReg(Base, Off);
+        InterlockedDecrement(&g_Panel.MmioUsers);
+        return v;
+    }
+#endif
+    return DispReadReg(Base, Off);
+}
+
+static __inline VOID MmioW32(volatile UCHAR *Base, ULONG Off, ULONG Val)
+{
+#ifdef ADRENO_TARGET_UKE
+    if (g_Panel.CollapseEnabled && Base == g_MdpVa) {
+        InterlockedIncrement(&g_Panel.MmioUsers);
+        if (!g_Panel.MmioBlocked) DispWriteReg(Base, Off, Val);
+        InterlockedDecrement(&g_Panel.MmioUsers);
+        return;
+    }
+#endif
+    DispWriteReg(Base, Off, Val);
 }
 
 static BOOLEAN IsG116GateOpen(volatile UCHAR *Cc, BOOLEAN RequireEsc0)
@@ -1019,6 +1086,9 @@ static VOID DispPanelUpdateLatchesLocked(BOOLEAN VBlank);
 static VOID DispRevertToSplashFbEx(BOOLEAN WaitLatch, A740_ALLOCATION *ExpectedAlloc)
 {
     ULONG waitMask = 0u;
+#ifdef ADRENO_TARGET_UKE
+    if (g_Panel.VideoStopped) return;
+#endif
     if (g_MdpVa != NULL && g_DispCcVa != NULL && IsG116GateOpen(g_DispCcVa, FALSE)) {
         ULONG fbPa = (ULONG)g_PostInfo.PhysicAddress.QuadPart;
         KIRQL flipIrql;
@@ -1351,6 +1421,12 @@ static VOID DispWaitNextFrameActive(ULONG PrevFrame)
 static VOID DispQuiescePipesForSmmuSwap(A740_SMMU_QUIESCE_STATE *Qs)
 {
     RtlZeroMemory(Qs, sizeof(*Qs));
+#ifdef ADRENO_TARGET_UKE
+    if (g_Panel.VideoStopped) {
+        Qs->Quiesced = TRUE;
+        return;
+    }
+#endif
     if (!g_MpoTopologyVerified || g_MdpVa == NULL || g_ActiveCtlOff == 0u || !g_IntfTimingValid ||
         g_DispCcVa == NULL || !IsG116GateOpenQuiet(g_DispCcVa)) {
         Qs->SwapLine = DispWaitVBlankWindow();
@@ -1736,8 +1812,16 @@ static BOOLEAN UkeBacklightQueryPct(PUCHAR OutPct)
     if (OutPct == NULL || KeGetCurrentIrql() != PASSIVE_LEVEL || g_UkeSystemPowerDown) {
         return FALSE;
     }
+    /* An intentional sleep level of zero must never replace the user's
+     * brightness setting during an overlapping GetBrightness call. */
+    KeWaitForSingleObject(&g_BacklightLock, Executive, KernelMode, FALSE, NULL);
+    if (g_Panel.Off || g_DisplayBlank || g_UkeSystemPowerDown) {
+        KeReleaseMutex(&g_BacklightLock, FALSE);
+        return FALSE;
+    }
     NTSTATUS st = A740BoundedIoctl(A740_IOCTL_BACKLIGHT, &kUkeBacklightName, FILE_READ_DATA,
                                   IOCTL_VIDEO_QUERY_DISPLAY_BRIGHTNESS, NULL, 0, &db, sizeof(db), &bytes);
+    KeReleaseMutex(&g_BacklightLock, FALSE);
     if (!NT_SUCCESS(st) || bytes != sizeof(db)) {
         return FALSE;
     }
@@ -1756,11 +1840,17 @@ static BOOLEAN UkeBacklightSetPct(UCHAR Pct)
     if (Pct > 100u) {
         Pct = 100u;
     }
+    KeWaitForSingleObject(&g_BacklightLock, Executive, KernelMode, FALSE, NULL);
+    if (g_UkeSystemPowerDown || (Pct && (g_Panel.Off || g_DisplayBlank))) {
+        KeReleaseMutex(&g_BacklightLock, FALSE);
+        return FALSE;
+    }
     db.ucDisplayPolicy = DISPLAYPOLICY_BOTH;
     db.ucACBrightness = Pct;
     db.ucDCBrightness = Pct;
     NTSTATUS st = A740BoundedIoctl(A740_IOCTL_BACKLIGHT, &kUkeBacklightName, FILE_READ_DATA | FILE_WRITE_DATA,
                                   IOCTL_VIDEO_SET_DISPLAY_BRIGHTNESS, &db, sizeof(db), NULL, 0, NULL);
+    KeReleaseMutex(&g_BacklightLock, FALSE);
     if (st != STATUS_IO_TIMEOUT && (!NT_SUCCESS(st) || InterlockedIncrement(&s_SetLog) <= 64)) {
         LogPrint("disp: uke backlight set pct=%u -> 0x%08x\n", (ULONG)Pct, st);
     }
@@ -2881,7 +2971,7 @@ static VOID DispWaveUnlock(KIRQL OldIrql)
 
 static BOOLEAN DispWaveMmioReady(VOID)
 {
-    return g_MdpVa != NULL && g_DispCcVa != NULL && IsG116GateOpenQuiet(g_DispCcVa);
+    return !g_Panel.MmioBlocked && g_MdpVa != NULL && g_DispCcVa != NULL && IsG116GateOpenQuiet(g_DispCcVa);
 }
 
 static VOID DispWaveReleaseIrqLocked(ULONG Mask, BOOLEAN MmioReady)
@@ -3442,6 +3532,17 @@ NTSTATUS DispStart(PDXGKRNL_INTERFACE Dxgk, BOOLEAN DpuLine)
         g_DispCcVa = (volatile UCHAR *)MmMapIoSpaceEx(ccPa, DISP_CC_SIZE, PAGE_READWRITE | PAGE_NOCACHE);
 #ifdef ADRENO_TARGET_UKE
         {
+            RtlZeroMemory(&g_Panel, sizeof(g_Panel));
+            KeInitializeMutex(&g_Panel.PowerLock, 0);
+            g_Panel.SleepEnabled = TRUE;
+            g_DpNeedResumeResync = FALSE;
+            g_MdssNeedResumeSmmu = FALSE;
+            InterlockedExchange(&g_DisplayBlank, 0);
+            for (ULONG i = 0; i < 2; ++i) {
+                PHYSICAL_ADDRESS pa;
+                pa.QuadPart = i ? PA_DSI1_BASE : PA_DSI0_BASE;
+                g_Panel.Dsi[i] = MmMapIoSpaceEx(pa, 0x2000u, PAGE_READWRITE | PAGE_NOCACHE);
+            }
             PHYSICAL_ADDRESS vbifPa;
             vbifPa.QuadPart = (LONGLONG)DPU10_PA_VBIF_RT;
             g_VbifRtVa = (volatile UCHAR *)MmMapIoSpaceEx(vbifPa, DPU10_SZ_VBIF_RT, PAGE_READWRITE | PAGE_NOCACHE);
@@ -3646,13 +3747,7 @@ NTSTATUS DispStart(PDXGKRNL_INTERFACE Dxgk, BOOLEAN DpuLine)
             (void)ExDeleteTimer(g_DpVsyncTimer, TRUE, TRUE, NULL);
             g_DpVsyncTimer = NULL;
         }
-        if (g_ShadowVa != NULL) {
-            ExFreePoolWithTag(g_ShadowVa, A740_POOL_TAG);
-            g_ShadowVa = NULL;
-        }
-        MmUnmapIoSpace(g_FbVa, g_FbBytes);
-        g_FbVa = NULL;
-        g_FbBytes = 0;
+        (void)DispReleaseMappings();
         return STATUS_INSUFFICIENT_RESOURCES;
     }
     KeInitializeDpc(&g_ScanDpc, ScanDpc, NULL);
@@ -3762,6 +3857,7 @@ NTSTATUS DispStart(PDXGKRNL_INTERFACE Dxgk, BOOLEAN DpuLine)
 #endif
     DispLoadPanelSettings();
 #ifdef ADRENO_TARGET_UKE
+    UkeDisplayStats(STATUS_SUCCESS);
     LogPrint("disp: wide QSEED4 enabled=%u stage1=%u topology=%u stretch=%u\n",
              (ULONG)g_WideQseedEnabled, (ULONG)DispMdssSmmuStage1Active(),
              (ULONG)g_MpoTopologyVerified, DispGetPanelStretchFill());
@@ -3809,6 +3905,17 @@ VOID DispStop(VOID)
         (void)PoUnregisterPowerSettingCallback(g_DispPowerCbReg);
         g_DispPowerCbReg = NULL;
     }
+#ifdef ADRENO_TARGET_UKE
+    if (g_Panel.Off && !g_Panel.Request.SystemDown) {
+        UKE_DISPLAY_REQUEST handoff = {0};
+        handoff.DpOff = TRUE;
+        KeWaitForSingleObject(&g_Panel.PowerLock, Executive, KernelMode, FALSE, NULL);
+        InterlockedExchange(&g_Tgt0Visible, 1);
+        NTSTATUS status = UkeApplyPowerLocked(handoff);
+        KeReleaseMutex(&g_Panel.PowerLock, FALSE);
+        if (!NT_SUCCESS(status)) LogPrint("disp: GOP handoff failed %08x\n", status);
+    }
+#endif
     if (g_PanelStateReqReg != NULL) {
         ExUnregisterCallback(g_PanelStateReqReg);
         g_PanelStateReqReg = NULL;
@@ -3972,6 +4079,12 @@ static BOOLEAN DispReleaseMappings(VOID)
         g_MdpVa = NULL;
     }
 #ifdef ADRENO_TARGET_UKE
+    for (ULONG i = 0; i < 2; ++i) {
+        if (g_Panel.Dsi[i]) {
+            MmUnmapIoSpace((PVOID)g_Panel.Dsi[i], 0x2000u);
+            g_Panel.Dsi[i] = NULL;
+        }
+    }
     if (g_VbifRtVa != NULL) {
         MmUnmapIoSpace((PVOID)g_VbifRtVa, DPU10_SZ_VBIF_RT);
         g_VbifRtVa = NULL;
@@ -4274,6 +4387,8 @@ static VOID DispVsyncRecomputeLocked(BOOLEAN RearmIfRunning)
     BOOLEAN t1En = (BOOLEAN)(t1Src >= 0 && t1Src < 2 &&
                              InterlockedCompareExchange(&g_VsyncEnabledSrc[t1Src], 0, 0) != 0);
 #ifdef ADRENO_TARGET_UKE
+    t0En = t0En && !g_Panel.Off && !g_DispLowPower;
+    t1En = t1En && !g_DpNeedResumeResync && !g_DispLowPower;
     if (g_WaveVblank) {
         ULONG requested = 0;
         if (!g_DispLowPower && !g_WaveStopping) {
@@ -6390,6 +6505,9 @@ static BOOLEAN DispDpPipelineEnable(const A740_DP_TIMING *Timing)
         return FALSE;
     }
 
+#ifdef ADRENO_TARGET_UKE
+    if (g_DpNeedResumeResync || g_Panel.MmioBlocked) return FALSE;
+#endif
     /* Ensure GPU/VSync are awake (e.g. if Target 0 entered D3 before Target 1 came up) */
     DispExitLowPower();
 
@@ -6404,6 +6522,12 @@ static BOOLEAN DispDpPipelineEnable(const A740_DP_TIMING *Timing)
     }
 
     KeWaitForSingleObject(&g_ScanLock, Executive, KernelMode, FALSE, NULL);
+#ifdef ADRENO_TARGET_UKE
+    if (g_DpNeedResumeResync || g_Panel.MmioBlocked) {
+        KeReleaseMutex(&g_ScanLock, FALSE);
+        return FALSE;
+    }
+#endif
     if (!g_MdssSmmuActive) {
         if (!g_MdssSmmuAttempted) {
             g_MdssSmmuAttempted = TRUE;
@@ -6414,41 +6538,39 @@ static BOOLEAN DispDpPipelineEnable(const A740_DP_TIMING *Timing)
         KeReleaseMutex(&g_ScanLock, FALSE);
         return FALSE;
     }
-    KeReleaseMutex(&g_ScanLock, FALSE);
 
 #ifdef ADRENO_TARGET_UKE
+    /* Keep INTF activation and the active flag in one scanout transaction.
+     * A concurrent power-down must never see a running but unpublished INTF. */
     st = DpPrepareVideoStream(Timing);
     if (!NT_SUCCESS(st)) {
+        KeReleaseMutex(&g_ScanLock, FALSE);
         LogPrint("disp: DP PrepareVideoStream failed 0x%08x\n", st);
         return FALSE;
     }
 
-    KeWaitForSingleObject(&g_ScanLock, Executive, KernelMode, FALSE, NULL);
     DispDpMakeMdpIo(&io);
     int dpuRc = a740_dpu9_dp_setup_pipeline(&io, Timing, (uint32_t)g_DpStagingPa, g_DpStagingPitch);
     if (dpuRc != 0) {
-        KeReleaseMutex(&g_ScanLock, FALSE);
         LogPrint("disp: DPU10 INTF_0 setup_pipeline failed rc=%d\n", dpuRc);
         DpStopVideoStream();
+        KeReleaseMutex(&g_ScanLock, FALSE);
         return FALSE;
     }
     g_DpCommitTiming = *Timing;
     g_DpLastDirectPa = g_DpStagingPa;
     DispDpResetCloneSwapState();
-    KeReleaseMutex(&g_ScanLock, FALSE);
 
     st = DpCommitSendVideo();
     if (!NT_SUCCESS(st)) {
-        KeWaitForSingleObject(&g_ScanLock, Executive, KernelMode, FALSE, NULL);
         DispDpMakeMdpIo(&io);
         a740_dpu9_dp_disable(&io);
-        KeReleaseMutex(&g_ScanLock, FALSE);
         DpStopVideoStream();
+        KeReleaseMutex(&g_ScanLock, FALSE);
         LogPrint("disp: DP CommitSendVideo failed 0x%08x\n", st);
         return FALSE;
     }
 
-    InterlockedExchange(&g_DpActive, 1);
     g_DpCurUnpack = DPU9_UNPACK_BGRX;
     g_DpZeroCopyCount = 0u;
     g_DpLastScaledSrcW = 0u;
@@ -6460,6 +6582,7 @@ static BOOLEAN DispDpPipelineEnable(const A740_DP_TIMING *Timing)
     InterlockedExchange64(&g_DpMpoPendingPresentId, 0);
     InterlockedExchange64(&g_DpMpoCommittedPresentId, 0);
     InterlockedExchange(&g_DpVisible, 1);
+    InterlockedExchange(&g_DpActive, 1);
     {
         ULONG fcnt = MmioR32(g_MdpVa, DPU9_INTF0_OFFSET + DPU9_INTF_FRAME_COUNT);
         ULONG ctlFlush = MmioR32(g_MdpVa, DPU9_CTL2_OFFSET + DPU9_CTL_FLUSH);
@@ -6472,8 +6595,10 @@ static BOOLEAN DispDpPipelineEnable(const A740_DP_TIMING *Timing)
         DispVsyncRecomputeLocked(TRUE);
         KeReleaseSpinLock(&g_VsyncLock, vsIrql);
     }
+    KeReleaseMutex(&g_ScanLock, FALSE);
     return TRUE;
 #else
+    KeReleaseMutex(&g_ScanLock, FALSE);
     st = DpStartVideoStream(Timing);
     if (!NT_SUCCESS(st)) {
         LogPrint("disp: DP StartVideoStream failed 0x%08x\n", st);
@@ -6985,15 +7110,10 @@ static VOID DispEnterLowPowerEx(BOOLEAN NotifyFState)
         return;
     }
 #ifdef ADRENO_TARGET_UKE
+    /* Shared GMU OPP comes from all three engine votes, independent of
+     * panel visibility. A DP-only or background workload may still run. */
     if (g_WaveVblank) {
         DispWaveRefresh();
-        if (NotifyFState) {
-            if (!HwIsAdapterInD3()) {
-                EngNotifyFState(2u);
-            }
-        } else {
-            EngCancelPendingFState();
-        }
         return;
     }
 #endif
@@ -7014,6 +7134,9 @@ static VOID DispEnterLowPowerEx(BOOLEAN NotifyFState)
         (VOID)ExCancelTimer(g_DpVsyncTimer, NULL);
     }
     KeReleaseSpinLock(&g_VsyncLock, irql);
+#ifdef ADRENO_TARGET_UKE
+    UNREFERENCED_PARAMETER(NotifyFState);
+#else
     if (NotifyFState) {
         if (!HwIsAdapterInD3()) {
             EngNotifyFState(2u);
@@ -7021,12 +7144,15 @@ static VOID DispEnterLowPowerEx(BOOLEAN NotifyFState)
     } else {
         EngCancelPendingFState();
     }
+#endif
 }
 
+#ifndef ADRENO_TARGET_UKE
 static VOID DispEnterLowPower(VOID)
 {
     DispEnterLowPowerEx(TRUE);
 }
+#endif
 
 BOOLEAN DispIsLowPower(VOID)
 {
@@ -7040,15 +7166,16 @@ static VOID DispExitLowPower(VOID)
         return;
     }
     MsmNotifyShrinkWake();
+#ifndef ADRENO_TARGET_UKE
     EngNotifyFState(0u);
-#ifdef ADRENO_TARGET_UKE
+#else
     if (g_WaveVblank) {
         DispWaveRefresh();
         return;
     }
 #endif
     /* No global ExSetTimerResolution(5000, TRUE) needed: EX_TIMER_HIGH_RESOLUTION handles VSync pacing directly. */
-    LogPrint("disp: S0ix resume: GPU->F0\n");
+    LogPrint("disp: resuming VBlank delivery\n");
     mask = InterlockedExchange(&g_VsyncSuspended, 0);
     if (mask != 0) {
         KIRQL irql;
@@ -7068,15 +7195,24 @@ static NTSTATUS DispConsoleDisplayCb(LPCGUID SettingGuid, PVOID Value, ULONG Val
         return STATUS_SUCCESS;
     }
     ULONG st = *(const ULONG *)Value;
+#ifdef ADRENO_TARGET_UKE
+    if (st > 2 || KeGetCurrentIrql() != PASSIVE_LEVEL) return STATUS_INVALID_PARAMETER;
+    KeWaitForSingleObject(&g_Panel.PowerLock, Executive, KernelMode, FALSE, NULL);
+    UKE_DISPLAY_REQUEST next = g_Panel.Request;
+    next.ConsoleOff = st == 0;
+    NTSTATUS status = UkeTransitionLocked(next);
+    KeReleaseMutex(&g_Panel.PowerLock, FALSE);
+    DispPublishPanelState(FALSE);
+    return status;
+#else
     if (st == 0u) {
         DispInvalidateQseed();
-        LogPrint("disp: ConsoleDisplay OFF -> entering low power\n");
         DispEnterLowPower();
     } else {
-        LogPrint("disp: ConsoleDisplay ON(%u) -> exiting low power\n", st);
         DispExitLowPower();
     }
     return STATUS_SUCCESS;
+#endif
 }
 
 static VOID DispSuspendMdssSmmuLocked(VOID)
@@ -7140,16 +7276,429 @@ C_ASSERT((int)PowerActionShutdown == A740_POWER_SHUTDOWN);
 C_ASSERT((int)PowerActionShutdownReset == A740_POWER_SHUTDOWN_RESET);
 C_ASSERT((int)PowerActionShutdownOff == A740_POWER_SHUTDOWN_OFF);
 
+#ifdef ADRENO_TARGET_UKE
+/* Power transitions run at PASSIVE_LEVEL. Keep the scanout mutex across
+ * commands, never the VBlank or direct-flip spin locks. The panel stays
+ * biased in DCS sleep. A vendor 4F deep-standby would need a GPIO reset. */
+static const ULONG kPanelIntf[] = { DPU_INTF1_OFFSET, DPU_INTF2_OFFSET };
+
+static VOID UkePanelDelay(ULONG Ms)
+{
+    LARGE_INTEGER delay;
+    delay.QuadPart = -(LONGLONG)Ms * 10000LL;
+    KeDelayExecutionThread(KernelMode, FALSE, &delay);
+}
+
+static BOOLEAN UkeWaitBits(volatile UCHAR *Base, ULONG Offset, ULONG Mask, ULONG Wanted)
+{
+    ULONGLONG until = KeQueryInterruptTime() + 300000ULL;
+    do {
+        ULONG value = MmioR32(Base, Offset);
+        if (value == MAXULONG) return FALSE;
+        if ((value & Mask) == Wanted) return TRUE;
+        UkePanelDelay(1);
+    } while (KeQueryInterruptTime() < until);
+    return FALSE;
+}
+
+#define UKE_DSI_IRQ_MASK 0x02220202u
+#include "uke_mdss.h"
+
+static VOID UkeDsiFifoReset(volatile UCHAR *Dsi)
+{
+    MmioW32(Dsi, DSI6G_TPG_CTRL, 0);
+    MmioW32(Dsi, DSI6G_TPG_DMA_FIFO_RESET, 1);
+    KeStallExecutionProcessor(2);
+    MmioW32(Dsi, DSI6G_TPG_DMA_FIFO_RESET, 0);
+}
+
+/* DSI 6G embedded command FIFO, VC0. O82 uses short writes for OFF/IN
+ * and single-byte long writes for OUT/ON. The FIFO consumes pairs of
+ * words even when DMA_CMD_LENGTH is just four bytes. */
+static NTSTATUS UkeDsiBroadcast(UCHAR Command, BOOLEAN LongWrite, ULONG DelayMs)
+{
+    static const ULONG regs[] = {
+        DSI6G_TRIG_CTRL, DSI6G_DMA_SCHEDULE_CTRL, DSI6G_DMA_SCHEDULE_CTRL2,
+        DSI6G_CMD_DMA_CTRL, DSI6G_DMA_CMD_LENGTH, DSI6G_TPG_CTRL
+    };
+    ULONG saved[2][RTL_NUMBER_OF(regs)], irq[2];
+    for (ULONG i = 0; i < 2; ++i) {
+        volatile UCHAR *dsi = g_Panel.Dsi[i];
+        if (!UkeWaitBits(dsi, DSI6G_STATUS, 3u, 0u)) return STATUS_DEVICE_BUSY;
+        for (ULONG r = 0; r < RTL_NUMBER_OF(regs); ++r)
+            saved[i][r] = MmioR32(dsi, regs[r]);
+        /* Interrupt status is W1C. Only retain the enable bits. */
+        irq[i] = MmioR32(dsi, DSI6G_INT_CTRL) & UKE_DSI_IRQ_MASK;
+    }
+    for (LONG i = 1; i >= 0; --i) {
+        volatile UCHAR *dsi = g_Panel.Dsi[i];
+        UkeDsiFifoReset(dsi);
+        MmioW32(dsi, DSI6G_TRIG_CTRL, (saved[i][0] & ~7u) | 4u);
+        MmioW32(dsi, DSI6G_DMA_SCHEDULE_CTRL, 0);
+        MmioW32(dsi, DSI6G_DMA_SCHEDULE_CTRL2, 0);
+        MmioW32(dsi, DSI6G_INT_CTRL, (irq[i] & ~2u) | 1u);
+        MmioW32(dsi, DSI6G_TPG_CTRL, (3u << 16) | 6u);
+        MmioW32(dsi, DSI6G_TPG_CMD_DMA_INIT_VAL, LongWrite ? 0xc0390001u : 0x80050000u | Command);
+        MmioW32(dsi, DSI6G_TPG_CMD_DMA_INIT_VAL, LongWrite ? 0xffffff00u | Command : 0u);
+        ULONG dma = (saved[i][3] & ~0xf5000000u) | (1u << 31) | (1u << 28) | (1u << 26);
+        if (i == 0) dma |= 1u << 30;
+        MmioW32(dsi, DSI6G_CMD_DMA_CTRL, dma);
+        MmioW32(dsi, DSI6G_DMA_CMD_LENGTH, LongWrite ? 8u : 4u);
+    }
+    __dsb(_ARM64_BARRIER_SY);
+    MmioW32(g_Panel.Dsi[1], DSI6G_CMD_DMA_SW_TRIGGER, 1);
+    MmioW32(g_Panel.Dsi[0], DSI6G_CMD_DMA_SW_TRIGGER, 1);
+    NTSTATUS status = STATUS_SUCCESS;
+    for (ULONG i = 0; i < 2; ++i) {
+        volatile UCHAR *dsi = g_Panel.Dsi[i];
+        if (!UkeWaitBits(dsi, DSI6G_INT_CTRL, 1u, 1u) ||
+            !UkeWaitBits(dsi, DSI6G_STATUS, 2u, 0u)) {
+            LogPrint("disp: DSI%u DCS %02x timeout int=%x status=%x\n", i, Command,
+                     MmioR32(dsi, DSI6G_INT_CTRL), MmioR32(dsi, DSI6G_STATUS));
+            status = STATUS_IO_TIMEOUT;
+        }
+    }
+    for (ULONG i = 0; i < 2; ++i) {
+        volatile UCHAR *dsi = g_Panel.Dsi[i];
+        UkeDsiFifoReset(dsi);
+        for (ULONG r = 0; r < RTL_NUMBER_OF(regs); ++r)
+            MmioW32(dsi, regs[r], saved[i][r]);
+        MmioW32(dsi, DSI6G_INT_CTRL, irq[i] | 1u);
+    }
+    /* One half may have accepted a timed-out command. Respect its delay
+     * before any compensating command. */
+    if (DelayMs) UkePanelDelay(DelayMs);
+    return status;
+}
+
+static NTSTATUS UkePanelStartVideo(VOID)
+{
+    for (LONG i = 1; i >= 0; --i)
+        MmioW32(g_Panel.Dsi[i], DSI6G_CTRL, g_Panel.Video[i]);
+    ULONG ctl = g_ActiveCtlOff;
+    ULONG frame = MmioR32(g_MdpVa, DPU_INTF1_OFFSET + DPU_INTF_FRAME_COUNT_REG);
+    ULONG interfaces = MmioR32(g_MdpVa, ctl + DPU_CTL_INTF_ACTIVE) & 6u;
+    ULONG extra = 0;
+    ULONG dsc = MmioR32(g_MdpVa, ctl + UKE_DSC_ACTIVE) & 3u;
+    ULONG merge = MmioR32(g_MdpVa, ctl + DPU9_CTL_MERGE_3D_ACTIVE) & 1u;
+    if (dsc) {
+        MmioW32(g_MdpVa, ctl + UKE_DSC_FLUSH, dsc);
+        extra |= 1u << 22;
+    }
+    if (merge) {
+        MmioW32(g_MdpVa, ctl + DPU9_CTL_MERGE_3D_FLUSH, merge);
+        extra |= 1u << 23;
+    }
+    MmioW32(g_MdpVa, ctl + DPU_CTL_INTF_FLUSH, interfaces);
+    MmioW32(g_MdpVa, ctl + DPU_CTL_FLUSH, g_ActiveFlushMask | DPU9_MPO_FLUSH_CTL |
+            DPU9_MPO_FLUSH_LM0 | DPU9_MPO_FLUSH_LM1 | extra | (1u << 31));
+    __dsb(_ARM64_BARRIER_SY);
+    for (LONG i = 1; i >= 0; --i)
+        MmioW32(g_MdpVa, kPanelIntf[i] + DPU_INTF_TIMING_EN, g_Panel.Timing[i]);
+    ULONGLONG until = KeQueryInterruptTime() + 500000ULL;
+    do {
+        ULONG now = MmioR32(g_MdpVa, DPU_INTF1_OFFSET + DPU_INTF_FRAME_COUNT_REG);
+        if (now != MAXULONG && now != frame && DispWaitPanelFlushPassive(g_ActiveFlushMask)) {
+            for (ULONG i = 0; i < 2; ++i)
+                if (MmioR32(g_MdpVa, kPanelIntf[i] + DPU_INTF_TIMING_EN) != g_Panel.Timing[i] ||
+                    MmioR32(g_Panel.Dsi[i], DSI6G_CTRL) != g_Panel.Video[i]) return STATUS_DEVICE_NOT_READY;
+            return STATUS_SUCCESS;
+        }
+        UkePanelDelay(1);
+    } while (KeQueryInterruptTime() < until);
+    return STATUS_IO_TIMEOUT;
+}
+
+static NTSTATUS UkeStopTimingLocked(VOID)
+{
+    for (ULONG i = 0; i < 2; ++i)
+        MmioW32(g_MdpVa, kPanelIntf[i] + DPU_INTF_TIMING_EN, 0);
+    __dsb(_ARM64_BARRIER_SY);
+    g_Panel.VideoStopped = TRUE;
+    /* TIMING_EN can read back zero before the active transaction drains.
+     * Allow the final frame, then require stable frame counters. */
+    ULONG periodMs = (1000u + g_HwPanelHz - 1u) / g_HwPanelHz + 1u;
+    UkePanelDelay(periodMs);
+    ULONG frames[2];
+    for (ULONG i = 0; i < 2; ++i)
+        frames[i] = MmioR32(g_MdpVa, kPanelIntf[i] + DPU_INTF_FRAME_COUNT_REG);
+    UkePanelDelay(periodMs);
+    for (ULONG i = 0; i < 2; ++i) {
+        if (frames[i] == MAXULONG ||
+            MmioR32(g_MdpVa, kPanelIntf[i] + DPU_INTF_FRAME_COUNT_REG) != frames[i] ||
+            (MmioR32(g_MdpVa, kPanelIntf[i] + DPU_INTF_TIMING_EN) & 1u))
+            return STATUS_IO_TIMEOUT;
+    }
+    for (LONG i = 1; i >= 0; --i)
+        MmioW32(g_Panel.Dsi[i], DSI6G_CTRL, (g_Panel.Video[i] & ~2u) | 4u);
+    __dsb(_ARM64_BARRIER_SY);
+    for (ULONG i = 0; i < 2; ++i)
+        if (!UkeWaitBits(g_Panel.Dsi[i], DSI6G_STATUS, 0x0fu, 0u)) return STATUS_IO_TIMEOUT;
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS UkeDcsSleepLocked(VOID)
+{
+    g_Panel.OffIssued = TRUE;
+    NTSTATUS status = UkeDsiBroadcast(0x28, FALSE, 20);
+    if (!NT_SUCCESS(status)) return status;
+    g_Panel.SleepIssued = TRUE;
+    return UkeDsiBroadcast(0x10, FALSE, 100);
+}
+
+static NTSTATUS UkePanelWakeLocked(VOID)
+{
+    if (!g_Panel.VideoStopped) return STATUS_SUCCESS;
+    if (!IsG116GateOpen(g_DispCcVa, TRUE)) return STATUS_DEVICE_NOT_READY;
+    NTSTATUS status = STATUS_SUCCESS;
+    if (g_Panel.SleepIssued) {
+        status = UkeDsiBroadcast(0x11, TRUE, 120);
+        if (!NT_SUCCESS(status)) {
+            /* One DDIC may already be awake. Put both halves back in
+             * sleep before a possible MDSS collapse or another D0. */
+            if (g_Panel.Asleep && !NT_SUCCESS(UkeDcsSleepLocked())) g_Panel.Asleep = FALSE;
+            return status;
+        }
+        g_Panel.SleepIssued = FALSE;
+    }
+    if (g_Panel.OffIssued) {
+        status = UkeDsiBroadcast(0x29, TRUE, 0);
+        if (NT_SUCCESS(status)) g_Panel.OffIssued = FALSE;
+    }
+    if (NT_SUCCESS(status)) {
+        status = UkePanelStartVideo();
+        if (NT_SUCCESS(status)) {
+            g_Panel.VideoStopped = FALSE;
+            if (g_Panel.Asleep) ++g_Panel.WakeCount;
+            g_Panel.Asleep = FALSE;
+            return status;
+        }
+        /* Timing was armed even if the first frame did not latch. Do not
+         * let rollback gate a running INTF or issue a command in video mode. */
+        if (!NT_SUCCESS(UkeStopTimingLocked())) {
+            g_Panel.Asleep = FALSE;
+            return status;
+        }
+    }
+    if (g_Panel.Asleep && !NT_SUCCESS(UkeDcsSleepLocked())) g_Panel.Asleep = FALSE;
+    return status;
+}
+
+static NTSTATUS UkePanelSleepLocked(VOID)
+{
+    if (g_Panel.Asleep || !g_Panel.SleepEnabled) return STATUS_SUCCESS;
+    if (g_Panel.VideoStopped) return STATUS_DEVICE_NOT_READY;
+    if (!g_Panel.Dsi[0] || !g_Panel.Dsi[1] || !g_MdpVa || !g_DispCcVa || !g_HwPanelHz ||
+        !g_IntfTimingValid || !IsG116GateOpen(g_DispCcVa, TRUE) ||
+        (MmioR32(g_DispCcVa, 0x803cu) & 0x80000001u) != 1u) return STATUS_DEVICE_NOT_READY;
+    for (ULONG i = 0; i < 2; ++i) {
+        g_Panel.Timing[i] = MmioR32(g_MdpVa, kPanelIntf[i] + DPU_INTF_TIMING_EN);
+        g_Panel.Video[i] = MmioR32(g_Panel.Dsi[i], DSI6G_CTRL);
+        if (g_Panel.Timing[i] == MAXULONG || g_Panel.Video[i] == MAXULONG ||
+            (g_Panel.Video[i] & 3u) != 3u) return STATUS_DEVICE_CONFIGURATION_ERROR;
+    }
+    if (!(g_Panel.Timing[0] & 1u) || !DispWaitPanelFlushPassive(g_ActiveFlushMask))
+        return STATUS_IO_TIMEOUT;
+    if (DispWaitVBlankWindow() == MAXULONG) return STATUS_IO_TIMEOUT;
+    NTSTATUS status = UkeStopTimingLocked();
+    if (NT_SUCCESS(status)) status = UkeDcsSleepLocked();
+    if (NT_SUCCESS(status)) {
+        ++g_Panel.SleepCount;
+        g_Panel.Asleep = TRUE;
+    }
+    return status;
+}
+
+static VOID UkeDisplayStats(NTSTATUS Status)
+{
+    if (!NT_SUCCESS(Status)) g_Panel.LastError = Status;
+    const A740_POWER_VALUE stats[] = {
+        { L"DispSleepCount", g_Panel.SleepCount },
+        { L"DispWakeCount", g_Panel.WakeCount },
+        { L"DispMdssCollapseCount", g_Panel.CollapseCount },
+        { L"DispLastError", (ULONG)g_Panel.LastError }
+    };
+    TgWritePowerStats(stats, RTL_NUMBER_OF(stats));
+    LogPrint("disp: sleep=%u wake=%u mdss=%u status=%08x\n",
+             g_Panel.SleepCount, g_Panel.WakeCount, g_Panel.CollapseCount, Status);
+}
+
+static NTSTATUS UkePanelPower(BOOLEAN Off)
+{
+    if (Off && g_Panel.Off) {
+        if (g_Panel.Asleep || !g_Panel.SleepEnabled) return STATUS_SUCCESS;
+        if (g_Panel.VideoStopped) return STATUS_DEVICE_NOT_READY;
+    }
+    if (!Off && !g_Panel.Off && !g_Panel.VideoStopped) return STATUS_SUCCESS;
+    if (Off) {
+        InterlockedExchange(&g_Panel.Off, 1);
+        InterlockedExchange(&g_DisplayBlank, 1);
+        DispWavePanelPower(TRUE);
+        InterlockedExchange(&g_UkeTargetPct, 0);
+        /* Do this before setting the S4 I/O exclusion flag. */
+        if (UkeBacklightSetPct(0)) InterlockedExchange(&g_UkeAppliedPct, 0);
+        else g_Panel.LastError = STATUS_DEVICE_NOT_READY;
+        DispInvalidateQseed();
+        InterlockedExchange(&g_FreezeInFb, 0);
+    }
+    KeWaitForSingleObject(&g_ScanLock, Executive, KernelMode, FALSE, NULL);
+    NTSTATUS status;
+    if (Off) {
+        /* Redirect to a stable identity-mapped buffer before userspace can
+         * free its last primary. Keep the logical flip for replay on D0.
+         * Allocation destruction clears it under this same mutex. */
+        RtlZeroMemory(g_FbVa, g_FbBytes);
+        KeMemoryBarrier();
+        DispRevertToSplashFb();
+        status = UkePanelSleepLocked();
+        if (!NT_SUCCESS(status)) {
+            NTSTATUS restore = UkePanelWakeLocked();
+            if (!NT_SUCCESS(restore)) LogPrint("disp: sleep rollback failed %08x\n", restore);
+            else Off = FALSE;
+        }
+    } else {
+        status = UkePanelWakeLocked();
+    }
+    g_ShadowDirty = TRUE;
+    KeReleaseMutex(&g_ScanLock, FALSE);
+    if (!Off && !g_Panel.VideoStopped) {
+        InterlockedExchange(&g_Panel.Off, 0);
+        InterlockedExchange(&g_DisplayBlank, !g_Tgt0Visible);
+        DispExitLowPower();
+        DispWavePanelPower(FALSE);
+        if (!g_Tgt0Visible) return status;
+        DispKickScanout();
+        LONG pct = InterlockedCompareExchange(&g_BrightnessPct, 0, 0);
+        InterlockedExchange(&g_UkeTargetPct, pct);
+        if (UkeBacklightSetPct((UCHAR)pct)) InterlockedExchange(&g_UkeAppliedPct, pct);
+        else {
+            g_Panel.LastError = STATUS_DEVICE_NOT_READY;
+            if (g_BrightThread) KeSetEvent(&g_BrightKick, IO_NO_INCREMENT, FALSE);
+        }
+    }
+    return status;
+}
+
+static NTSTATUS UkeDpPower(BOOLEAN Off)
+{
+    if (Off && !g_DpNeedResumeResync) {
+        g_DpNeedResumeResync = TRUE;
+        if (!DispDpQuiescePipelineBeforeClockGate()) {
+            g_DpNeedResumeResync = FALSE;
+            return STATUS_DEVICE_BUSY;
+        }
+        DpStopVideoStream();
+        return DpSuspendForPowerDown();
+    } else if (!Off && g_DpNeedResumeResync) {
+        g_DpNeedResumeResync = FALSE;
+        DpResumeFromPowerDown();
+    }
+    return STATUS_SUCCESS;
+}
+
+/* PowerLock serializes VidPn and child/adapter requests. Only suspend
+ * the shared island after the last consumer has released its pipeline. */
+static NTSTATUS UkeApplyPowerLocked(UKE_DISPLAY_REQUEST Request)
+{
+    BOOLEAN panelOff = Request.ConsoleOff || Request.AdapterOff || Request.TargetOff || Request.PathOff;
+    BOOLEAN dpOff = Request.ConsoleOff || Request.AdapterOff || Request.DpOff || Request.DpPathOff ||
+                    (panelOff && !Request.DpRouted);
+    BOOLEAN collapse = panelOff && dpOff && g_Panel.SleepEnabled && g_Panel.CollapseEnabled;
+    NTSTATUS status;
+    if (!Request.SystemDown) InterlockedExchange(&g_UkeSystemPowerDown, 0);
+    if (!collapse && g_Panel.MmioBlocked) {
+        KeWaitForSingleObject(&g_ScanLock, Executive, KernelMode, FALSE, NULL);
+        status = UkeRestoreMdssLocked();
+        KeReleaseMutex(&g_ScanLock, FALSE);
+        if (!NT_SUCCESS(status)) return status;
+    }
+    if (!Request.AdapterOff && !g_Panel.MmioBlocked && g_MdssNeedResumeSmmu) {
+        DispResumeMdssSmmu();
+        if (!g_MdssSmmuActive) {
+            g_MdssNeedResumeSmmu = TRUE;
+            return STATUS_DEVICE_NOT_READY;
+        }
+    }
+    status = UkePanelPower(panelOff);
+    if (!NT_SUCCESS(status)) return status;
+    if (!dpOff && !Request.DpRouted && g_DpActive) {
+        if (!DispDpQuiescePipelineBeforeClockGate()) return STATUS_DEVICE_BUSY;
+        DpStopVideoStream();
+        status = DpIdleUnroutedLink();
+        if (!NT_SUCCESS(status)) return status;
+    }
+    if (!dpOff && !g_DpNeedResumeResync && Request.DpRouted &&
+        !g_Panel.Request.DpRouted && DpIsConnected()) DpRequestAltModeResync();
+    status = UkeDpPower(dpOff);
+    if (!NT_SUCCESS(status)) return status;
+    if (Request.SystemDown) {
+        InterlockedExchange(&g_UkeSystemPowerDown, 1);
+        if (!g_MdssNeedResumeSmmu) {
+            KeWaitForSingleObject(&g_ScanLock, Executive, KernelMode, FALSE, NULL);
+            DispDpFreeStaging();
+            DispSuspendMdssSmmuLocked();
+            KeReleaseMutex(&g_ScanLock, FALSE);
+            MsmClearAllMdssIovas();
+        }
+    }
+    if (panelOff && !g_DpActive) DispEnterLowPowerEx(FALSE);
+    else DispExitLowPower();
+    KIRQL irql;
+    KeAcquireSpinLock(&g_VsyncLock, &irql);
+    DispVsyncRecomputeLocked(FALSE);
+    KeReleaseSpinLock(&g_VsyncLock, irql);
+    if (collapse) {
+        KeWaitForSingleObject(&g_ScanLock, Executive, KernelMode, FALSE, NULL);
+        status = UkeCollapseMdssLocked();
+        KeReleaseMutex(&g_ScanLock, FALSE);
+    }
+    return status;
+}
+
+static NTSTATUS UkeTransitionLocked(UKE_DISPLAY_REQUEST Request)
+{
+    UKE_DISPLAY_REQUEST old = g_Panel.Request;
+    ULONG sleeps = g_Panel.SleepCount, wakes = g_Panel.WakeCount, gates = g_Panel.CollapseCount;
+    NTSTATUS previousError = g_Panel.LastError;
+    NTSTATUS status = UkeApplyPowerLocked(Request);
+    if (NT_SUCCESS(status)) {
+        g_Panel.Request = Request;
+    } else {
+        NTSTATUS rollback = UkeApplyPowerLocked(old);
+        LogPrint("disp: power transition failed %08x rollback=%08x\n", status, rollback);
+    }
+    if (!NT_SUCCESS(status) || previousError != g_Panel.LastError ||
+        sleeps != g_Panel.SleepCount || wakes != g_Panel.WakeCount || gates != g_Panel.CollapseCount)
+        UkeDisplayStats(status);
+    return status;
+}
+
+static NTSTATUS UkeDisplayPower(ULONG Uid, DEVICE_POWER_STATE Ps, POWER_ACTION Action)
+{
+    if (!g_DispStarted) return STATUS_SUCCESS;
+    if (Uid != DISPLAY_ADAPTER_HW_ID && Uid > 1u) return STATUS_INVALID_PARAMETER;
+    BOOLEAN off = Ps != PowerDeviceD0;
+    KeWaitForSingleObject(&g_Panel.PowerLock, Executive, KernelMode, FALSE, NULL);
+    UKE_DISPLAY_REQUEST next = g_Panel.Request;
+    if (Uid == DISPLAY_ADAPTER_HW_ID) {
+        next.AdapterOff = off;
+        next.SystemDown = off && A740PowerIsSystemDown((unsigned)Action);
+    } else if (Uid == 0) next.TargetOff = off;
+    else next.DpOff = off;
+    NTSTATUS status = UkeTransitionLocked(next);
+    KeReleaseMutex(&g_Panel.PowerLock, FALSE);
+    DispPublishPanelState(FALSE);
+    return status;
+}
+#endif
+
 NTSTATUS DispSetPowerState(ULONG Uid, DEVICE_POWER_STATE Ps, POWER_ACTION Action)
 {
-    BOOLEAN systemDown = A740PowerIsSystemDown((unsigned)Action) != 0;
 #ifdef ADRENO_TARGET_UKE
-    if (Ps != PowerDeviceD0 && systemDown) {
-        InterlockedExchange(&g_UkeSystemPowerDown, 1);
-    } else if (Ps == PowerDeviceD0 && (Uid == 0u || Uid == DISPLAY_ADAPTER_HW_ID)) {
-        InterlockedExchange(&g_UkeSystemPowerDown, 0);
-    }
-#endif
+    if (KeGetCurrentIrql() != PASSIVE_LEVEL) return STATUS_INVALID_DEVICE_STATE;
+    return UkeDisplayPower(Uid, Ps, Action);
+#else
+    BOOLEAN systemDown = A740PowerIsSystemDown((unsigned)Action) != 0;
     LogPrint("disp: SetPowerState uid=0x%x ps=%u action=%u (tgt0Src=%ld tgt1Src=%ld dpAct=%ld)\n",
              Uid, (ULONG)Ps, (ULONG)Action,
              InterlockedCompareExchange(&g_Tgt0SrcId, 0, 0),
@@ -7160,42 +7709,6 @@ NTSTATUS DispSetPowerState(ULONG Uid, DEVICE_POWER_STATE Ps, POWER_ACTION Action
             InterlockedExchange(&g_DisplayBlank, 1);
             DispInvalidateQseed();
             InterlockedExchange(&g_FreezeInFb, 0);
-#ifdef ADRENO_TARGET_UKE
-            DispWavePanelPower(TRUE);
-            systemDown = systemDown || g_UkeSystemPowerDown != 0;
-            if (!systemDown) {
-                InterlockedExchange(&g_UkeTargetPct, 0);
-            }
-            if (KeGetCurrentIrql() == PASSIVE_LEVEL) {
-                if (!systemDown) {
-                    if (UkeBacklightSetPct(0u)) {
-                        InterlockedExchange(&g_UkeAppliedPct, 0);
-                    }
-                }
-                if (g_ScanLockInit && g_FbVa != NULL && g_FbBytes > 0u) {
-                    KeWaitForSingleObject(&g_ScanLock, Executive, KernelMode, FALSE, NULL);
-                    g_FlipAlloc = NULL;
-                    InterlockedExchange(&g_MpoActive, 0);
-                    InterlockedIncrement(&g_MpoLayerSeq);
-                    KeMemoryBarrier();
-                    for (ULONG l = 0u; l < DPU9_MPO_MAX_PLANES; l++) {
-                        g_MpoLayers[l].Enabled = FALSE;
-                        g_MpoLayers[l].Touched = FALSE;
-                        g_MpoLayers[l].Alloc = NULL;
-                    }
-                    KeMemoryBarrier();
-                    InterlockedIncrement(&g_MpoLayerSeq);
-                    InterlockedExchange(&g_MpoLastCommittedSeq, 0);
-                    RtlZeroMemory(g_FbVa, g_FbBytes);
-                    KeMemoryBarrier();
-                    DispRevertToSplashFb();
-                    g_ShadowDirty = TRUE;
-                    KeReleaseMutex(&g_ScanLock, FALSE);
-                }
-            } else if (!systemDown && g_BrightThread != NULL) {
-                KeSetEvent(&g_BrightKick, IO_NO_INCREMENT, FALSE);
-            }
-#else
             InterlockedExchange(&g_TargetDbv, 0);
             if (KeGetCurrentIrql() == PASSIVE_LEVEL) {
                 if (!systemDown) {
@@ -7212,7 +7725,6 @@ NTSTATUS DispSetPowerState(ULONG Uid, DEVICE_POWER_STATE Ps, POWER_ACTION Action
             } else if (!systemDown && g_BrightThread != NULL) {
                 KeSetEvent(&g_BrightKick, IO_NO_INCREMENT, FALSE);
             }
-#endif
             if (Uid == DISPLAY_ADAPTER_HW_ID) {
                 if (KeGetCurrentIrql() == PASSIVE_LEVEL) {
                     if (g_ScanLockInit && InterlockedCompareExchange(&g_DpActive, 0, 0) != 0 &&
@@ -7254,19 +7766,6 @@ NTSTATUS DispSetPowerState(ULONG Uid, DEVICE_POWER_STATE Ps, POWER_ACTION Action
             }
             DispExitLowPower();
             InterlockedExchange(&g_DisplayBlank, 0);
-#ifdef ADRENO_TARGET_UKE
-            DispWavePanelPower(FALSE);
-            InterlockedExchange(&g_UkeTargetPct, pct);
-            g_ShadowDirty = TRUE;
-            DispKickScanout();
-            if (KeGetCurrentIrql() == PASSIVE_LEVEL) {
-                if (UkeBacklightSetPct((UCHAR)pct)) {
-                    InterlockedExchange(&g_UkeAppliedPct, pct);
-                }
-            } else if (g_BrightThread != NULL) {
-                KeSetEvent(&g_BrightKick, IO_NO_INCREMENT, FALSE);
-            }
-#else
             USHORT dbv = g_PctToDbv[pct];
             InterlockedExchange(&g_TargetDbv, (LONG)dbv);
             g_ShadowDirty = TRUE;
@@ -7277,7 +7776,6 @@ NTSTATUS DispSetPowerState(ULONG Uid, DEVICE_POWER_STATE Ps, POWER_ACTION Action
             } else if (g_BrightThread != NULL) {
                 KeSetEvent(&g_BrightKick, IO_NO_INCREMENT, FALSE);
             }
-#endif
             if (Uid == DISPLAY_ADAPTER_HW_ID && g_DpNeedResumeResync &&
                 KeGetCurrentIrql() == PASSIVE_LEVEL) {
                 g_DpNeedResumeResync = FALSE;
@@ -7308,6 +7806,7 @@ NTSTATUS DispSetPowerState(ULONG Uid, DEVICE_POWER_STATE Ps, POWER_ACTION Action
     }
     DispPublishPanelState(FALSE);
     return STATUS_SUCCESS;
+#endif
 }
 
 UINT DispGetTargetHz(VOID)
@@ -7417,6 +7916,9 @@ NTSTATUS DispSetVisibility(const DXGKARG_SETVIDPNSOURCEVISIBILITY *A)
             DispInvalidateQseed();
             g_ShadowDirty = TRUE;
         } else {
+#ifdef ADRENO_TARGET_UKE
+            if (g_Panel.Off) return STATUS_SUCCESS;
+#endif
             DispExitLowPower();
             LONG wasBlank = InterlockedExchange(&g_DisplayBlank, 0);
             g_ShadowDirty = TRUE;
@@ -8005,6 +8507,36 @@ NTSTATUS DispCommitVidPn(PDXGKRNL_INTERFACE Dxgk, const DXGKARG_COMMITVIDPN *A)
                              &hasTgt0, &tgt0Src, &hz, &tgt0Rot,
                              &hasTgt1, &tgt1Src, &dpTiming,
                              srcW, srcH);
+#ifdef ADRENO_TARGET_UKE
+    if (!g_DispStarted || KeGetCurrentIrql() != PASSIVE_LEVEL) return STATUS_INVALID_DEVICE_STATE;
+    KeWaitForSingleObject(&g_Panel.PowerLock, Executive, KernelMode, FALSE, NULL);
+    UKE_DISPLAY_REQUEST next = g_Panel.Request;
+    BOOLEAN all = A->AffectedVidPnSourceId == D3DDDI_ID_ALL;
+    if (!hasTgt0) next.PathOff = TRUE;
+    else if (all || (LONG)A->AffectedVidPnSourceId == tgt0Src || g_Tgt0SrcId < 0)
+        next.PathOff = A->Flags.PathPoweredOff != 0;
+    next.DpRouted = hasTgt1;
+    if (!hasTgt1) next.DpPathOff = FALSE;
+    else if (all || (LONG)A->AffectedVidPnSourceId == tgt1Src || g_Tgt1SrcId < 0)
+        next.DpPathOff = A->Flags.PathPoweredOff != 0;
+    NTSTATUS power = UkeTransitionLocked(next);
+    if (!NT_SUCCESS(power)) {
+        KeReleaseMutex(&g_Panel.PowerLock, FALSE);
+        return power;
+    }
+    BOOLEAN panelActive = hasTgt0 && !g_Panel.Off;
+    if (panelActive && g_Tgt0Visible) {
+        InterlockedExchange(&g_DisplayBlank, 0);
+        if (g_UkeAppliedPct < 0 && g_BrightThread) {
+            InterlockedExchange(&g_UkeTargetPct, InterlockedCompareExchange(&g_BrightnessPct, 0, 0));
+            KeSetEvent(&g_BrightKick, IO_NO_INCREMENT, FALSE);
+        }
+    }
+    BOOLEAN dpActive = hasTgt1 && !g_DpNeedResumeResync;
+#else
+    BOOLEAN panelActive = hasTgt0;
+    BOOLEAN dpActive = hasTgt1 && !A->Flags.PathPoweredOff;
+#endif
     if (hasTgt0 && a740_rot_is_pinned(tgt0Rot)) {
         LONG prevRot = InterlockedExchange(&g_ActiveRotation, (LONG)tgt0Rot);
         if ((UINT)prevRot != tgt0Rot) {
@@ -8038,7 +8570,7 @@ NTSTATUS DispCommitVidPn(PDXGKRNL_INTERFACE Dxgk, const DXGKARG_COMMITVIDPN *A)
              hasTgt1 ? 1u : 0u, tgt1Src, dpTiming.h_active, dpTiming.v_active, dpTiming.refresh_hz,
              srcW[0], srcH[0], srcW[1], srcH[1]);
 
-    if (hasTgt0 && (hz == 60u || hz == 120u || hz == 144u)) {
+    if (panelActive && (hz == 60u || hz == 120u || hz == 144u)) {
         BOOLEAN hzOk = TRUE;
         if (g_HwPanelHz != hz) {
             /* Snapshot live desktop into g_FbVa ONLY on actual DFPS refresh-rate switches
@@ -8168,50 +8700,7 @@ NTSTATUS DispCommitVidPn(PDXGKRNL_INTERFACE Dxgk, const DXGKARG_COMMITVIDPN *A)
 
     /* Target 0 (Internal Dual-DSI Panel): blank framebuffer & power off KTZ8866 backlight when
      * removed from active topology (e.g. "Second screen only") or powered off; restore when back! */
-#ifdef ADRENO_TARGET_UKE
-    DispWavePanelPower(!hasTgt0 || A->Flags.PathPoweredOff);
-    if (!hasTgt0 || A->Flags.PathPoweredOff) {
-        if (prevTgt0Src >= 0 || InterlockedCompareExchange(&g_UkeAppliedPct, 0, 0) != 0) {
-            InterlockedExchange(&g_DisplayBlank, 1);
-            InterlockedExchange(&g_UkeTargetPct, 0);
-            if (KeGetCurrentIrql() == PASSIVE_LEVEL) {
-                if (g_ScanLockInit && g_FbVa != NULL && g_FbBytes > 0u) {
-                    KeWaitForSingleObject(&g_ScanLock, Executive, KernelMode, FALSE, NULL);
-                    g_FlipAlloc = NULL;
-                    DispRevertToSplashFb();
-                    RtlZeroMemory(g_FbVa, g_FbBytes);
-                    g_ShadowDirty = TRUE;
-                    KeReleaseMutex(&g_ScanLock, FALSE);
-                }
-                if (UkeBacklightSetPct(0u)) {
-                    InterlockedExchange(&g_UkeAppliedPct, 0);
-                }
-                LogPrint("disp: CommitVidPn Target 0 OFF (hasTgt0=%u pwrOff=%u) -> FB blanked & backlight=0\n",
-                         hasTgt0 ? 1u : 0u, A->Flags.PathPoweredOff);
-            } else if (g_BrightThread != NULL) {
-                KeSetEvent(&g_BrightKick, IO_NO_INCREMENT, FALSE);
-            }
-        }
-    } else {
-        InterlockedExchange(&g_DisplayBlank, 0);
-        if (prevTgt0Src < 0 || InterlockedCompareExchange(&g_UkeAppliedPct, 0, 0) <= 0) {
-            LONG pct = InterlockedCompareExchange(&g_BrightnessPct, 0, 0);
-            if (pct < 0) pct = 0;
-            if (pct > 100) pct = 100;
-            InterlockedExchange(&g_UkeTargetPct, pct);
-            g_ShadowDirty = TRUE;
-            if (KeGetCurrentIrql() == PASSIVE_LEVEL) {
-                if (UkeBacklightSetPct((UCHAR)pct)) {
-                    InterlockedExchange(&g_UkeAppliedPct, pct);
-                }
-                LogPrint("disp: CommitVidPn Target 0 ON -> restored backlight pct=%ld\n", pct);
-            } else if (g_BrightThread != NULL) {
-                KeSetEvent(&g_BrightKick, IO_NO_INCREMENT, FALSE);
-            }
-            DispKickScanout();
-        }
-    }
-#else
+#ifndef ADRENO_TARGET_UKE
     if (!hasTgt0 || A->Flags.PathPoweredOff) {
         DispInvalidateQseed();
         if (prevTgt0Src >= 0 || InterlockedCompareExchange(&g_AppliedDbv, 0, 0) != 0) {
@@ -8266,7 +8755,7 @@ NTSTATUS DispCommitVidPn(PDXGKRNL_INTERFACE Dxgk, const DXGKARG_COMMITVIDPN *A)
 #endif
 
     /* Target 1 (External DisplayPort): start/reconfigure or tear down DPU9 INTF_0 + DP video */
-    if (hasTgt1 && !A->Flags.PathPoweredOff) {
+    if (dpActive) {
         if (DpIsConnected()) {
             BOOLEAN needEnable = (InterlockedCompareExchange(&g_DpActive, 0, 0) == 0) ||
                                  (g_DpCommitTiming.h_active != dpTiming.h_active) ||
@@ -8281,12 +8770,15 @@ NTSTATUS DispCommitVidPn(PDXGKRNL_INTERFACE Dxgk, const DXGKARG_COMMITVIDPN *A)
         } else if (dpTiming.h_active > 0u && dpTiming.v_active > 0u && dpTiming.pixel_clk_khz > 0u) {
             g_DpCommitTiming = dpTiming;
         }
-    } else if (!hasTgt1 || A->Flags.PathPoweredOff) {
-        if (InterlockedCompareExchange(&g_DpActive, 0, 0) != 0 &&
-            DispDpQuiescePipelineBeforeClockGate()) {
-            DpStopVideoStream();
-        }
     }
+#ifdef ADRENO_TARGET_UKE
+    KeReleaseMutex(&g_Panel.PowerLock, FALSE);
+#else
+    else if (InterlockedCompareExchange(&g_DpActive, 0, 0) != 0 &&
+             DispDpQuiescePipelineBeforeClockGate()) {
+        DpStopVideoStream();
+    }
+#endif
 
     DispPublishPanelState(FALSE);
     return STATUS_SUCCESS;
