@@ -18,7 +18,7 @@ typedef uint64_t ULONGLONG;
 typedef const char *PCSTR;
 #define STATUS_SUCCESS 0
 #define STATUS_IO_TIMEOUT -1
-#define STATUS_OBJECT_NAME_NOT_FOUND -2
+#define STATUS_OBJECT_NAME_NOT_FOUND ((NTSTATUS)0xc0000034u)
 #define STATUS_DEVICE_NOT_READY -3
 #define STATUS_INVALID_DEVICE_STATE -5
 #define STATUS_INVALID_PARAMETER -6
@@ -31,7 +31,10 @@ typedef const char *PCSTR;
 #define TRUE 1
 #define FALSE 0
 #define RTL_NUMBER_OF(x) (sizeof(x)/sizeof(*(x)))
-static void LogPrint(const char *message, ...){(void)message;}
+static unsigned gfxAbsentLogs;
+static void LogPrint(const char *message, ...){
+    if(strstr(message,"gfx.lvl") && strstr(message,"GMU")) ++gfxAbsentLogs;
+}
 #define NT_ASSERT assert
 #define KeGetCurrentIrql() 0
 #define PASSIVE_LEVEL 0
@@ -43,15 +46,20 @@ static void LogPrint(const char *message, ...){(void)message;}
 #define KeWaitForSingleObject(l,a,b,c,d) do {assert(!*(l));*(l)=1;}while(0)
 #define KeReleaseMutex(l,f) do {assert(*(l));*(l)=0;}while(0)
 static struct {unsigned Gmxc, Votes, Connected;} g_UkeArb;
-static unsigned levels[4], failUp, failDown, alias, drops;
+static unsigned levels[4], failUp, failDown, alias, drops, missing;
 static int UkeArbVoteArcLocked(PCSTR name,ULONG level) {
     const char *names[]={"mx.lvl","cx.lvl","mxc.lvl","gfx.lvl"};
     if(alias && !strcmp(name,"mxc.lvl"))return STATUS_OBJECT_NAME_NOT_FOUND;
+    if(!alias && !strcmp(name,"gmxc.lvl"))return STATUS_OBJECT_NAME_NOT_FOUND;
     if(alias)names[2]="gmxc.lvl";
     unsigned i=0;
     while(i!=4 && strcmp(name,names[i]))++i;
     assert(i<4);
-    if(!level)++drops;
+    if(!level){
+        assert(levels[i] && (g_UkeArb.Votes & (1u<<i)));
+        ++drops;
+    }
+    if(i+1==missing)return STATUS_OBJECT_NAME_NOT_FOUND;
     if(i+1==(level?failUp:failDown))return -20;
     levels[i]=level;
     return 0;
@@ -101,16 +109,38 @@ int main(void) {
     for (alias=0;alias<=1;++alias) {
         g_UkeArb.Gmxc=0;
         for(failUp=1;failUp<=4;++failUp) {
+            drops=0;
             assert(UkeArbRailsLocked(1)==-20);
-            assert(!UkeArbRailsLocked(0) && !g_UkeArb.Votes);
+            assert(g_UkeArb.Votes==(1u<<(failUp-1))-1);
+            assert(!UkeArbRailsLocked(0) && !g_UkeArb.Votes && drops==failUp-1);
         }
         failUp=0;
+        for(missing=1;missing<=3;++missing) {
+            drops=0;
+            g_UkeArb.Gmxc=0;
+            assert(UkeArbRailsLocked(1)==STATUS_OBJECT_NAME_NOT_FOUND);
+            assert(!UkeArbRailsLocked(0) && !g_UkeArb.Votes && drops==missing-1);
+        }
+        /* SM7675 exposes only the three APPS-managed GPU dependencies. */
+        missing=4;
+        for(unsigned cycle=0;cycle<2;++cycle){
+            drops=0;
+            g_UkeArb.Gmxc=0;
+            assert(!UkeArbRailsLocked(1) && g_UkeArb.Votes==7 && g_UkeArb.Gmxc==alias);
+            assert(levels[0]==256&&levels[1]==256&&levels[2]==256&&!levels[3]);
+            assert(!UkeArbRailsLocked(0) && !g_UkeArb.Votes && drops==3);
+            assert(!levels[0]&&!levels[1]&&!levels[2]&&gfxAbsentLogs==1);
+        }
+        missing=0;
         assert(!UkeArbRailsLocked(1) && g_UkeArb.Votes==15);
         assert(levels[0]==256&&levels[1]==256&&levels[2]==256&&levels[3]==192);
         drops=0;failDown=4;
         assert(UkeArbRailsLocked(0)==-20 && drops==4 && g_UkeArb.Votes==8);
         failDown=0;
-        assert(!UkeArbRailsLocked(0) && drops==5 && !g_UkeArb.Votes);
+        missing=4;
+        assert(UkeArbRailsLocked(0)==STATUS_OBJECT_NAME_NOT_FOUND && drops==5 && g_UkeArb.Votes==8);
+        missing=0;
+        assert(!UkeArbRailsLocked(0) && drops==6 && !g_UkeArb.Votes);
     }
     for(int i=1;i<=100;++i) {
         assert(!HwAdapterSuspend(0)&&!HwAdapterSuspend(0)&&stops==i);
@@ -146,7 +176,7 @@ int main(void) {
     stopFail=bootFail=0;
     assert(!TgSetPowerState(NULL,DISPLAY_ADAPTER_HW_ID,PowerDeviceD3,0)&&!g_UkeArb.Connected);
     assert(!TgSetPowerState(NULL,DISPLAY_ADAPTER_HW_ID,PowerDeviceD0,0)&&!panelOff);
-    puts("PASS: ARC unwind, alias, release retry, 100 D3 cycles, timeout, S4, display and GPU rollback");
+    puts("PASS: optional gfx.lvl, required ARC unwind, alias, release retry, 100 D3 cycles, timeout, S4, display and GPU rollback");
 }
 """
 if __name__ == "__main__":

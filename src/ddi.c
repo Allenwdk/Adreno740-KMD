@@ -3371,7 +3371,7 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
         g_IoctlSlots[i].PendingRequest = NULL;
         g_IoctlSlots[i].Stopping = 0;
     }
-    LogPrint("==== Adreno 732 (SM7675 / uke) WDDM 2.7 KMD v2.19.4.9 (PoFx + GPU D3 + dual-DSI sleep) ====\n");
+    LogPrint("==== Adreno 732 (SM7675 / uke) WDDM 2.7 KMD v2.19.4.10 (PoFx + GPU D3 + dual-DSI sleep) ====\n");
     if (RegistryPath != NULL && RegistryPath->Buffer != NULL) {
         UNICODE_STRING subName;
         OBJECT_ATTRIBUTES oaSvc, oaParam;

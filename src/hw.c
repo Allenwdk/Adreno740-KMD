@@ -1191,6 +1191,7 @@ static NTSTATUS UkeArbVoteArcLocked(const char *ArcName, ULONG MinVlvl)
 static NTSTATUS UkeArbRailsLocked(BOOLEAN Enable)
 {
     static const char *const names[] = { "mx.lvl", "cx.lvl", "mxc.lvl", "gfx.lvl" };
+    static BOOLEAN gfxAbsentLogged; /* g_HwLock, survives client reconnects */
     NTSTATUS result = STATUS_SUCCESS;
     for (ULONG n = 0; n < RTL_NUMBER_OF(names); ++n) {
         ULONG i = Enable ? n : (ULONG)RTL_NUMBER_OF(names) - 1u - n;
@@ -1198,9 +1199,21 @@ static NTSTATUS UkeArbRailsLocked(BOOLEAN Enable)
         PCSTR name = i == 2u && g_UkeArb.Gmxc ? "gmxc.lvl" : names[i];
         ULONG level = Enable ? (i == 3u ? 0xc0u : 0x100u) : 0u;
         NTSTATUS st = UkeArbVoteArcLocked(name, level);
-        if (Enable && i == 2u && st == STATUS_OBJECT_NAME_NOT_FOUND) {
-            g_UkeArb.Gmxc = TRUE;
-            st = UkeArbVoteArcLocked("gmxc.lvl", level);
+        if (Enable && st == STATUS_OBJECT_NAME_NOT_FOUND) {
+            if (i == 3u) {
+                /* SM7675 can expose gfx.lvl only to the GMU's RPMh DRV.
+                 * There is no APPS vote to record or release in D3. */
+                if (!gfxAbsentLogged) {
+                    LogPrint("hw: gfx.lvl absent from uke-soc-arb, GMU owns GX voltage\n");
+                    gfxAbsentLogged = TRUE;
+                }
+                continue;
+            }
+            if (i == 2u && !g_UkeArb.Gmxc) {
+                name = "gmxc.lvl";
+                st = UkeArbVoteArcLocked(name, level);
+                if (NT_SUCCESS(st)) g_UkeArb.Gmxc = TRUE;
+            }
         }
         if (!NT_SUCCESS(st)) {
             LogPrint("hw: ARC %s=%x failed %08x\n", name, level, st);
