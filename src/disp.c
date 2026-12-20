@@ -138,6 +138,7 @@ static PKTHREAD                 g_CloneThread = NULL;
 static ULONG                    g_ScaleRowBuf2[4096];
 static volatile LONG            g_ScanPending = 0;
 static KDPC                     g_ScanDpc;
+static KDPC                     g_ScanReleaseDpc;
 static volatile UCHAR          *g_MdpVa = NULL;
 static volatile UCHAR          *g_MdssVa = NULL;
 static volatile UCHAR          *g_DispCcVa = NULL;
@@ -2019,6 +2020,29 @@ static VOID DispScanThread(PVOID Ctx)
     PsTerminateSystemThread(STATUS_SUCCESS);
 }
 
+static KDEFERRED_ROUTINE DispScanReleaseDpc;
+static VOID DispScanReleaseDpc(PKDPC Dpc, PVOID Ctx, PVOID Arg1, PVOID Arg2)
+{
+    UNREFERENCED_PARAMETER(Dpc);
+    UNREFERENCED_PARAMETER(Ctx);
+    UNREFERENCED_PARAMETER(Arg1);
+    UNREFERENCED_PARAMETER(Arg2);
+    KeSetEvent(&g_MpoScanReleaseEvt, IO_NO_INCREMENT, FALSE);
+}
+
+/* Wake both acquire and submit AFTER the snapshot is readable. This is
+ * only a hint to resample CTL_FLUSH, never a release acknowledgement. */
+static VOID DispNotifyScanChange(VOID)
+{
+    MsmNotifyScanout();
+    if (!g_MpoScanReleaseEvtInit || !InterlockedCompareExchange(&g_MpoScanWaiters, 0, 0))
+        return;
+    if (KeGetCurrentIrql() > DISPATCH_LEVEL)
+        KeInsertQueueDpc(&g_ScanReleaseDpc, NULL, NULL);
+    else
+        KeSetEvent(&g_MpoScanReleaseEvt, IO_NO_INCREMENT, FALSE);
+}
+
 static KDEFERRED_ROUTINE ScanDpc;
 static VOID ScanDpc(PKDPC Dpc, PVOID Ctx, PVOID Arg1, PVOID Arg2)
 {
@@ -3022,6 +3046,7 @@ NTSTATUS DispStart(PDXGKRNL_INTERFACE Dxgk)
         return STATUS_INSUFFICIENT_RESOURCES;
     }
     KeInitializeDpc(&g_ScanDpc, ScanDpc, NULL);
+    KeInitializeDpc(&g_ScanReleaseDpc, DispScanReleaseDpc, NULL);
     KeInitializeEvent(&g_MpoScanReleaseEvt, NotificationEvent, FALSE);
     g_MpoScanReleaseEvtInit = TRUE;
     g_MpoScanWaitTimer = ExAllocateTimer(MpoScanWaitTimerCb, NULL, EX_TIMER_HIGH_RESOLUTION);
@@ -3589,8 +3614,11 @@ static BOOLEAN DispWaitScanoutRelease(A740_BO *Bo, ULONG TimeoutMs, BOOLEAN Allo
     LARGE_INTEGER t0 = KeQueryPerformanceCounter(&freq);
     LONGLONG maxTicks = (freq.QuadPart > 0) ? ((freq.QuadPart * (LONGLONG)TimeoutMs) / 1000LL) : 0LL;
     BOOLEAN timedOut = TRUE;
+    ULONG probes = 0;
 
-    for (ULONG iter = 0u; iter < 32u; iter++) {
+    /* Extra notifications must not exhaust the legacy iteration budget.
+     * A write has a single QPC deadline across all retries and wakes. */
+    for (ULONG iter = 0u; iter < 32u || (ForWrite && maxTicks > 0); iter++) {
         hasPend = FALSE;
         skippedDeadlock = FALSE;
         if (!DispIsBoScanningWithFlipInFlight(Bo, ForWrite, AllowNoFlipSkip, &hasPend, &skippedDeadlock)) {
@@ -3599,6 +3627,12 @@ static BOOLEAN DispWaitScanoutRelease(A740_BO *Bo, ULONG TimeoutMs, BOOLEAN Allo
             }
             timedOut = FALSE;
             break;
+        }
+        /* Do not clear a shared notification on every speculative probe. */
+        if (ForWrite && !hasPend && freq.QuadPart > 0 && probes < A740_SCAN_MAX_PROBES) {
+            LONGLONG ticks = KeQueryPerformanceCounter(NULL).QuadPart - t0.QuadPart;
+            if (a740_scan_retry_now(hasPend, probes++, (ticks * 10000000LL) / freq.QuadPart))
+                continue;
         }
         KeClearEvent(&g_MpoScanReleaseEvt);
         if (!DispIsBoScanningWithFlipInFlight(Bo, ForWrite, AllowNoFlipSkip, &hasPend, &skippedDeadlock)) {
@@ -3615,7 +3649,7 @@ static BOOLEAN DispWaitScanoutRelease(A740_BO *Bo, ULONG TimeoutMs, BOOLEAN Allo
         if (rem100ns <= 0LL) {
             break;
         }
-        LONGLONG wake100ns = hasPend ? 80000LL : 15000LL; /* VsyncTimerCb wakes immediately; hi-res cap prevents 15.6ms coarse stall */
+        LONGLONG wake100ns = hasPend ? 80000LL : (ForWrite ? 2500LL : 15000LL);
         if (wake100ns > rem100ns) {
             wake100ns = rem100ns;
         }
@@ -3629,7 +3663,8 @@ static BOOLEAN DispWaitScanoutRelease(A740_BO *Bo, ULONG TimeoutMs, BOOLEAN Allo
         }
         KeReleaseSpinLock(&g_VsyncLock, irql);
         LARGE_INTEGER cap;
-        cap.QuadPart = -((rem100ns > 200000LL) ? 200000LL : rem100ns);
+        /* Another waiter may reprogram the shared high-resolution timer. */
+        cap.QuadPart = ForWrite ? -wake100ns : -((rem100ns > 200000LL) ? 200000LL : rem100ns);
         (void)KeWaitForSingleObject(&g_MpoScanReleaseEvt, Executive, KernelMode, FALSE, &cap);
     }
     InterlockedDecrement(&g_MpoScanWaiters);
@@ -3684,6 +3719,7 @@ VOID DispScanoutUnlock(VOID)
 {
     if (g_ScanLockInit && KeGetCurrentIrql() == PASSIVE_LEVEL) {
         KeReleaseMutex(&g_ScanLock, FALSE);
+        DispNotifyScanChange();
     }
 }
 
@@ -4896,14 +4932,14 @@ static VOID DispRunScanout(BOOLEAN IsDpTarget)
             break;
         }
         KeReleaseMutex(&g_ScanLock, FALSE);
-        MsmNotifyScanout();
+        DispNotifyScanChange();
         if (!a740_disp_flip_wait_aborted(g_DispStarted, IsDpTarget, g_DisplayBlank,
                                          g_DpActive, g_DpVisible))
             (void)HwWaitFenceEx(fence, sliceMs, FALSE);
         /* Completion, timeout and supersession all require a fresh snapshot. */
     }
     KeReleaseMutex(&g_ScanLock, FALSE);
-    MsmNotifyScanout();
+    DispNotifyScanChange();
 }
 
 VOID DispScanoutWork(VOID)
@@ -6355,6 +6391,7 @@ NTSTATUS DispSetSourceAddress(const DXGKARG_SETVIDPNSOURCEADDRESS *A)
             KeInsertQueueDpc(&g_ScanDpc, NULL, NULL);
         }
     }
+    DispNotifyScanChange();
     return STATUS_SUCCESS;
 }
 
@@ -9272,7 +9309,7 @@ static VOID DispYieldMpoSnapshot(VOID)
 {
     InterlockedExchange(&g_ScanPending, 1);
     KeReleaseMutex(&g_ScanLock, FALSE);
-    MsmNotifyScanout();
+    DispNotifyScanChange();
 }
 
 /* Allocation destruction must unstage synchronously before releasing the BO.
@@ -9912,7 +9949,7 @@ NTSTATUS DispSetVidPnSourceAddressWithMultiPlaneOverlay3(DXGKARG_SETVIDPNSOURCEA
         }
     }
     /* Also covers a software-only replacement and DIRQL commits. */
-    MsmNotifyScanout();
+    DispNotifyScanChange();
     return STATUS_SUCCESS;
 }
 

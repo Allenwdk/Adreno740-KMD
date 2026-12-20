@@ -293,8 +293,8 @@ NTSTATUS  HwSubmit(const ULONGLONG *IbIova, const ULONG *IbDwords, ULONG Count, 
 NTSTATUS  HwSubmitPrio(ULONG Prio, const ULONGLONG *IbIova, const ULONG *IbDwords, ULONG Count, PULONG Fence);
 /* Sampled per-call durations in 100 ns units. */
 typedef struct {
-    ULONGLONG Inputs, BoLock, CrossLock, Peer, HwLock, Space, Hw, Scanout;
-    ULONG PeerMask, QueueTag, FifoInputs, InputMiss;
+    ULONGLONG Inputs, BoLock, CrossLock, Peer, HwLock, Space, Hw, Scanout, ComposeDelay;
+    ULONG PeerMask, QueueTag, FifoInputs, InputMiss, PeerPasses, PeerAsMask;
 } A740_SUBMIT_TIMING;
 
 static inline ULONGLONG A740Time100ns(VOID)

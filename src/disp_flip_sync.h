@@ -10,6 +10,15 @@
 
 #include <stdint.h>
 
+/* A failed try-lock is not a reason to sleep a whole timer tick. Bound
+ * immediate retries by both elapsed time (20 us) and probe count. Queued
+ * work without a VSync source also takes this path, so never spin to latch. */
+#define A740_SCAN_MAX_PROBES 16u
+static inline int a740_scan_retry_now(int vsync, uint32_t probes, uint64_t elapsed100ns)
+{
+    return !vsync && probes < A740_SCAN_MAX_PROBES && elapsed100ns < 200u;
+}
+
 /* Actual DMA ownership is independent of WDDM PresentId acknowledgements.
  * Zero denotes the fixed splash/staging buffer. Never promote on a synthetic
  * VSync timeout, only on observation of the corresponding cleared flush. */
