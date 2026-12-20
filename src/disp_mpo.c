@@ -154,6 +154,14 @@ static void mpo_zero_mem(void *p, size_t n)
     }
 }
 
+static uint32_t mpo_rd32(const A740_MPO_HW_IO *io, uint32_t off)
+{
+    if (io && io->rd32) {
+        return io->rd32(io->ctx, off);
+    }
+    return 0U;
+}
+
 static void mpo_wr32(const A740_MPO_HW_IO *io, uint32_t off, uint32_t val)
 {
     if (io && io->wr32) {
@@ -372,9 +380,13 @@ static void mpo_fill_hw_pipe(
     uint32_t format,
     uint32_t alpha_en,
     uint8_t csc_mode,
+    uint8_t is_ubwc,
+    uint32_t ubwc_hbb,
     uint32_t src_x, uint32_t src_y, uint32_t src_w, uint32_t src_h,
+    uint32_t src_img_w, uint32_t src_img_h,
     uint32_t out_x, uint32_t out_y, uint32_t out_w, uint32_t out_h,
-    uint32_t src0_addr, uint32_t src1_addr, uint32_t ystride0,
+    uint32_t src0_addr, uint32_t src1_addr, uint32_t src2_addr,
+    uint32_t ystride0, uint32_t ystride1,
     const MPO_RGB_SCALE *rgb_scale
 )
 {
@@ -387,6 +399,7 @@ static void mpo_fill_hw_pipe(
     hp->pipe_id     = pipe_id;
     hp->is_vig      = pd->is_vig;
     hp->is_yuv      = is_yuv;
+    hp->is_ubwc     = (uint8_t)((is_ubwc && !is_yuv) ? 1U : 0U);
     hp->alpha_en    = (uint8_t)(alpha_en ? 1U : 0U);
     hp->stage_idx   = stage_idx;
     hp->layer_index = layer_index;
@@ -401,6 +414,8 @@ static void mpo_fill_hw_pipe(
     hp->src_y       = src_y;
     hp->src_w       = src_w;
     hp->src_h       = src_h;
+    hp->src_img_w   = src_img_w ? src_img_w : (src_x + src_w);
+    hp->src_img_h   = src_img_h ? src_img_h : (src_y + src_h);
     hp->out_x       = out_x;
     hp->out_y       = out_y;
     hp->out_w       = out_w;
@@ -408,12 +423,25 @@ static void mpo_fill_hw_pipe(
 
     hp->src0_addr   = src0_addr;
     hp->src1_addr   = is_yuv ? src1_addr : 0U;
+    hp->src2_addr   = hp->is_ubwc ? src2_addr : 0U;
     hp->ystride0    = ystride0;
-    hp->src_unpack  = mpo_format_unpack(format);
+    hp->ystride1    = hp->is_ubwc ? ystride1 : 0U;
     if (is_yuv) {
-        hp->src_format = DPU9_MPO_FMT_NV12;
+        hp->src_format       = DPU9_MPO_FMT_NV12;
+        hp->src_unpack       = mpo_format_unpack(format);
+        hp->ubwc_static_ctrl = 0U;
+        hp->fetch_config     = DPU9_FETCH_CFG_RESET;
+    } else if (hp->is_ubwc) {
+        uint32_t base_fmt = alpha_en ? DPU9_MPO_FMT_RGBA8888 : DPU9_MPO_FMT_RGBX8888;
+        hp->src_format       = base_fmt | DPU9_SRC_FMT_FETCH_UBWC;
+        hp->src_unpack       = DPU9_UNPACK_UBWC_WZYX;
+        hp->ubwc_static_ctrl = DPU9_UBWC_STATIC_CTRL_RGB40;
+        hp->fetch_config     = a740_dpu9_encode_fetch_config(ubwc_hbb ? ubwc_hbb : DPU9_UBWC_DEFAULT_HBB);
     } else {
-        hp->src_format = alpha_en ? DPU9_MPO_FMT_RGBA8888 : DPU9_MPO_FMT_RGBX8888;
+        hp->src_format       = alpha_en ? DPU9_MPO_FMT_RGBA8888 : DPU9_MPO_FMT_RGBX8888;
+        hp->src_unpack       = mpo_format_unpack(format);
+        hp->ubwc_static_ctrl = 0U;
+        hp->fetch_config     = DPU9_FETCH_CFG_RESET;
     }
 
     hp->pe_c0_req = hp->pe_c3_req = (src_h << 16) | src_w;
@@ -462,17 +490,22 @@ typedef struct _MPO_CLIPPED_PLANE {
     uint32_t alpha_en;
     uint32_t blend_op;
     uint8_t  is_yuv;
+    uint8_t  is_ubwc;
     uint8_t  needs_vig;
     uint8_t  csc_mode;
     uint8_t  pair_idx;       /* Assigned SSPP pair 0..3 */
 
     uint32_t src_x, src_y, src_w, src_h;
+    uint32_t src_img_w, src_img_h;
     uint32_t dst_x, dst_y, dst_w, dst_h;
     uint32_t left_sw;
     const MPO_RGB_SCALE *rgb_scale;
     uint32_t src0_addr;
     uint32_t src1_addr;
+    uint32_t src2_addr;
     uint32_t ystride0;
+    uint32_t ystride1;
+    uint32_t ubwc_hbb;
 } MPO_CLIPPED_PLANE;
 
 int a740_mpo_plan_frame(
@@ -521,8 +554,10 @@ int a740_mpo_plan_frame(
         int64_t cl, ct, cr, cb;
         int64_t csrc_l, csrc_t, csrc_r, csrc_b;
         uint32_t final_sw, final_sh, final_dw, final_dh, left_sw, left_dw;
-        uint32_t is_yuv, scaled, needs_vig, alpha_en;
-        uint32_t src0_addr = 0U, src1_addr = 0U, ystride0 = 0U;
+        uint32_t is_yuv, is_ubwc, scaled, needs_vig, alpha_en;
+        uint32_t src0_addr = 0U, src1_addr = 0U, src2_addr = 0U;
+        uint32_t ystride0 = 0U, ystride1 = 0U;
+        uint32_t src_img_w = 0U, src_img_h = 0U;
 
         if (!p->enabled) {
             continue;
@@ -533,11 +568,12 @@ int a740_mpo_plan_frame(
         }
         seen_layers |= (1U << p->layer_index);
 
-        /* Must be linear (reject UBWC/tiled OPTIMAL allocations) */
-        if (p->is_optimal != 0U) {
+        /* Reject unverified/non-UBWC tiled OPTIMAL allocations */
+        if (p->is_optimal != 0U && p->ubwc_active == 0U) {
             if (out_failing_plane) *out_failing_plane = i;
             return 0;
         }
+        is_ubwc = (p->ubwc_active != 0U) ? 1U : 0U;
         /* Reject rotated or mirrored planes */
         if (p->rotation != 1U || (p->flip_flags & 3U) != 0U) {
             if (out_failing_plane) *out_failing_plane = i;
@@ -550,7 +586,11 @@ int a740_mpo_plan_frame(
         }
 
         is_yuv = (uint32_t)a740_mpo_is_yuv_format(p->format);
-        if (is_yuv && p->alpha_blend != 0U) {
+        if (is_yuv && (p->alpha_blend != 0U || is_ubwc != 0U)) {
+            if (out_failing_plane) *out_failing_plane = i;
+            return 0;
+        }
+        if (is_ubwc && !a740_dpu9_ubwc_format_supported(p->format)) {
             if (out_failing_plane) *out_failing_plane = i;
             return 0;
         }
@@ -662,8 +702,35 @@ int a740_mpo_plan_frame(
         }
         vis[vis_cnt].left_sw = left_sw;
 
-        /* Pitch & address validation */
-        if (p->pitch_bytes > 0U) {
+        /* Pitch, UBWC layout & address validation */
+        src_img_w = p->surf_w ? p->surf_w : (uint32_t)csrc_r;
+        src_img_h = p->surf_h ? p->surf_h : (uint32_t)csrc_b;
+        if (is_ubwc) {
+            uint64_t ubwc_total = (uint64_t)p->ubwc_total_bytes;
+            if (src_img_w < (uint32_t)csrc_r || src_img_h < (uint32_t)csrc_b ||
+                !a740_dpu9_ubwc_covers(ubwc_total, p->ubwc_pixel_offset,
+                                       p->ubwc_pixel_pitch, p->ubwc_flag_pitch,
+                                       (uint64_t)src_img_w, (uint64_t)src_img_h)) {
+                if (out_failing_plane) *out_failing_plane = i;
+                return 0;
+            }
+            if (p->bo_size > 0ULL && p->bo_size < ubwc_total) {
+                if (out_failing_plane) *out_failing_plane = i;
+                return 0;
+            }
+            if (require_iova) {
+                if (p->iova_base == 0U ||
+                    (uint64_t)p->iova_base + (uint64_t)p->ubwc_pixel_offset > 0xFFFFFFFFULL) {
+                    if (out_failing_plane) *out_failing_plane = i;
+                    return 0;
+                }
+            }
+            src0_addr = p->iova_base ? (p->iova_base + p->ubwc_pixel_offset) : 0U;
+            src1_addr = 0U;
+            src2_addr = p->iova_base;
+            ystride0  = p->ubwc_pixel_pitch & 0xFFFFU;
+            ystride1  = p->ubwc_flag_pitch & 0xFFFFU;
+        } else if (p->pitch_bytes > 0U) {
             uint32_t min_pitch = is_yuv ? (uint32_t)csrc_r : ((uint32_t)csrc_r * 4U);
             if (p->pitch_bytes < min_pitch || p->pitch_bytes > 65535U) {
                 if (out_failing_plane) *out_failing_plane = i;
@@ -716,6 +783,7 @@ int a740_mpo_plan_frame(
         vis[vis_cnt].alpha_en    = alpha_en;
         vis[vis_cnt].blend_op    = alpha_en ? DPU9_MPO_BLEND_OP_PREMULTI : DPU9_MPO_BLEND_OP_OPAQUE;
         vis[vis_cnt].is_yuv      = (uint8_t)is_yuv;
+        vis[vis_cnt].is_ubwc     = (uint8_t)is_ubwc;
         vis[vis_cnt].needs_vig   = (uint8_t)needs_vig;
         vis[vis_cnt].csc_mode    = is_yuv ? mpo_select_csc_mode(p->color_space) : (uint8_t)A740_CSC_NONE;
         vis[vis_cnt].pair_idx    = 0U;
@@ -723,13 +791,18 @@ int a740_mpo_plan_frame(
         vis[vis_cnt].src_y       = (uint32_t)csrc_t;
         vis[vis_cnt].src_w       = final_sw;
         vis[vis_cnt].src_h       = final_sh;
+        vis[vis_cnt].src_img_w   = src_img_w;
+        vis[vis_cnt].src_img_h   = src_img_h;
         vis[vis_cnt].dst_x       = (uint32_t)cl;
         vis[vis_cnt].dst_y       = (uint32_t)ct;
         vis[vis_cnt].dst_w       = final_dw;
         vis[vis_cnt].dst_h       = final_dh;
         vis[vis_cnt].src0_addr   = src0_addr;
         vis[vis_cnt].src1_addr   = src1_addr;
+        vis[vis_cnt].src2_addr   = src2_addr;
         vis[vis_cnt].ystride0    = ystride0;
+        vis[vis_cnt].ystride1    = ystride1;
+        vis[vis_cnt].ubwc_hbb    = p->ubwc_hbb ? p->ubwc_hbb : DPU9_UBWC_DEFAULT_HBB;
         vis_cnt++;
     }
 
@@ -805,15 +878,18 @@ int a740_mpo_plan_frame(
             A740_MPO_HW_PIPE *hp = &out_plan->pipes[out_plan->pipe_count++];
             mpo_fill_hw_pipe(
                 hp, left_pipe, (uint8_t)s, (uint8_t)vp->layer_index,
-                vp->format, vp->alpha_en, vp->csc_mode,
+                vp->format, vp->alpha_en, vp->csc_mode, vp->is_ubwc, vp->ubwc_hbb,
                 vp->src_x, vp->src_y, vp->src_w, vp->src_h,
+                vp->src_img_w, vp->src_img_h,
                 vp->dst_x, vp->dst_y, vp->dst_w, vp->dst_h,
-                vp->src0_addr, vp->src1_addr, vp->ystride0, vp->rgb_scale
+                vp->src0_addr, vp->src1_addr, vp->src2_addr,
+                vp->ystride0, vp->ystride1, vp->rgb_scale
             );
             mpo_ctl_stage_pipe(out_plan->ctl_layer, left_pipe, (uint8_t)s);
             out_plan->fetch_pipe_active |= hp->fetch_bit;
             out_plan->sspp_flush_mask   |= hp->flush_bit;
             out_plan->layer_flush_mask[vp->layer_index] |= hp->flush_bit;
+            if (hp->is_ubwc) out_plan->ubwc_pipe_mask |= (1U << hp->pipe_id);
         } else {
             /* Wide plane (> 1524 px, guaranteed dst_x < 1524 < dst_x + dst_w):
              * Split cleanly at x = half_w (1524) across both SSPPs of the assigned pair,
@@ -827,28 +903,34 @@ int a740_mpo_plan_frame(
             hl = &out_plan->pipes[out_plan->pipe_count++];
             mpo_fill_hw_pipe(
                 hl, left_pipe, (uint8_t)s, (uint8_t)vp->layer_index,
-                vp->format, vp->alpha_en, vp->csc_mode,
+                vp->format, vp->alpha_en, vp->csc_mode, vp->is_ubwc, vp->ubwc_hbb,
                 vp->src_x, vp->src_y, left_sw, vp->src_h,
+                vp->src_img_w, vp->src_img_h,
                 vp->dst_x, vp->dst_y, left_dw, vp->dst_h,
-                vp->src0_addr, vp->src1_addr, vp->ystride0, vp->rgb_scale
+                vp->src0_addr, vp->src1_addr, vp->src2_addr,
+                vp->ystride0, vp->ystride1, vp->rgb_scale
             );
             mpo_ctl_stage_pipe(out_plan->ctl_layer, left_pipe, (uint8_t)s);
             out_plan->fetch_pipe_active |= hl->fetch_bit;
             out_plan->sspp_flush_mask   |= hl->flush_bit;
             out_plan->layer_flush_mask[vp->layer_index] |= hl->flush_bit;
+            if (hl->is_ubwc) out_plan->ubwc_pipe_mask |= (1U << hl->pipe_id);
 
             hr = &out_plan->pipes[out_plan->pipe_count++];
             mpo_fill_hw_pipe(
                 hr, right_pipe, (uint8_t)s, (uint8_t)vp->layer_index,
-                vp->format, vp->alpha_en, vp->csc_mode,
+                vp->format, vp->alpha_en, vp->csc_mode, vp->is_ubwc, vp->ubwc_hbb,
                 vp->src_x + left_sw, vp->src_y, right_sw, vp->src_h,
+                vp->src_img_w, vp->src_img_h,
                 half_w, vp->dst_y, right_dw, vp->dst_h,
-                vp->src0_addr, vp->src1_addr, vp->ystride0, vp->rgb_scale
+                vp->src0_addr, vp->src1_addr, vp->src2_addr,
+                vp->ystride0, vp->ystride1, vp->rgb_scale
             );
             mpo_ctl_stage_pipe(out_plan->ctl_layer, right_pipe, (uint8_t)s);
             out_plan->fetch_pipe_active |= hr->fetch_bit;
             out_plan->sspp_flush_mask   |= hr->flush_bit;
             out_plan->layer_flush_mask[vp->layer_index] |= hr->flush_bit;
+            if (hr->is_ubwc) out_plan->ubwc_pipe_mask |= (1U << hr->pipe_id);
         }
     }
 
@@ -889,10 +971,11 @@ void a740_mpo_build_single_plane_plan(
     hl = &out_plan->pipes[out_plan->pipe_count++];
     mpo_fill_hw_pipe(
         hl, A740_PIPE_VIG0, 0U, 0U,
-        format, 0U, (uint8_t)A740_CSC_NONE,
+        format, 0U, (uint8_t)A740_CSC_NONE, 0U, DPU9_UBWC_DEFAULT_HBB,
         0U, 0U, half_w, panel_h,
+        panel_w, panel_h,
         0U, 0U, half_w, panel_h,
-        iova_base, 0U, pitch_bytes & 0xFFFFU, NULL
+        iova_base, 0U, 0U, pitch_bytes & 0xFFFFU, 0U, NULL
     );
     mpo_ctl_stage_pipe(out_plan->ctl_layer, A740_PIPE_VIG0, 0U);
     out_plan->fetch_pipe_active |= hl->fetch_bit;
@@ -902,10 +985,11 @@ void a740_mpo_build_single_plane_plan(
     hr = &out_plan->pipes[out_plan->pipe_count++];
     mpo_fill_hw_pipe(
         hr, A740_PIPE_VIG1, 0U, 0U,
-        format, 0U, (uint8_t)A740_CSC_NONE,
+        format, 0U, (uint8_t)A740_CSC_NONE, 0U, DPU9_UBWC_DEFAULT_HBB,
         right_uses_src_xy ? half_w : 0U, 0U, panel_w - half_w, panel_h,
+        panel_w, panel_h,
         half_w, 0U, panel_w - half_w, panel_h,
-        right_uses_src_xy ? iova_base : (iova_base + half_w * 4U), 0U, pitch_bytes & 0xFFFFU, NULL
+        right_uses_src_xy ? iova_base : (iova_base + half_w * 4U), 0U, 0U, pitch_bytes & 0xFFFFU, 0U, NULL
     );
     mpo_ctl_stage_pipe(out_plan->ctl_layer, A740_PIPE_VIG1, 0U);
     out_plan->fetch_pipe_active |= hr->fetch_bit;
@@ -985,23 +1069,31 @@ static void mpo_program_sspp_full(const A740_MPO_HW_IO *io, const A740_MPO_HW_PI
 {
     uint32_t off = hp->sspp_off;
     uint32_t src_wh = ((hp->src_h & 0xFFFFU) << 16) | (hp->src_w & 0xFFFFU);
+    uint32_t img_wh = ((hp->src_img_h & 0xFFFFU) << 16) | (hp->src_img_w & 0xFFFFU);
     uint32_t src_xy = ((hp->src_y & 0xFFFFU) << 16) | (hp->src_x & 0xFFFFU);
     uint32_t out_wh = ((hp->out_h & 0xFFFFU) << 16) | (hp->out_w & 0xFFFFU);
     uint32_t out_xy = ((hp->out_y & 0xFFFFU) << 16) | (hp->out_x & 0xFFFFU);
+    uint32_t op_mode = hp->is_ubwc
+                     ? (DPU9_SRC_OP_BWC_EN | DPU9_SRC_OP_PE_OVERRIDE)
+                     : DPU9_SRC_OP_PE_OVERRIDE;
 
     mpo_wr32(io, off + DPU9_MPO_SSPP_SRC_SIZE,     src_wh);
     mpo_wr32(io, off + DPU9_MPO_SSPP_SRC_XY,       src_xy);
     mpo_wr32(io, off + DPU9_MPO_SSPP_OUT_SIZE,     out_wh);
     mpo_wr32(io, off + DPU9_MPO_SSPP_OUT_XY,       out_xy);
+    mpo_wr32(io, off + DPU9_MPO_SSPP_SRC_IMG_SIZE, img_wh);
     mpo_wr32(io, off + DPU9_MPO_SSPP_SRC0_ADDR,    hp->src0_addr);
     mpo_wr32(io, off + DPU9_MPO_SSPP_SRC1_ADDR,    hp->src1_addr);
-    mpo_wr32(io, off + DPU9_MPO_SSPP_SRC2_ADDR,    0U);
+    mpo_wr32(io, off + DPU9_MPO_SSPP_SRC2_ADDR,    hp->src2_addr);
     mpo_wr32(io, off + DPU9_MPO_SSPP_SRC3_ADDR,    0U);
     mpo_wr32(io, off + DPU9_MPO_SSPP_SRC_YSTRIDE0, hp->ystride0);
-    mpo_wr32(io, off + DPU9_MPO_SSPP_SRC_YSTRIDE1, 0U);
+    mpo_wr32(io, off + DPU9_MPO_SSPP_SRC_YSTRIDE1, hp->ystride1);
     mpo_wr32(io, off + DPU9_MPO_SSPP_SRC_FORMAT,   hp->src_format);
     mpo_wr32(io, off + DPU9_MPO_SSPP_SRC_UNPACK,   hp->src_unpack);
-    mpo_wr32(io, off + DPU9_MPO_SSPP_SRC_OP_MODE,  (1U << 31)); /* MDSS_MDP_OP_PE_OVERRIDE */
+    mpo_wr32(io, off + DPU9_MPO_SSPP_UBWC_STATIC,  hp->ubwc_static_ctrl);
+    mpo_wr32(io, off + DPU9_MPO_SSPP_FETCH_CONFIG, hp->fetch_config ? hp->fetch_config : DPU9_FETCH_CFG_RESET);
+    mpo_wr32(io, off + DPU9_MPO_SSPP_SRC_OP_MODE,  op_mode);
+    mpo_wr32(io, off + DPU9_MPO_SSPP_UBWC_ERR_STAT, DPU9_UBWC_ERR_CLEAR_BIT);
     mpo_wr32(io, off + DPU9_MPO_SSPP_DECIMATION,   0U);
     mpo_wr32(io, off + DPU9_MPO_SSPP_MULTIRECT,    0U);
 
@@ -1091,7 +1183,8 @@ static int mpo_plans_mixer_routing_equal(const A740_MPO_FRAME_PLAN *a, const A74
     if (a->panel_w != b->panel_w || a->panel_h != b->panel_h ||
         a->stage_count != b->stage_count || a->pipe_count != b->pipe_count ||
         a->lm_color3_mask != b->lm_color3_mask ||
-        a->fetch_pipe_active != b->fetch_pipe_active) {
+        a->fetch_pipe_active != b->fetch_pipe_active ||
+        a->ubwc_pipe_mask != b->ubwc_pipe_mask) {
         return 0;
     }
     for (uint32_t i = 0U; i < 5U; i++) {
@@ -1117,20 +1210,27 @@ static int mpo_plans_mixer_routing_equal(const A740_MPO_FRAME_PLAN *a, const A74
 
 static int mpo_pipe_geometry_equal(const A740_MPO_HW_PIPE *pa, const A740_MPO_HW_PIPE *pb)
 {
-    return (pa->is_yuv == pb->is_yuv && pa->alpha_en == pb->alpha_en &&
+    return (pa->is_yuv == pb->is_yuv && pa->is_ubwc == pb->is_ubwc &&
+            pa->alpha_en == pb->alpha_en &&
             pa->csc_mode == pb->csc_mode && (pa->is_vig || mpo_pe_equal(pa, pb)) &&
             pa->src_x == pb->src_x && pa->src_y == pb->src_y &&
             pa->src_w == pb->src_w && pa->src_h == pb->src_h &&
+            pa->src_img_w == pb->src_img_w && pa->src_img_h == pb->src_img_h &&
             pa->out_x == pb->out_x && pa->out_y == pb->out_y &&
             pa->out_w == pb->out_w && pa->out_h == pb->out_h &&
-            pa->src_format == pb->src_format && pa->src_unpack == pb->src_unpack) ? 1 : 0;
+            pa->src_format == pb->src_format && pa->src_unpack == pb->src_unpack &&
+            pa->ubwc_static_ctrl == pb->ubwc_static_ctrl &&
+            pa->fetch_config == pb->fetch_config &&
+            pa->ystride1 == pb->ystride1) ? 1 : 0;
 }
 
 static int mpo_pipe_addr_equal(const A740_MPO_HW_PIPE *pa, const A740_MPO_HW_PIPE *pb)
 {
     return (pa->src0_addr == pb->src0_addr &&
             pa->src1_addr == pb->src1_addr &&
-            pa->ystride0  == pb->ystride0) ? 1 : 0;
+            pa->src2_addr == pb->src2_addr &&
+            pa->ystride0  == pb->ystride0 &&
+            pa->ystride1  == pb->ystride1) ? 1 : 0;
 }
 
 uint32_t a740_mpo_compute_write_flush_mask(
@@ -1191,6 +1291,9 @@ void a740_mpo_commit_plan(
                 mpo_wr32(io, np->sspp_off + DPU9_MPO_SSPP_SRC0_ADDR, np->src0_addr);
                 if (np->is_yuv) {
                     mpo_wr32(io, np->sspp_off + DPU9_MPO_SSPP_SRC1_ADDR, np->src1_addr);
+                } else if (np->is_ubwc) {
+                    mpo_wr32(io, np->sspp_off + DPU9_MPO_SSPP_SRC2_ADDR, np->src2_addr);
+                    mpo_wr32(io, np->sspp_off + DPU9_MPO_SSPP_SRC_YSTRIDE1, np->ystride1);
                 }
                 mpo_wr32(io, np->sspp_off + DPU9_MPO_SSPP_SRC_YSTRIDE0, np->ystride0);
                 flush_mask |= np->flush_bit;
@@ -1265,4 +1368,32 @@ void a740_mpo_commit_plan(
     }
 
     if (out_res) *out_res = res;
+}
+
+uint32_t a740_mpo_observe_ubwc_errors(
+    const A740_MPO_HW_IO *io,
+    const A740_MPO_FRAME_PLAN *plan,
+    A740_UBWC_ERR_STATE *err_state
+)
+{
+    uint32_t hits = 0U;
+    if (!io || !io->rd32 || !plan || !plan->valid || plan->ubwc_pipe_mask == 0U) {
+        return 0U;
+    }
+    for (uint32_t p = 0U; p < plan->pipe_count; p++) {
+        const A740_MPO_HW_PIPE *hp = &plan->pipes[p];
+        uint32_t err;
+        if (!hp->is_ubwc) {
+            continue;
+        }
+        err = mpo_rd32(io, hp->sspp_off + DPU9_MPO_SSPP_UBWC_ERR_STAT);
+        if (err != 0U) {
+            if (err_state) {
+                (void)a740_ubwc_err_observe(err_state, (uint32_t)hp->pipe_id, err);
+            }
+            mpo_wr32(io, hp->sspp_off + DPU9_MPO_SSPP_UBWC_ERR_STAT, DPU9_UBWC_ERR_CLEAR_BIT);
+            hits++;
+        }
+    }
+    return hits;
 }

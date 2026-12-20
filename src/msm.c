@@ -114,6 +114,7 @@ typedef struct {
 static KSPIN_LOCK g_ScanoutWaitLock;
 static LIST_ENTRY g_ScanoutWaitList;
 static volatile LONG g_ScanoutWaitCount;
+static VOID MsmClearBoWriteFences(A740_BO *Bo);
 
 static VOID MsmWakeScanoutWaiters(BOOLEAN ConsumerOnly)
 {
@@ -2458,7 +2459,7 @@ static NTSTATUS GemInfo(struct drm_msm_gem_info *A, PVOID Owner)
                     bo->Iova = 0ULL;
                     bo->PrimaryAs = NULL;
                 }
-                InterlockedExchange(&bo->LastWriteFence, 0);
+                MsmClearBoWriteFences(bo);
                 bo->Softpinned = FALSE;
                 bo->Refs++;
                 KeReleaseMutex(&g_BoLock, FALSE);
@@ -2516,7 +2517,7 @@ static NTSTATUS GemInfo(struct drm_msm_gem_info *A, PVOID Owner)
             }
         }
         /* A remapped IOVA needs fresh explicit write evidence. */
-        if (v) InterlockedExchange(&bo->LastWriteFence, 0);
+        if (v) MsmClearBoWriteFences(bo);
         BOOLEAN hadOld = (v != NULL);
         BOOLEAN oldMapped = (hadOld && v->PtesMapped);
         ULONGLONG old = hadOld ? v->Iova : 0ULL;
@@ -3749,6 +3750,22 @@ static NTSTATUS Submit(struct drm_msm_gem_submit *A, PVOID Owner, A740_SUBMIT_TI
 
     if (Timing) Timing->QueueTag = queueTag;
 
+    /* Consumer-to-producer (DPU -> GPU) fence guard for UBWC 4.0 scanout BOs:
+     * Never let a GPU write submit overwrite a live/pending/superseded UBWC flag+pixel
+     * buffer while DPU9 is actively decompressing it (causes SSPP_UBWC_ERROR_STATUS!).
+     * Executed OUTSIDE g_BoLock with deadlock-safe skip for single-buffered compositor. */
+    {
+        BOOLEAN isCritOwner = OwnerIsCritical(Owner);
+        for (i = 0u; i < pinnedCount; i++) {
+            A740_BO *wbo = pinnedBos[i];
+            if ((bos[i].flags & MSM_SUBMIT_BO_WRITE) != 0u &&
+                InterlockedCompareExchange(&wbo->IsUbwcScanout, 0, 0) != 0 &&
+                InterlockedCompareExchange(&wbo->DisplaySeen, 0, 0) != 0) {
+                DispWaitBoNotScanningForWrite(wbo, isCritOwner);
+            }
+        }
+    }
+
     /* No fence or space wait may hold either submit lock. Rebuild the
      * shared dependencies under serialization before every enqueue attempt. */
     A740_RING_WAIT space = {0};
@@ -3849,8 +3866,17 @@ static NTSTATUS Submit(struct drm_msm_gem_submit *A, PVOID Owner, A740_SUBMIT_TI
                 InterlockedExchange(&bo->PresentedDwmSubmitSeq, 0);
             }
             ULONG write = (ULONG)bo->LastWriteFence;
-            if ((bos[i].flags & MSM_SUBMIT_BO_WRITE) && (!write || (LONG)(fence - write) > 0)) {
-                InterlockedExchange(&bo->LastWriteFence, (LONG)fence);
+            if (bos[i].flags & MSM_SUBMIT_BO_WRITE) {
+                if (!write || (LONG)(fence - write) > 0) {
+                    InterlockedExchange(&bo->LastWriteFence, (LONG)fence);
+                }
+                if (targetRing < A740_NR_RINGS) {
+                    ULONG rw = (ULONG)InterlockedCompareExchange(&bo->LastWriteFenceByRing[targetRing], 0, 0);
+                    if (!rw || (LONG)(fence - rw) > 0) {
+                        InterlockedExchange(&bo->LastWriteFenceByRing[targetRing], (LONG)fence);
+                    }
+                }
+                InterlockedExchange(&bo->LastWriteEpoch, (LONG)HwRecoveryEpoch());
             }
             if (bo->SubmitPins > 0u) {
                 bo->SubmitPins--;
@@ -4370,6 +4396,12 @@ NTSTATUS MsmEscape(struct topazgpu_escape *E, PVOID Owner)
         } else {
             E->ret = -22; /* -EINVAL */
         }
+        return STATUS_SUCCESS;
+    }
+    if (E->nr == TOPAZGPU_NR_DPU_UBWC_INFO) {
+        struct topazgpu_dpu_ubwc_info *ui = (struct topazgpu_dpu_ubwc_info *)d;
+        DispGetUbwcInfo(ui);
+        E->ret = 0;
         return STATUS_SUCCESS;
     }
     if (!HwStart()) {
@@ -5098,6 +5130,18 @@ VOID MsmBoRelease(A740_BO *Bo)
     KeReleaseMutex(&g_BoLock, FALSE);
 }
 
+static VOID MsmClearBoWriteFences(A740_BO *Bo)
+{
+    if (Bo == NULL) return;
+    InterlockedExchange(&Bo->LastWriteFence, 0);
+    InterlockedExchange(&Bo->LastWriteEpoch, 0);
+    for (ULONG r = 0u; r < A740_NR_RINGS; r++) {
+        InterlockedExchange(&Bo->LastWriteFenceByRing[r], 0);
+    }
+}
+
+/* MsmReadPresentFence helper */
+
 static ULONG MsmBoLastFenceFast(A740_BO *Bo);
 
 static ULONG MsmReadPresentFence(A740_ALLOCATION *Al, BOOLEAN Locked)
@@ -5105,14 +5149,38 @@ static ULONG MsmReadPresentFence(A740_ALLOCATION *Al, BOOLEAN Locked)
     ULONG fence;
     A740_BO *Bo = Al->Bo;
     if (!Bo) return 0u;
+    /* Post-recovery global ring drain (matches UniXNU RecoveryDrain): never arm DPU
+     * scanout on a surface while rings are draining after a GPU hang/reset. */
+    if (!DispRecoveryDrainReady()) {
+        ULONG drainFence = HwMaxRingSubmittedFence();
+        if (drainFence != 0u && !HwIsFenceDonePublic(drainFence)) {
+            return drainFence;
+        }
+    }
     /* Only validated presentation allocations may narrow the wait. Never
      * use this shortcut for freeing, unmapping, reclaim or sparse writes. */
     BOOLEAN pinned = (BOOLEAN)(Bo->SubmitPins != 0u);
     fence = (ULONG)InterlockedCompareExchange(&Bo->LastWriteFence, 0, 0);
-    if (!MsmExplicitProducer(&Al->Desc, Bo->Handle, Bo->Size, fence, pinned, Bo->UntrackedAccess)) {
-        fence = Locked ? BoMaxInFlightFenceLocked(Bo) : MsmBoLastFenceFast(Bo);
+    ULONG writeEpoch = (ULONG)InterlockedCompareExchange(&Bo->LastWriteEpoch, 0, 0);
+    ULONG curEpoch = HwRecoveryEpoch();
+    if (writeEpoch == curEpoch &&
+        MsmExplicitProducer(&Al->Desc, Bo->Handle, Bo->Size, fence, pinned, Bo->UntrackedAccess)) {
+        /* Multi-ring check: fast Ring 0 completion must NEVER mask an unretired
+         * UBWC/linear write still executing on Ring 1/2/3! */
+        uint32_t ringFences[A740_NR_RINGS];
+        int ringDone[A740_NR_RINGS];
+        for (ULONG r = 0u; r < A740_NR_RINGS; r++) {
+            ULONG rf = (ULONG)InterlockedCompareExchange(&Bo->LastWriteFenceByRing[r], 0, 0);
+            ringFences[r] = rf;
+            ringDone[r] = (rf == 0u || HwIsFenceDonePublic(rf)) ? 1 : 0;
+        }
+        ULONG pendingRing = a740_select_pending_ring_fence(ringFences, ringDone, A740_NR_RINGS);
+        if (pendingRing != 0u) {
+            return pendingRing;
+        }
+        return fence;
     }
-    return fence;
+    return Locked ? BoMaxInFlightFenceLocked(Bo) : MsmBoLastFenceFast(Bo);
 }
 
 ULONG MsmPresentFence(A740_ALLOCATION *Al)
@@ -5326,7 +5394,7 @@ VOID MsmRemapAllBos(VOID)
         A740_BO *bo = CONTAINING_RECORD(e, A740_BO, Link);
         bo->LastFence = bo->ConsumerFence = bo->PresentedDwmSubmitSeq = 0u;
         bo->LastRing = ~0u;
-        InterlockedExchange(&bo->LastWriteFence, 0);
+        MsmClearBoWriteFences(bo);
         cleared++;
     }
     for (ULONG qi = 1u; qi <= A740_MAX_SUBMITQUEUES; qi++) {
@@ -5335,6 +5403,7 @@ VOID MsmRemapAllBos(VOID)
     }
     g_LastSubmitOwner = NULL;
     KeReleaseMutex(&g_BoLock, FALSE);
+    DispNoteGpuRecovery(HwRecoveryEpoch(), HwMaxRingSubmittedFence());
     MsmNotifyScanout();
     LogPrint("msm: post-recovery BO state refreshed (bos=%u, TTBR0 pagetables preserved)\n", cleared);
 }

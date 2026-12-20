@@ -22,6 +22,7 @@
 
 #include <stdint.h>
 #include <stddef.h>
+#include "disp_ubwc.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -106,6 +107,7 @@ typedef enum _A740_DPU9_PIPE_ID {
 
 /* SSPP register offsets (mainline dpu_hw_sspp.c) */
 #define DPU9_MPO_SSPP_SRC_SIZE       0x000U
+#define DPU9_MPO_SSPP_SRC_IMG_SIZE   0x004U
 #define DPU9_MPO_SSPP_SRC_XY         0x008U
 #define DPU9_MPO_SSPP_OUT_SIZE       0x00CU
 #define DPU9_MPO_SSPP_OUT_XY         0x010U
@@ -118,6 +120,8 @@ typedef enum _A740_DPU9_PIPE_ID {
 #define DPU9_MPO_SSPP_SRC_FORMAT     0x030U
 #define DPU9_MPO_SSPP_SRC_UNPACK     0x034U
 #define DPU9_MPO_SSPP_SRC_OP_MODE    0x038U
+#define DPU9_MPO_SSPP_UBWC_STATIC    0x044U
+#define DPU9_MPO_SSPP_FETCH_CONFIG   0x048U
 #define DPU9_MPO_SSPP_DANGER_LUT     0x060U
 #define DPU9_MPO_SSPP_SAFE_LUT       0x064U
 #define DPU9_MPO_SSPP_QOS_CTRL       0x06CU
@@ -134,6 +138,7 @@ typedef enum _A740_DPU9_PIPE_ID {
 #define DPU9_MPO_SSPP_PE_C3_TB       0x124U
 #define DPU9_MPO_SSPP_PE_C3_REQ      0x128U
 #define DPU9_MPO_SSPP_CDP_CNTL       0x134U
+#define DPU9_MPO_SSPP_UBWC_ERR_STAT  0x138U
 #define DPU9_MPO_SSPP_MULTIRECT      0x170U
 
 /* VIG-only QSEED4 (scaler_blk.base = 0x0A00) and CSC10 (csc_blk.base = 0x1A00) */
@@ -225,6 +230,14 @@ typedef struct _A740_MPO_PLANE_IN {
     uint32_t uv_pitch;       /* For NV12: UV row pitch in bytes (0 -> pitch_bytes) */
     uint64_t bo_size;        /* Total BO size for bounds check (0 = skip size check in CheckMPO3) */
     uint32_t iova_base;      /* 32-bit MDSS IOVA (0 allowed in CheckMPO3 validation-only mode) */
+
+    /* SM8550 DPU 9.0 UBWC 4.0 surface descriptor (zero-initialized for linear planes) */
+    uint32_t ubwc_active;       /* 1 if verified UBWC 4.0 RGB8888 surface */
+    uint32_t ubwc_pixel_offset; /* 4 KiB-aligned macrotile pixel plane offset */
+    uint32_t ubwc_pixel_pitch;  /* 256 B-aligned macrotile row pitch */
+    uint32_t ubwc_flag_pitch;   /* 64 B-aligned flag row pitch */
+    uint32_t ubwc_total_bytes;  /* Total UBWC backing size (flag + pixel planes) */
+    uint32_t ubwc_hbb;          /* Highest bank bit (0 -> DPU9_UBWC_DEFAULT_HBB = 16) */
 } A740_MPO_PLANE_IN;
 
 void a740_mpo_fit_primary(A740_MPO_PLANE_IN *p, uint32_t W, uint32_t H);
@@ -239,6 +252,7 @@ typedef struct _A740_MPO_HW_PIPE {
     uint8_t  pipe_id;        /* A740_DPU9_PIPE_ID (0..7) */
     uint8_t  is_vig;         /* 1 for VIG0/VIG1, 0 for DMA0..5 */
     uint8_t  is_yuv;         /* 1 for NV12 */
+    uint8_t  is_ubwc;        /* 1 for UBWC 4.0 RGB8888 */
     uint8_t  alpha_en;       /* 1 if SRCC3_EN set */
     uint8_t  stage_idx;      /* 0..3 -> DPU_STAGE_0..3 (mix = stage_idx + 2) */
     uint8_t  layer_index;    /* Originating WDDM LayerIndex (0..3) */
@@ -250,12 +264,17 @@ typedef struct _A740_MPO_HW_PIPE {
     uint32_t fetch_bit;
 
     uint32_t src_x, src_y, src_w, src_h;
+    uint32_t src_img_w, src_img_h;
     uint32_t out_x, out_y, out_w, out_h;
     uint32_t src0_addr;
     uint32_t src1_addr;
+    uint32_t src2_addr;
     uint32_t ystride0;
+    uint32_t ystride1;
     uint32_t src_format;
     uint32_t src_unpack;
+    uint32_t ubwc_static_ctrl;
+    uint32_t fetch_config;
 
     uint32_t pe_c0_lr, pe_c0_tb, pe_c0_req;
     uint32_t pe_c1c2_lr, pe_c1c2_tb, pe_c1c2_req;
@@ -299,6 +318,7 @@ typedef struct _A740_MPO_FRAME_PLAN {
     /* Per-WDDM-LayerIndex SSPP flush bits (for Independent Flip & VBlank latch tracking) */
     uint32_t layer_flush_mask[DPU9_MPO_MAX_PLANES];
     uint32_t layer_visible_mask; /* Bit (1<<layer_index) for each visible plane */
+    uint32_t ubwc_pipe_mask;     /* Bit (1<<pipe_id) for each active UBWC 4.0 SSPP */
 } A740_MPO_FRAME_PLAN;
 
 /* Residency belongs to the physical VIGs, independent of the current frame. */
@@ -381,6 +401,14 @@ void a740_mpo_commit_plan(
     uint32_t orig_lm0_op,
     uint32_t orig_lm1_op,
     A740_MPO_COMMIT_RESULT *out_res
+);
+
+/* Read and W1C-clear SSPP_UBWC_ERROR_STATUS on every active UBWC pipe in *plan.
+ * Returns number of pipes that reported a non-zero error status. */
+uint32_t a740_mpo_observe_ubwc_errors(
+    const A740_MPO_HW_IO *io,
+    const A740_MPO_FRAME_PLAN *plan,
+    A740_UBWC_ERR_STATE *err_state
 );
 
 #ifdef __cplusplus

@@ -33,6 +33,23 @@
 
 #define TOPAZGPU_NR_WAIT_SCANOUT_IDLE_V2    0x1007
 #define TOPAZGPU_NR_PANEL_SCALING           0x1008
+#define TOPAZGPU_NR_DPU_UBWC_INFO           0x1009
+
+struct topazgpu_dpu_ubwc_info {
+    unsigned int ready;            /* 1 if MDSS UBWC 4.0 verified + Stage-1 SMMU active + no lockout */
+    unsigned int scanout_eligible; /* 1 if Target 0 mode is UBWC-eligible (IDENTITY, !LUT, !Clone) */
+    unsigned int ubwc_dec_version; /* MDSS+0x0058 readback */
+    unsigned int ubwc_static;      /* MDSS+0x0144 readback */
+    unsigned int ubwc_ctrl2;       /* MDSS+0x0150 readback */
+    unsigned int ubwc_pred_mode;   /* MDSS+0x0154 readback */
+    unsigned int highest_bank_bit; /* Highest bank bit (16 on SM8550) */
+    unsigned int ubwc_swizzle;     /* UBWC swizzle (6 on SM8550) */
+    unsigned int ubwc_flips;       /* Committed DPU9 UBWC flips */
+    unsigned int ubwc_errors;      /* Observed SSPP_UBWC_ERROR_STATUS count */
+    unsigned int ubwc_locked_out;  /* 1 if UBWC locked out after fault threshold */
+    unsigned int last_error_status;/* Last non-zero SSPP_UBWC_ERROR_STATUS */
+    unsigned int reserved[4];
+};
 
 #define TOPAZGPU_PANEL_SCALING_GET          0u
 #define TOPAZGPU_PANEL_SCALING_SET          1u
@@ -113,6 +130,7 @@ struct topazgpu_escape {
 #define TOPAZGPU_ALLOC_F_D3D12       0x2
 #define TOPAZGPU_ALLOC_F_PRESENT     0x4
 #define TOPAZGPU_ALLOC_F_VIDMM_BO    0x8
+#define TOPAZGPU_ALLOC_F_UBWC        0x10
 #define TOPAZGPU_GEM_F_VIDMM_SHELL   0x40000000u
 /* Primary display-mode rotation (D3DDDI_ROTATION 1..4) carried in unused flags bits [10:8]
  * and DXGI_DDI_PRIMARY_NONPREROTATED in bit 11, preserving the 64-byte topazgpu_alloc ABI. */

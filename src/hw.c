@@ -4804,6 +4804,25 @@ ULONG HwRingLastSubmittedFence(ULONG Ring)
     return (ULONG)InterlockedCompareExchange((volatile LONG *)&g_RingSubmittedFence[r], 0, 0);
 }
 
+ULONG HwRecoveryEpoch(VOID)
+{
+    return (ULONG)InterlockedCompareExchange(&g_QueueGeneration, 0, 0);
+}
+
+ULONG HwMaxRingSubmittedFence(VOID)
+{
+    ULONG active = g_ActiveRings;
+    ULONG maxSub = (ULONG)InterlockedCompareExchange(&g_LastSubmittedFence, 0, 0);
+    if (active > A740_NR_RINGS) active = A740_NR_RINGS;
+    for (ULONG r = 0u; r < active; r++) {
+        ULONG sub = (ULONG)InterlockedCompareExchange((volatile LONG *)&g_RingSubmittedFence[r], 0, 0);
+        if (sub != 0u && (maxSub == 0u || (LONG)(sub - maxSub) > 0)) {
+            maxSub = sub;
+        }
+    }
+    return maxSub;
+}
+
 BOOLEAN HwIsFenceDonePublic(ULONG Fence)
 {
     return HwIsFenceDone(Fence);
