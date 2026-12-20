@@ -48,6 +48,20 @@ static inline int MsmSubmitInputOrdered(const struct drm_msm_gem_submit_syncobj 
                      : MsmQueuedFence(fence, binaryTag, target, submitted);
 }
 
+/* A compositor waiting on an already submitted peer must get a chance
+ * to enqueue before another submission advances that same peer's tail.
+ * This is admission control only. A wake or expiry never satisfies a fence.
+ * One nominal 144 Hz refresh per turn, shared across all producer arrivals. */
+#define MSM_COMPOSE_TURN_100NS 69445ULL
+
+static inline __u64 MsmComposeDelay(__u32 mask, __u32 ring, int shares, int yielded,
+                                     __u64 now, __u64 until)
+{
+    if (!ring || ring >= 32 || !(mask & (1u << ring)) || !shares || yielded || now >= until)
+        return 0;
+    return until - now;
+}
+
 /* Used only for redirected images with no explicit consumer reference. */
 static inline int MsmConsumerReleased(__u32 baseline, __u64 flip)
 {

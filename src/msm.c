@@ -5,6 +5,7 @@
 #include "adreno740_dmabuf.h"
 #include "msm_validate.h"
 #include "msm_present.h"
+#include "disp_flip_sync.h"
 
 #define MSM_VERSION_MINOR  12
 #define BO_MAX             65536u
@@ -52,6 +53,12 @@ typedef struct _A740_SUBMITQUEUE {
 
 static KMUTEX           g_BoLock;
 static KMUTEX           g_CrossRingSubmitLock;
+/* Protected by g_CrossRingSubmitLock. The submitting thread owns an AS
+ * reference through unpin. Each yielding thread owns its own wake event. */
+static A740_AS         *g_ComposeTurnAs;
+static ULONG            g_ComposeTurnMask;
+static ULONGLONG        g_ComposeTurnUntil;
+static LIST_ENTRY       g_ComposeYielders;
 static KSPIN_LOCK       g_SubmitSlabLock;
 static UCHAR           *g_SubmitSlabs[SUBMIT_SLAB_SLOTS];
 static ULONG            g_SubmitSlabCount;
@@ -107,6 +114,10 @@ typedef struct {
     KEVENT Wake;
     PEX_TIMER Timer;
     volatile LONG ConsumerFence;
+    volatile LONG Pinned;
+    ULONGLONG RetryStart;
+    ULONG Probes;
+    BOOLEAN Retry;
     BOOLEAN Registered;
     ULONG Physical, Transient, Consumer;
 } MSM_SCANOUT_WAIT;
@@ -116,13 +127,17 @@ static LIST_ENTRY g_ScanoutWaitList;
 static volatile LONG g_ScanoutWaitCount;
 static VOID MsmClearBoWriteFences(A740_BO *Bo);
 
-static VOID MsmWakeScanoutWaiters(BOOLEAN ConsumerOnly)
+typedef enum { ScanAll, ScanFence, ScanPins } SCAN_WAKE;
+
+static VOID MsmWakeScanoutWaiters(SCAN_WAKE Reason)
 {
     KIRQL irql;
     KeAcquireSpinLock(&g_ScanoutWaitLock, &irql);
     for (PLIST_ENTRY e = g_ScanoutWaitList.Flink; e != &g_ScanoutWaitList; e = e->Flink) {
         MSM_SCANOUT_WAIT *w = CONTAINING_RECORD(e, MSM_SCANOUT_WAIT, Link);
-        if (!ConsumerOnly || InterlockedCompareExchange(&w->ConsumerFence, 0, 0))
+        if (Reason == ScanAll ||
+            (Reason == ScanFence && InterlockedCompareExchange(&w->ConsumerFence, 0, 0)) ||
+            (Reason == ScanPins && InterlockedCompareExchange(&w->Pinned, 0, 0)))
             KeSetEvent(&w->Wake, IO_NO_INCREMENT, FALSE);
     }
     KeReleaseSpinLock(&g_ScanoutWaitLock, irql);
@@ -132,13 +147,13 @@ static KDPC g_ScanoutWakeDpc;
 
 static VOID MsmScanoutDpc(PKDPC Dpc, PVOID Context, PVOID Arg1, PVOID Arg2)
 {
-    MsmWakeScanoutWaiters(FALSE);
+    MsmWakeScanoutWaiters(ScanAll);
 }
 
 VOID MsmNotifyConsumerProgress(VOID)
 {
     if (InterlockedCompareExchange(&g_ScanoutWaitCount, 0, 0))
-        MsmWakeScanoutWaiters(TRUE);
+        MsmWakeScanoutWaiters(ScanFence);
 }
 
 VOID MsmNotifyScanout(VOID)
@@ -147,7 +162,7 @@ VOID MsmNotifyScanout(VOID)
     if (KeGetCurrentIrql() > DISPATCH_LEVEL)
         KeInsertQueueDpc(&g_ScanoutWakeDpc, NULL, NULL);
     else
-        MsmWakeScanoutWaiters(FALSE);
+        MsmWakeScanoutWaiters(ScanAll);
 }
 
 static VOID MsmShrinkerStart(VOID);
@@ -296,6 +311,9 @@ VOID MsmInit(VOID)
     KeInitializeDpc(&g_ScanoutWakeDpc, MsmScanoutDpc, NULL);
     KeInitializeMutex(&g_BoLock, 0);
     KeInitializeMutex(&g_CrossRingSubmitLock, 0);
+    InitializeListHead(&g_ComposeYielders);
+    g_ComposeTurnAs = NULL;
+    g_ComposeTurnMask = 0u;
     KeInitializeSpinLock(&g_SubmitSlabLock);
     KeInitializeMutex(&g_SyncLock, 0);
     KeInitializeEvent(&g_SyncEvent, NotificationEvent, FALSE);
@@ -3351,8 +3369,9 @@ static VOID SubmitSlabRelease(UCHAR *Slab, BOOLEAN Cacheable)
 typedef struct _SUBMIT_DEPS {
     ULONG Wait[A740_NR_RINGS];
     ULONG Checked[A740_NR_RINGS];
-    BOOLEAN Shared;
-    BOOLEAN Pending;
+    ULONG PendingMask;
+    ULONG AsMask;
+    BOOLEAN SharesTurn;
 } SUBMIT_DEPS;
 
 static VOID SubmitCheckFence(SUBMIT_DEPS *Deps, ULONG Ring, ULONG Fence)
@@ -3362,7 +3381,7 @@ static VOID SubmitCheckFence(SUBMIT_DEPS *Deps, ULONG Ring, ULONG Fence)
     }
     Deps->Checked[Ring] = Fence;
     if (!HwIsFenceDonePublic(Fence)) {
-        Deps->Pending = TRUE;
+        Deps->PendingMask |= 1u << Ring;
         if (Deps->Wait[Ring] == 0u || (LONG)(Fence - Deps->Wait[Ring]) > 0) {
             Deps->Wait[Ring] = Fence;
         }
@@ -3383,24 +3402,25 @@ static VOID SubmitCollectDepsLocked(SUBMIT_DEPS *Deps, A740_BO **Bos, ULONG Coun
             SubmitCheckFence(Deps, bo->LastRing, bo->LastFence);
         }
     }
-    Deps->Shared = Deps->Pending;
     /* SET_IOVA and external swapchain BOs may be absent from the submit array. */
     if (SubmitAs == NULL) return;
     for (PLIST_ENTRY se = g_SharedBos.Flink; se != &g_SharedBos; se = se->Flink) {
         A740_BO *bo = CONTAINING_RECORD(se, A740_BO, SharedLink);
         if (BoFindVmaLocked(bo, SubmitAs) == NULL) continue;
-        Deps->Shared = TRUE;
         for (PLIST_ENTRY ve = bo->Vmas.Flink; ve != &bo->Vmas; ve = ve->Flink) {
             A740_AS *peer = CONTAINING_RECORD(ve, A740_BO_VMA, Link)->As;
             ULONG j = 0u;
             if (peer == NULL || peer == SubmitAs) continue;
+            if (peer == g_ComposeTurnAs) Deps->SharesTurn = TRUE;
             while (j < seenCount && seen[j] != peer) j++;
             if (j < seenCount) continue;
             /* Overflow costs another check, never a skipped dependency. */
             if (seenCount < RTL_NUMBER_OF(seen)) seen[seenCount++] = peer;
             for (ULONG r = 0u; r < A740_NR_RINGS; r++) {
                 if (r != TargetRing) {
-                    SubmitCheckFence(Deps, r, HwAsLastRingFence(peer, r));
+                    ULONG tail = HwAsLastRingFence(peer, r);
+                    SubmitCheckFence(Deps, r, tail);
+                    if (tail && tail == Deps->Wait[r]) Deps->AsMask |= 1u << r;
                 }
             }
         }
@@ -3432,6 +3452,22 @@ static VOID SubmitLock(PKMUTEX Lock, ULONGLONG *Elapsed)
     if (Elapsed) *Elapsed += A740Time100ns() - start;
 }
 
+typedef struct {
+    LIST_ENTRY Link;
+    KEVENT Wake;
+} COMPOSE_YIELDER;
+
+/* Called only by the turn owner with g_CrossRingSubmitLock held. */
+static VOID SubmitEndComposeTurn(VOID)
+{
+    g_ComposeTurnAs = NULL;
+    g_ComposeTurnMask = 0;
+    for (PLIST_ENTRY e = g_ComposeYielders.Flink; e != &g_ComposeYielders; e = e->Flink) {
+        COMPOSE_YIELDER *y = CONTAINING_RECORD(e, COMPOSE_YIELDER, Link);
+        KeSetEvent(&y->Wake, IO_NO_INCREMENT, FALSE);
+    }
+}
+
 static NTSTATUS Submit(struct drm_msm_gem_submit *A, PVOID Owner, A740_SUBMIT_TIMING *Timing)
 {
     struct drm_msm_gem_submit_bo *bos = NULL;
@@ -3453,6 +3489,7 @@ static NTSTATUS Submit(struct drm_msm_gem_submit *A, PVOID Owner, A740_SUBMIT_TI
     ULONG *dw = NULL, i, n_ib = 0, pinnedCount = 0, fence = 0;
     BOOLEAN *ibCtxRestore = NULL;
     BOOLEAN pinsDropped = FALSE;
+    BOOLEAN turn = FALSE;
     NTSTATUS st = STATUS_SUCCESS;
     struct drm_msm_gem_submit snapshot = *A;
     __u64 boBytes = 0, cmdBytes = 0;
@@ -3674,7 +3711,6 @@ static NTSTATUS Submit(struct drm_msm_gem_submit *A, PVOID Owner, A740_SUBMIT_TI
         BoTrackAsid(bo, HwAsId(submitAs));
     }
     if (NT_SUCCESS(st)) {
-        SubmitCollectDepsLocked(&deps, pinnedBos, pinnedCount, submitAs, targetRing);
         for (i = 0; i < snapshot.nr_cmds; i++) {
             if (cmds[i].submit_idx >= snapshot.nr_bos) {
                 st = STATUS_INVALID_PARAMETER;
@@ -3743,37 +3779,62 @@ static NTSTATUS Submit(struct drm_msm_gem_submit *A, PVOID Owner, A740_SUBMIT_TI
         queueTag = HwQueueTag(submitPrio);
         targetRing = queueTag & 3u;
         SubmitLock(&g_BoLock, Timing ? &Timing->BoLock : NULL);
-        SubmitCollectDepsLocked(&deps, pinnedBos, pinnedCount, submitAs, targetRing);
         g_LastSubmitOwner = NULL;
         KeReleaseMutex(&g_BoLock, FALSE);
     }
 
     if (Timing) Timing->QueueTag = queueTag;
 
-    /* Only actual producers need DPU release. Never treat a timeout or
-     * compositor self-deadlock escape as permission to overwrite live tiles. */
-    for (i = 0u; i < pinnedCount; i++) {
-        A740_BO *wbo = pinnedBos[i];
-        if (!(bos[i].flags & MSM_SUBMIT_BO_WRITE) ||
-            !InterlockedCompareExchange(&wbo->DisplaySeen, 0, 0) ||
-            !InterlockedCompareExchange(&wbo->IsUbwcScanout, 0, 0))
-            continue;
-        ULONGLONG start = Timing ? A740Time100ns() : 0;
-        BOOLEAN released = DispWaitBoNotScanningForWrite(wbo);
-        if (Timing) Timing->Scanout += A740Time100ns() - start;
-        if (!released) {
-            st = STATUS_IO_TIMEOUT;
-            goto unpin;
-        }
-    }
-
-    /* No fence or space wait may hold either submit lock. Rebuild the
-     * shared dependencies under serialization before every enqueue attempt. */
+    BOOLEAN compositor = (BOOLEAN)(targetRing == 0u && OwnerIsCritical(Owner));
+    BOOLEAN yielded = FALSE;
     A740_RING_WAIT space = {0};
     ULONG retries = 0;
+
     for (;;) {
-        BOOLEAN shared = deps.Shared;
-        if (shared) {
+        /* Only actual producers need DPU release. Never treat a timeout or
+         * compositor self-deadlock escape as permission to overwrite live tiles. */
+        for (i = 0u; i < pinnedCount; i++) {
+            A740_BO *wbo = pinnedBos[i];
+            if (!(bos[i].flags & MSM_SUBMIT_BO_WRITE) ||
+                !InterlockedCompareExchange(&wbo->DisplaySeen, 0, 0) ||
+                !InterlockedCompareExchange(&wbo->IsUbwcScanout, 0, 0))
+                continue;
+            ULONGLONG start = Timing ? A740Time100ns() : 0;
+            BOOLEAN released = DispWaitBoNotScanningForWrite(wbo);
+            if (Timing) Timing->Scanout += A740Time100ns() - start;
+            if (!released) {
+                st = STATUS_IO_TIMEOUT;
+                goto unpin;
+            }
+        }
+
+        /* No fence or space wait may hold either submit lock. Collect only
+         * after scanout, then serialize the final validation through publication
+         * of the BO fences. Even a formerly private BO can become shared. */
+        SubmitLock(&g_CrossRingSubmitLock, Timing ? &Timing->CrossLock : NULL);
+        SubmitLock(&g_BoLock, Timing ? &Timing->BoLock : NULL);
+        SubmitCollectDepsLocked(&deps, pinnedBos, pinnedCount, submitAs, targetRing);
+        KeReleaseMutex(&g_BoLock, FALSE);
+
+        if (deps.PendingMask) {
+            if (++retries > 8u) {
+                KeReleaseMutex(&g_CrossRingSubmitLock, FALSE);
+                st = (HwWedged() || !HwReady()) ? STATUS_DEVICE_HARDWARE_ERROR : STATUS_DEVICE_BUSY;
+                goto unpin;
+            }
+            /* Only an already queued fence can start a turn. Ring 0 never
+             * yields, and an unrelated address space remains runnable. */
+            if (compositor && submitAs && !g_ComposeTurnAs && deps.AsMask) {
+                turn = TRUE;
+                g_ComposeTurnAs = submitAs;
+                g_ComposeTurnMask = deps.AsMask;
+                g_ComposeTurnUntil = A740Time100ns() + MSM_COMPOSE_TURN_100NS;
+            }
+            KeReleaseMutex(&g_CrossRingSubmitLock, FALSE);
+            if (Timing) {
+                Timing->PeerPasses++;
+                Timing->PeerAsMask |= deps.AsMask;
+            }
             for (ULONG r = 0u; r < A740_NR_RINGS; r++) {
                 if (!deps.Wait[r]) continue;
                 ULONGLONG start = Timing ? A740Time100ns() : 0;
@@ -3786,55 +3847,54 @@ static NTSTATUS Submit(struct drm_msm_gem_submit *A, PVOID Owner, A740_SUBMIT_TI
                     Timing->Peer += A740Time100ns() - start;
                 }
             }
-            SubmitLock(&g_CrossRingSubmitLock, Timing ? &Timing->CrossLock : NULL);
-            SubmitLock(&g_BoLock, Timing ? &Timing->BoLock : NULL);
-            SubmitCollectDepsLocked(&deps, pinnedBos, pinnedCount, submitAs, targetRing);
-            KeReleaseMutex(&g_BoLock, FALSE);
-            if (deps.Pending) {
+            /* A peer wait can span a display flip. The next attempt
+             * must validate both the physical snapshot and every fence. */
+            continue;
+        }
+
+        if (g_ComposeTurnAs) {
+            ULONGLONG start = A740Time100ns();
+            ULONGLONG delay = MsmComposeDelay(g_ComposeTurnMask, targetRing, deps.SharesTurn,
+                                              yielded, start, g_ComposeTurnUntil);
+            if (delay) {
+                COMPOSE_YIELDER y;
+                LARGE_INTEGER due;
+                KeInitializeEvent(&y.Wake, NotificationEvent, FALSE);
+                InsertTailList(&g_ComposeYielders, &y.Link);
                 KeReleaseMutex(&g_CrossRingSubmitLock, FALSE);
-                if (++retries < 8u) continue;
-                st = (HwWedged() || !HwReady()) ? STATUS_DEVICE_HARDWARE_ERROR : STATUS_DEVICE_BUSY;
-                goto unpin;
+                ULONGLONG elapsed = A740Time100ns() - start;
+                if (elapsed < delay) {
+                    due.QuadPart = -(LONGLONG)(delay - elapsed);
+                    (void)KeWaitForSingleObject(&y.Wake, Executive, KernelMode, FALSE, &due);
+                }
+                SubmitLock(&g_CrossRingSubmitLock, Timing ? &Timing->CrossLock : NULL);
+                RemoveEntryList(&y.Link);
+                KeReleaseMutex(&g_CrossRingSubmitLock, FALSE);
+                if (Timing) Timing->ComposeDelay += A740Time100ns() - start;
+                yielded = TRUE;
+                continue;
             }
         }
         ULONGLONG start = Timing ? A740Time100ns() : 0;
         st = HwSubmitPrioEx(submitPrio, submitAs, ib, dw, ibCtxRestore, n_ib, &fence, queueTag, &space, Timing);
-        if (shared) KeReleaseMutex(&g_CrossRingSubmitLock, FALSE);
         if (Timing) Timing->Hw += A740Time100ns() - start;
         if (st != STATUS_RETRY) break;
+        if (turn) {
+            SubmitEndComposeTurn();
+            turn = FALSE;
+        }
+        KeReleaseMutex(&g_CrossRingSubmitLock, FALSE);
         if (Timing) start = A740Time100ns();
         MsmSleepUs(1000u);
         if (Timing) Timing->Space += A740Time100ns() - start;
-        SubmitLock(&g_BoLock, Timing ? &Timing->BoLock : NULL);
-        SubmitCollectDepsLocked(&deps, pinnedBos, pinnedCount, submitAs, targetRing);
-        KeReleaseMutex(&g_BoLock, FALSE);
     }
 
-    if (snapshot.nr_in_syncobjs > 0u || snapshot.nr_out_syncobjs > 0u ||
-        (snapshot.flags & MSM_SUBMIT_NO_IMPLICIT) != 0u) {
-        static ULONG s_TuSubmitLogs = 0;
-        ULONG idx = InterlockedIncrement((volatile LONG *)&s_TuSubmitLogs);
-        if (idx <= 8u || st != STATUS_SUCCESS) {
-            LogPrint("msm: turnip SUBMIT #%u q=%u prio=%u asid=%u bos=%u cmds=%u(ib=%u) in=%u out=%u ib0=0x%llx dw0=%u fence=%u -> %08x\n",
-                     idx, snapshot.queueid, submitPrio, (ULONG)HwAsId(submitAs),
-                     snapshot.nr_bos, snapshot.nr_cmds, n_ib,
-                     snapshot.nr_in_syncobjs, snapshot.nr_out_syncobjs,
-                     n_ib > 0 ? ib[0] : 0ULL, n_ib > 0 ? dw[0] : 0u, fence, st);
-            if (st != STATUS_SUCCESS) {
-                LogFlush();
-            }
-        }
-    }
-
-    /* Stamp LastFence monotonically AND release SubmitPins + non-final Refs in a single
-     * g_BoLock acquisition BEFORE signaling out_syncobjs (cuts per-submit g_BoLock roundtrips
-     * from 3 -> 2 while deferring any Refs==1->0 BoFreeLocked() until after out_syncobjs). */
+    /* Publish all fences before admitting a peer. Defer final references
+     * (which can wait in BoFreeLocked) until after signaling out_syncobjs. */
     if (st == STATUS_SUCCESS && n_ib > 0) {
-        BOOLEAN compositor = (BOOLEAN)(targetRing == 0u && OwnerIsCritical(Owner));
         ULONG deferredCount = 0u;
         SubmitLock(&g_BoLock, Timing ? &Timing->BoLock : NULL);
-        /* Hardware submission and BO stamping use different locks. A delayed
-         * submitter must not roll the published compositor fence backwards. */
+        /* Keep compositor publication monotonic across fence wrap. */
         ULONG prevDwm = (ULONG)g_DwmLastRing0Fence;
         if (compositor && (!prevDwm || (LONG)(fence - prevDwm) > 0)) {
             InterlockedExchange(&g_DwmLastRing0Fence, (LONG)fence);
@@ -3894,6 +3954,30 @@ static NTSTATUS Submit(struct drm_msm_gem_submit *A, PVOID Owner, A740_SUBMIT_TI
         A->fence_fd = -1;
         KeReleaseMutex(&g_BoLock, FALSE);
     }
+    if (turn) {
+        SubmitEndComposeTurn();
+        turn = FALSE;
+    }
+    KeReleaseMutex(&g_CrossRingSubmitLock, FALSE);
+    /* The consumer may now have a fence to arm. Wake after both locks. */
+    if (pinsDropped && InterlockedCompareExchange(&g_ScanoutWaitCount, 0, 0))
+        MsmWakeScanoutWaiters(ScanPins);
+
+    if (snapshot.nr_in_syncobjs > 0u || snapshot.nr_out_syncobjs > 0u ||
+        (snapshot.flags & MSM_SUBMIT_NO_IMPLICIT) != 0u) {
+        static ULONG s_TuSubmitLogs = 0;
+        ULONG idx = InterlockedIncrement((volatile LONG *)&s_TuSubmitLogs);
+        if (idx <= 8u || st != STATUS_SUCCESS) {
+            LogPrint("msm: turnip SUBMIT #%u q=%u prio=%u asid=%u bos=%u cmds=%u(ib=%u) in=%u out=%u ib0=0x%llx dw0=%u fence=%u -> %08x\n",
+                     idx, snapshot.queueid, submitPrio, (ULONG)HwAsId(submitAs),
+                     snapshot.nr_bos, snapshot.nr_cmds, n_ib,
+                     snapshot.nr_in_syncobjs, snapshot.nr_out_syncobjs,
+                     n_ib > 0 ? ib[0] : 0ULL, n_ib > 0 ? dw[0] : 0u, fence, st);
+            if (st != STATUS_SUCCESS) {
+                LogFlush();
+            }
+        }
+    }
 
 signal_out:
     if (st == STATUS_SUCCESS && snapshot.nr_out_syncobjs > 0u && g_SyncObjs != NULL) {
@@ -3910,6 +3994,13 @@ signal_out:
     }
 
 unpin:
+    /* No early exit (including a failed DPU recheck) may leave a borrowed
+     * address space or sleeping producers behind. */
+    if (turn) {
+        SubmitLock(&g_CrossRingSubmitLock, Timing ? &Timing->CrossLock : NULL);
+        SubmitEndComposeTurn();
+        KeReleaseMutex(&g_CrossRingSubmitLock, FALSE);
+    }
     /* Phase 3 (skipped on normal fast path when pinnedCount == 0): drop remaining pins/refs */
     if (pinnedCount > 0u) {
         SubmitLock(&g_BoLock, Timing ? &Timing->BoLock : NULL);
@@ -3922,6 +4013,8 @@ unpin:
             }
         }
         KeReleaseMutex(&g_BoLock, FALSE);
+        if (!pinsDropped && InterlockedCompareExchange(&g_ScanoutWaitCount, 0, 0))
+            MsmWakeScanoutWaiters(ScanPins);
     }
     HwAsRelease(submitAs);
 
@@ -4280,6 +4373,13 @@ static VOID MsmWaitScanoutChange(void *Context, __u64 Slice)
 {
     MSM_SCANOUT_WAIT *wait = (MSM_SCANOUT_WAIT *)Context;
     LARGE_INTEGER due;
+    /* Retry a missed zero-time mutex probe outside g_BoLock. Never spin
+     * on a known consumer, and never extend the caller's V2 deadline. */
+    if (wait->Retry && a740_scan_retry_now(0, wait->Probes, A740Time100ns() - wait->RetryStart)) {
+        ++wait->Probes;
+        YieldProcessor();
+        return;
+    }
     if (!wait->Registered) {
         KIRQL irql;
         KeInitializeEvent(&wait->Wake, NotificationEvent, FALSE);
@@ -4320,8 +4420,10 @@ static __u32 MsmSampleScanout(void *Context, __u32 Handle, __u64 *Id, int *Vsync
     if (wait->Registered) {
         KeClearEvent(&wait->Wake);
         InterlockedExchange(&wait->ConsumerFence, 0);
+        InterlockedExchange(&wait->Pinned, 0);
     }
     LARGE_INTEGER zero = {0};
+    wait->Retry = FALSE;
     BOOLEAN valid = Handle && Handle < BO_MAX;
     BOOLEAN busy = TRUE;
     /* Both mutex probes use zero timeout. Do not invoke HwStart, wait on
@@ -4336,18 +4438,24 @@ static __u32 MsmSampleScanout(void *Context, __u32 Handle, __u64 *Id, int *Vsync
             busy = DispScanoutBusy(bo, &vsync);
             *VsyncWake = vsync;
             if (vsync) wait->Physical++;
-            else if (busy) wait->Transient++;
-            else if (MsmConsumerBusyLocked(bo)) {
+            else if (busy) {
+                wait->Retry = TRUE;
+                wait->Transient++;
+            } else if (MsmConsumerBusyLocked(bo)) {
                 busy = TRUE;
                 wait->Consumer++;
-                if (wait->Registered && !bo->SubmitPins && !bo->PresentedDwmSubmitSeq)
+                if (wait->Registered && bo->SubmitPins)
+                    InterlockedExchange(&wait->Pinned, 1);
+                else if (wait->Registered && !bo->PresentedDwmSubmitSeq)
                     InterlockedExchange(&wait->ConsumerFence, (LONG)bo->ConsumerFence);
             }
         }
         KeReleaseMutex(&g_BoLock, FALSE);
     } else if (valid) {
+        wait->Retry = TRUE;
         wait->Transient++;
     }
+    if (wait->Retry && !wait->RetryStart) wait->RetryStart = A740Time100ns();
     return MsmScanoutResult(HwWedged() || !HwReady(), valid, busy);
 }
 
@@ -4530,11 +4638,12 @@ NTSTATUS MsmEscape(struct topazgpu_escape *E, PVOID Owner)
             A740_SUBMIT_TIMING t = {0};
             ULONGLONG start = A740Time100ns();
             E->ret = NtStatusToErrno(Submit(req, Owner, &t));
-            LogPrint("msm: submit-us pid=%u q=%u cmds=%u bos=%u in=%u tag=%x fifo=%u miss=%x total=%llu input=%llu boLock=%llu crossLock=%llu peer=%llu mask=%x hw=%llu hwLock=%llu space=%llu scanout=%llu ret=%d\n",
+            LogPrint("msm: submit-us pid=%u q=%u cmds=%u bos=%u in=%u tag=%x fifo=%u miss=%x total=%llu input=%llu boLock=%llu crossLock=%llu peer=%llu mask=%x hw=%llu hwLock=%llu space=%llu scanout=%llu ret=%d peerPasses=%u peerAs=%x composeDelay=%llu\n",
                      (ULONG)(ULONG_PTR)PsGetCurrentProcessId(), req->queueid, req->nr_cmds, req->nr_bos,
                      req->nr_in_syncobjs, t.QueueTag, t.FifoInputs, t.InputMiss,
                      (A740Time100ns() - start) / 10, t.Inputs / 10, t.BoLock / 10,
-                     t.CrossLock / 10, t.Peer / 10, t.PeerMask, t.Hw / 10, t.HwLock / 10, t.Space / 10, t.Scanout / 10, E->ret);
+                     t.CrossLock / 10, t.Peer / 10, t.PeerMask, t.Hw / 10, t.HwLock / 10, t.Space / 10, t.Scanout / 10, E->ret,
+                     t.PeerPasses, t.PeerAsMask, t.ComposeDelay / 10);
         } else {
             E->ret = NtStatusToErrno(Submit(req, Owner, NULL));
         }

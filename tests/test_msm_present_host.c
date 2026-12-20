@@ -34,6 +34,23 @@ static __u32 sample(void *ctx, __u32 handle, __u64 *id, int *vsyncWake)
     return MsmScanoutResult(lost, valid, now() < physicalUntil || now() < consumerUntil);
 }
 
+static void test_wait_limits(void)
+{
+    assert(a740_scan_retry_now(0, 0, 0));
+    assert(!a740_scan_retry_now(1, 0, 0)); /* wait for the physical wake */
+    assert(!a740_scan_retry_now(0, 0, 200));
+    assert(!a740_scan_retry_now(0, A740_SCAN_MAX_PROBES, 1));
+
+    const __u64 now100ns = 1234, end = now100ns + MSM_COMPOSE_TURN_100NS;
+    assert(MsmComposeDelay(4, 2, 1, 0, now100ns, end) == MSM_COMPOSE_TURN_100NS);
+    assert(MsmComposeDelay(4, 2, 1, 0, end - 1, end) == 1);
+    assert(!MsmComposeDelay(4, 2, 1, 0, end, end)); /* no extension */
+    assert(!MsmComposeDelay(4, 2, 1, 1, now100ns, end)); /* once per submit */
+    assert(!MsmComposeDelay(4, 2, 0, 0, now100ns, end)); /* independent AS */
+    assert(!MsmComposeDelay(4, 1, 1, 0, now100ns, end)); /* unrelated ring */
+    assert(!MsmComposeDelay(7, 0, 1, 0, now100ns, end)); /* ring 0 never yields */
+}
+
 static void test_scanout(void)
 {
     struct topazgpu_escape e = {0};
@@ -212,6 +229,7 @@ static void test_producer(void)
 
 int main(void)
 {
+    test_wait_limits();
     test_scanout();
     test_latches();
     test_fifo();
