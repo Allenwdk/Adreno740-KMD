@@ -948,6 +948,21 @@ void A740BuildSm8550AcdPayload(uint32_t out_pay[A740_HFI_ACD_PAYLOAD_DWORDS])
     }
 }
 
+static uint32_t thermal_profile_id(uint32_t profile)
+{
+    return profile <= 2u ? profile : 0u;
+}
+
+const A740_GPU_THERMAL_PROFILE *A740GpuThermalGetProfile(uint32_t profile)
+{
+    static const A740_GPU_THERMAL_PROFILE profiles[] = {
+        { A740_GPU_TRIP0_MC, A740_GPU_TRIP1_MC, A740_GPU_TRIP_HYST_MC, A740_GPU_TRIP0_MAX_COOL },
+        { 90000,  95000, 3000, 3u }, /* Balanced, 475 MHz */
+        { 95000, 100000, 4000, 2u }, /* Aggressive, 550 MHz */
+    };
+    return &profiles[thermal_profile_id(profile)];
+}
+
 void A740GpuThermalReset(A740_GPU_THERMAL_STATE *st)
 {
     if (!st) return;
@@ -957,54 +972,47 @@ void A740GpuThermalReset(A740_GPU_THERMAL_STATE *st)
     st->init = 0u;
     st->trip0_active = 0u;
     st->trip1_active = 0u;
-    st->reserved0 = 0u;
+    st->profile = 0u;
 }
 
-/* Smooth SM8550 GPU thermal governor (upstream sm8550.dtsi trip0=85C passive, trip1=90C hot):
- *  - Rate-limited to A740_THERMAL_PASSIVE_POLL_MS (100 ms) so GPU wake-boost events cannot
- *    advance cooling state faster than real die thermal inertia.
- *  - Operates on aggregated peak across gpuss-0..7 with a +-0.5C trend deadband so +-0.1C
- *    TSENS2 ADC quantization noise cannot 1-way ratchet cooling straight to 220 MHz at 86C.
- *  - Below trip1 (85C..90C): steps gently up to cool=4 (401 MHz) only when genuinely rising,
- *    holding equilibrium OPP when flat, and stepping cleanly back down below 83C.
- *  - At/above trip1 (>=90C): full thermal safety protection up to cool=7 (220 MHz) even
- *    when steady.
- * Returns 1 if passive thermal monitoring is active, 0 otherwise. */
 int A740GpuThermalStep(A740_GPU_THERMAL_STATE *st, int32_t peak_mc,
                        uint64_t now_ms, uint32_t *out_cool_state)
+{
+    return A740GpuThermalStepProfile(st, peak_mc, now_ms, 0u, out_cool_state);
+}
+
+int A740GpuThermalStepProfile(A740_GPU_THERMAL_STATE *st, int32_t peak_mc,
+                              uint64_t now_ms, uint32_t profile, uint32_t *out_cool_state)
 {
     if (!st) {
         if (out_cool_state) *out_cool_state = 0u;
         return 0;
     }
 
-    if (!st->init) {
-        st->init = 1u;
+    profile = thermal_profile_id(profile);
+    const A740_GPU_THERMAL_PROFILE *p = A740GpuThermalGetProfile(profile);
+    if (!st->init || st->profile != profile) {
+        /* Start fresh hysteresis bands even between polls. Keep the rate limit
+         * and existing severe cooling if still at or above the new hot trip. */
+        if (!st->init) {
+            st->init = 1u;
+            st->last_step_ms = now_ms;
+            st->cool_state = 0u;
+        }
+        st->profile = (uint8_t)profile;
         st->prev_peak_mc = peak_mc;
-        st->last_step_ms = now_ms;
-        if (peak_mc >= A740_GPU_TRIP0_MC) {
-            st->trip0_active = 1u;
+        st->trip0_active = peak_mc >= p->trip0_mc;
+        st->trip1_active = peak_mc >= p->trip1_mc;
+        if (!st->trip1_active && st->cool_state > p->trip0_max_cool)
+            st->cool_state = p->trip0_max_cool;
+        if (st->trip0_active && st->cool_state == 0u) {
             st->cool_state = 1u;
+            st->last_step_ms = now_ms;
         }
-        if (peak_mc >= A740_GPU_TRIP1_MC) {
-            st->trip1_active = 1u;
-        }
-        if (out_cool_state) *out_cool_state = st->cool_state;
-        return (st->trip0_active || st->cool_state > 0u) ? 1 : 0;
-    }
-
-    /* Update trip hysteresis immediately on every tick (cheap, no oscillation),
-     * but only step cooling levels once per A740_THERMAL_PASSIVE_POLL_MS! */
-    if (!st->trip0_active) {
-        if (peak_mc >= A740_GPU_TRIP0_MC) st->trip0_active = 1u;
-    } else if (peak_mc < (A740_GPU_TRIP0_MC - A740_GPU_TRIP_HYST_MC)) {
-        st->trip0_active = 0u;
-    }
-
-    if (!st->trip1_active) {
-        if (peak_mc >= A740_GPU_TRIP1_MC) st->trip1_active = 1u;
-    } else if (peak_mc < (A740_GPU_TRIP1_MC - A740_GPU_TRIP_HYST_MC)) {
-        st->trip1_active = 0u;
+    } else {
+        /* Check hysteresis on every sample, including sub-100 ms wakeups. */
+        st->trip0_active = peak_mc >= p->trip0_mc - (st->trip0_active ? p->hyst_mc : 0);
+        st->trip1_active = peak_mc >= p->trip1_mc - (st->trip1_active ? p->hyst_mc : 0);
     }
 
     if (now_ms >= st->last_step_ms &&
@@ -1013,32 +1021,32 @@ int A740GpuThermalStep(A740_GPU_THERMAL_STATE *st, int32_t peak_mc,
         return (st->trip0_active || st->cool_state > 0u) ? 1 : 0;
     }
 
-    int32_t delta_mc = peak_mc - st->prev_peak_mc;
+    int64_t delta_mc = (int64_t)peak_mc - st->prev_peak_mc;
     st->prev_peak_mc = peak_mc;
     st->last_step_ms = now_ms;
 
     uint32_t c = st->cool_state;
     if (st->trip1_active) {
-        /* >= 90C hot trip: full safety throttling down to 220 MHz even if flat */
+        /* Hot trip: full safety throttling down to 220 MHz even if flat */
         if (delta_mc >= -A740_GPU_TREND_DEADBAND_MC) {
             if (c < A740_GPU_MAX_COOL_STATE) c++;
         } else {
             if (c > 1u) c--;
         }
     } else if (st->trip0_active) {
-        /* 85C..90C passive trip: hold equilibrium OPP when flat, step gently when rising */
+        /* Passive trip: hold equilibrium OPP when flat, step gently when rising */
         if (c == 0u) {
             c = 1u;
         } else if (delta_mc >= A740_GPU_TREND_DEADBAND_MC) {
-            if (c < A740_GPU_TRIP0_MAX_COOL) c++;
+            if (c < p->trip0_max_cool) c++;
         } else if (delta_mc <= -A740_GPU_TREND_DEADBAND_MC) {
             if (c > 1u) c--;
-        } else if (c > A740_GPU_TRIP0_MAX_COOL) {
-            /* Dropped back below trip1 (< 88C): relax gently toward passive equilibrium */
+        } else if (c > p->trip0_max_cool) {
+            /* Dropped back below trip1: relax gently toward passive equilibrium */
             c--;
         }
     } else {
-        /* Below 83C: step smoothly back down to full 680 MHz */
+        /* Below trip0 hysteresis: step smoothly back down to full 680 MHz */
         if (c > 0u) c--;
     }
 
