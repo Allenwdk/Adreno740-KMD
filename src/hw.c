@@ -4422,12 +4422,109 @@ VOID HwDebitPidBusyUs(ULONG Pid, ULONG OvershootUs)
     KeReleaseSpinLock(&g_BusyAcctLock, irql);
 }
 
+/* SM8550Perf owns the persisted profile. Only the DCVS thread updates the
+ * governor state, so a callback can run at DISPATCH_LEVEL without taking locks. */
+static volatile LONG g_GpuThermProfile;
+static PCALLBACK_OBJECT g_GpuThermProfileObj;
+static PVOID g_GpuThermProfileReg;
+
+static VOID HwLogThermalProfile(ULONG profile)
+{
+    const A740_GPU_THERMAL_PROFILE *p = A740GpuThermalGetProfile(profile);
+    LogPrint("hw: gpu thermal profile=%u (trip0=%dC trip1=%dC hyst=%dC maxCool0=%u)\n",
+             (unsigned)profile, p->trip0_mc / 1000, p->trip1_mc / 1000,
+             p->hyst_mc / 1000, p->trip0_max_cool);
+}
+
+static VOID NTAPI HwThermalProfileCallback(PVOID Context, PVOID Arg1, PVOID Arg2)
+{
+    ULONG_PTR packed = (ULONG_PTR)Arg1;
+    ULONG profile = (ULONG)(packed & 0xffffu);
+    UNREFERENCED_PARAMETER(Context);
+    UNREFERENCED_PARAMETER(Arg2);
+    if ((packed >> 16) != 0x5448u || profile > 2u) return;
+    if (InterlockedExchange(&g_GpuThermProfile, (LONG)profile) != (LONG)profile) {
+        if (g_DcvsStopInit) KeSetEvent(&g_DcvsWakeEvent, IO_NO_INCREMENT, FALSE);
+        HwLogThermalProfile(profile);
+    }
+}
+
+static ULONG HwReadThermalProfile(VOID)
+{
+    UNICODE_STRING path, name;
+    OBJECT_ATTRIBUTES oa;
+    HANDLE key;
+    ULONG length, profile = 0;
+    ULONG buffer[4]; /* KEY_VALUE_PARTIAL_INFORMATION + one DWORD */
+    PKEY_VALUE_PARTIAL_INFORMATION value = (PKEY_VALUE_PARTIAL_INFORMATION)buffer;
+    RtlInitUnicodeString(&path, L"\\Registry\\Machine\\SYSTEM\\CurrentControlSet\\Services\\SM8550Perf\\Parameters");
+    InitializeObjectAttributes(&oa, &path, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, NULL, NULL);
+    if (!NT_SUCCESS(ZwOpenKey(&key, KEY_QUERY_VALUE, &oa))) return 0;
+    RtlInitUnicodeString(&name, L"ThermalProfile");
+    if (NT_SUCCESS(ZwQueryValueKey(key, &name, KeyValuePartialInformation, buffer, sizeof(buffer), &length)) &&
+        value->Type == REG_DWORD && value->DataLength == sizeof(profile)) {
+        RtlCopyMemory(&profile, value->Data, sizeof(profile));
+    }
+    ZwClose(key);
+    return profile <= 2u ? profile : 0u;
+}
+
+static VOID HwStartThermalProfileLocked(VOID)
+{
+    UNICODE_STRING name;
+    OBJECT_ATTRIBUTES oa;
+    PCALLBACK_OBJECT req = NULL;
+    if (g_GpuThermProfileObj || KeGetCurrentIrql() != PASSIVE_LEVEL) return;
+
+    /* Seed before subscribing so the fallback cannot overwrite a live update.
+     * The synchronous request closes the read-to-subscribe window. */
+    ULONG profile = HwReadThermalProfile();
+    InterlockedExchange(&g_GpuThermProfile, (LONG)profile);
+    HwLogThermalProfile(profile);
+    RtlInitUnicodeString(&name, L"\\Callback\\WinShengThermalProfile");
+    InitializeObjectAttributes(&oa, &name, OBJ_CASE_INSENSITIVE | OBJ_PERMANENT, NULL, NULL);
+    NTSTATUS st = ExCreateCallback(&g_GpuThermProfileObj, &oa, TRUE, TRUE);
+    if (!NT_SUCCESS(st)) {
+        LogPrint("hw: thermal callback creation failed st=0x%08x\n", st);
+        return;
+    }
+    g_GpuThermProfileReg = ExRegisterCallback(g_GpuThermProfileObj, HwThermalProfileCallback, NULL);
+    if (!g_GpuThermProfileReg) {
+        LogPrint("hw: thermal callback registration failed\n");
+        ObDereferenceObject(g_GpuThermProfileObj);
+        g_GpuThermProfileObj = NULL;
+        return;
+    }
+    RtlInitUnicodeString(&name, L"\\Callback\\WinShengThermalProfileReq");
+    InitializeObjectAttributes(&oa, &name, OBJ_CASE_INSENSITIVE | OBJ_PERMANENT, NULL, NULL);
+    st = ExCreateCallback(&req, &oa, TRUE, TRUE);
+    if (NT_SUCCESS(st)) {
+        ExNotifyCallback(req, (PVOID)(ULONG_PTR)0x54485251U, NULL);
+        ObDereferenceObject(req);
+    } else {
+        LogPrint("hw: thermal resync creation failed st=0x%08x\n", st);
+    }
+}
+
+static VOID HwStopThermalProfileLocked(VOID)
+{
+    if (g_GpuThermProfileReg) {
+        ExUnregisterCallback(g_GpuThermProfileReg);
+        g_GpuThermProfileReg = NULL;
+    }
+    if (g_GpuThermProfileObj) {
+        ObDereferenceObject(g_GpuThermProfileObj);
+        g_GpuThermProfileObj = NULL;
+    }
+}
+
 BOOLEAN HwStart(VOID)
 {
     BOOLEAN ok;
     if (g_HwReady) return TRUE;
     KeWaitForSingleObject(&g_HwLock, Executive, KernelMode, FALSE, NULL);
     ok = HwStartLocked();
+    if (ok) HwStartThermalProfileLocked();
     KeReleaseMutex(&g_HwLock, FALSE);
     if (ok) {
         HwDcvsThreadStart();
@@ -4451,6 +4548,7 @@ VOID HwStop(VOID)
 {
     HwDcvsThreadStop();
     KeWaitForSingleObject(&g_HwLock, Executive, KernelMode, FALSE, NULL);
+    HwStopThermalProfileLocked();
     HwStopLocked();
     KeReleaseMutex(&g_HwLock, FALSE);
 }
@@ -5022,7 +5120,7 @@ BOOLEAN HwWaitFence(ULONG Fence, ULONG TimeoutMs)
  *       wake-boost floor = OPP4 (475 MHz) for 120 ms,
  *       inactive idle drop = 600 ms -> 124.8 MHz / bw=1 (ACV=0)
  *   - Thermal cooling: 8 gpuss-0..7-thermal sensors (TSENS2 1..8) aggregated into
- *     A740GpuThermalStep (trip0=85C passive, trip1=90C hot, hyst=2C, 100 ms cadence,
+ *     A740GpuThermalStepProfile (selectable passive/hot trips, 100 ms cadence,
  *     0.5C ADC deadband — prevents 10 ms noise ratcheting straight to 220 MHz). */
 
 static const ULONG     g_Sm8550GpuOppLvl[8] = { 2u, 3u, 4u, 5u, 6u, 7u, 8u, 9u };
@@ -5090,7 +5188,7 @@ static ULONG HwFreqToOppIdx(ULONGLONG DesiredHz, ULONG MaxAllowedOpp)
     return idx;
 }
 
-/* Mainline sm8550.dtsi gpuss-0..7-thermal (TSENS2 sensors 1..8) -> A740GpuThermalStep */
+/* Mainline sm8550.dtsi gpuss-0..7-thermal (TSENS2 sensors 1..8) -> A740GpuThermalStepProfile */
 static BOOLEAN HwUpdateGpuThermalLocked(PLONG OutPeakMc)
 {
     LONG peak = 20000;
@@ -5124,7 +5222,8 @@ static BOOLEAN HwUpdateGpuThermalLocked(PLONG OutPeakMc)
         ? ((uint64_t)now.QuadPart * 1000ULL) / (uint64_t)freq.QuadPart
         : 0ULL;
     uint32_t cool = 0u;
-    int passive = A740GpuThermalStep(&g_GpuThermState, (int32_t)peak, nowMs, &cool);
+    uint32_t profile = (uint32_t)InterlockedCompareExchange(&g_GpuThermProfile, 0, 0);
+    int passive = A740GpuThermalStepProfile(&g_GpuThermState, (int32_t)peak, nowMs, profile, &cool);
     g_GpuCoolState = (ULONG)cool;
     if (OutPeakMc) *OutPeakMc = peak;
     return passive ? TRUE : FALSE;

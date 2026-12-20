@@ -172,7 +172,7 @@ static inline int A740RingFull(A740_RING_WAIT *w, uint64_t now100ns,
 #define A740_GPU_TRIP_HYST_MC               2000
 #define A740_GPU_TREND_DEADBAND_MC          500
 #define A740_GPU_TRIP0_MAX_COOL             4u   /* Hold >= 401 MHz floor below 90C hot trip */
-#define A740_GPU_MAX_COOL_STATE             7u   /* Full 220 MHz safety floor at >= 90C hot trip */
+#define A740_GPU_MAX_COOL_STATE             7u   /* Full 220 MHz safety floor at trip1 */
 #define A740_INACTIVE_PERIOD_MS             600u
 #define A740_DFSO_UPTHRESHOLD               28ULL
 #define A740_DFSO_DOWNDIFFERENTIAL          10ULL
@@ -449,8 +449,14 @@ void     A740BuildDdrBwEntry(uint32_t bw_kbps,
 /* Mainline Linux sm8550.dtsi + a6xx_gmu.c a6xx_gmu_acd_probe() HFI_H2F_MSG_ACD (msg 7) payload builder */
 void     A740BuildSm8550AcdPayload(uint32_t out_pay[A740_HFI_ACD_PAYLOAD_DWORDS]);
 
-/* Mainline SM8550 smooth two-tier GPU thermal governor (trip0=85C passive, trip1=90C hot,
- * 2C hysteresis, 0.5C ADC noise deadband, 100 ms passive poll cadence). Pure C & host-testable. */
+/* Profile 0 retains the mainline thresholds and 100 ms passive cadence. */
+typedef struct _A740_GPU_THERMAL_PROFILE {
+    int32_t  trip0_mc;
+    int32_t  trip1_mc;
+    int32_t  hyst_mc;
+    uint32_t trip0_max_cool;
+} A740_GPU_THERMAL_PROFILE;
+
 typedef struct _A740_GPU_THERMAL_STATE {
     int32_t  prev_peak_mc;
     uint64_t last_step_ms;
@@ -458,8 +464,12 @@ typedef struct _A740_GPU_THERMAL_STATE {
     uint8_t  init;
     uint8_t  trip0_active;
     uint8_t  trip1_active;
-    uint8_t  reserved0;
+    uint8_t  profile;
 } A740_GPU_THERMAL_STATE;
+
+const A740_GPU_THERMAL_PROFILE *A740GpuThermalGetProfile(uint32_t profile);
+int  A740GpuThermalStepProfile(A740_GPU_THERMAL_STATE *st, int32_t peak_mc,
+                               uint64_t now_ms, uint32_t profile, uint32_t *out_cool_state);
 
 void A740GpuThermalReset(A740_GPU_THERMAL_STATE *st);
 int  A740GpuThermalStep(A740_GPU_THERMAL_STATE *st, int32_t peak_mc,
