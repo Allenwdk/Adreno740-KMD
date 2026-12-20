@@ -73,6 +73,8 @@ typedef struct bo {
     A740_ALLOCATION *WsiAllocation;
     ULONG Handle, LastRing, LastFence, SubmitPins, Size, OwnerAsid, Madv, ConsumerFence;
     LONG LastWriteFence;
+    LONG LastWriteFenceByRing[4];
+    LONG LastWriteEpoch;
     int Refs, Mdl, PresentedDwmSubmitSeq, UntrackedAccess, HasVmBind, OnSharedList, DmaBufPins;
     __u64 ScanId;
 } A740_BO;
@@ -98,6 +100,9 @@ static int HwWedged(void) {return 0;}
 static int HwIsAdapterInD3(void) {return d3;}
 static int HwIsFenceDonePublic(ULONG f) {return f<=10;}
 static ULONG HwAsLastRingFence(A740_AS *as,ULONG r) {return as->ring[r];}
+static int DispRecoveryDrainReady(void) {return 1;}
+static ULONG HwMaxRingSubmittedFence(void) {return 0;}
+static ULONG HwRecoveryEpoch(void) {return 0;}
 static int SyncobjCheckPointLocked(A740_SYNCOBJ *s,ULONG pt,ULONG flags,ULONG *out) {
     assert(g_SyncLock && !pt && !flags && !out);
     if (reset) generation+=4;
@@ -118,7 +123,7 @@ static ULONG MsmBoLastFenceFast(A740_BO *b) {return b->LastFence;}
 
 CASES = r"""
 int main(void) {
-    struct topazgpu_escape packet={.magic=TOPAZGPU_ESC_MAGIC,.nr=0x1009,.size=16};
+    struct topazgpu_escape packet={.magic=TOPAZGPU_ESC_MAGIC,.nr=0x100A,.size=16};
     assert(!MsmValidateEscape(&packet) && sizeof(struct topazgpu_wsi_present_ready)==16);
     packet.size=15;
     assert(MsmValidateEscape(&packet)==-22);

@@ -2,6 +2,7 @@
 #pragma once
 #include "msm_drm_k.h"
 #include "adreno740_escape.h"
+#include "disp_ubwc.h"
 
 typedef struct _A740_SYNC_PT {
     __u64 Point;
@@ -102,10 +103,23 @@ static inline __u32 MsmScanoutResult(int lost, int valid, int busy)
 
 static inline int MsmPresentImage(const struct topazgpu_alloc *a, __u32 handle, __u64 size)
 {
-    return a->magic == TOPAZGPU_ALLOC_MAGIC &&
-           a->bo == handle && (a->flags & (TOPAZGPU_ALLOC_F_PRIMARY | TOPAZGPU_ALLOC_F_PRESENT)) &&
-           a->width && a->height && a->pitch &&
-           (__u64)a->bo_offset + (__u64)a->pitch * a->height <= size;
+    if (a->magic != TOPAZGPU_ALLOC_MAGIC ||
+        a->bo != handle || !(a->flags & (TOPAZGPU_ALLOC_F_PRIMARY | TOPAZGPU_ALLOC_F_PRESENT)) ||
+        !a->width || !a->height || !a->pitch) {
+        return 0;
+    }
+    if (a->flags & TOPAZGPU_ALLOC_F_UBWC) {
+        A740_DPU9_UBWC_LAYOUT lay;
+        if (a->bo_offset != 0u ||
+            !a740_dpu9_ubwc_format_supported(a->format) ||
+            !a740_dpu9_compute_ubwc4_rgb8888(a->width, a->height, &lay) ||
+            a->pitch != lay.pixel_pitch ||
+            (__u64)lay.total_bytes > size) {
+            return 0;
+        }
+        return 1;
+    }
+    return (__u64)a->bo_offset + (__u64)a->pitch * a->height <= size;
 }
 
 /* A hint alone does not prove the write targets this allocation. */

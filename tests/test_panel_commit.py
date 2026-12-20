@@ -43,6 +43,7 @@ typedef struct { LONG left,top,right,bottom; } RECT;
 typedef struct {
     ULONG Contiguous,ScatteredWc,OwnerAsid,IsCompositorBo;
     ULONG MdssIova,PresentedDwmSubmitSeq;
+    LONG IsUbwcScanout;
     uint64_t Size,ScanId;
     void *Mdl;
 } A740_BO;
@@ -51,6 +52,11 @@ typedef struct {
     struct { ULONG width,height,format,pitch,bo_offset,reserved[4]; } Desc;
     uint64_t Size;
 } A740_ALLOCATION;
+#define A740_HBB 16u
+static struct { ULONG hbb; } g_MdssUbwcState = { 16u };
+static BOOLEAN DispAllocHasUbwcHint(const A740_ALLOCATION *a) { (void)a; return FALSE; }
+static BOOLEAN DispResolveAllocUbwc(const A740_ALLOCATION *a, A740_DPU9_UBWC_LAYOUT *u) { (void)a; (void)u; return FALSE; }
+static BOOLEAN DispScanoutBusy(const A740_BO *b, BOOLEAN *w) { (void)b; (void)w; return FALSE; }
 static int BoIsWc(const A740_BO *bo) {return bo && (bo->Contiguous || bo->ScatteredWc);}
 static void MsmNotifyCompositorFlip(void) {assert(0);}
 typedef uint64_t ULONGLONG;
@@ -430,11 +436,11 @@ static void mpoCases(void) {
     assert(!g_MpoPendingScanBo[1] && g_MpoActiveScanBo[1]==&bottom);
     BOOLEAN diff,skip,replacing;
     flush=3;
-    assert(DispIsBoScanningWithFlipInFlight(&bottom,1,&diff,&skip,&replacing));
+    assert(DispIsBoScanningWithFlipInFlight(&bottom,0,1,&diff,&skip,&replacing));
     assert(diff && replacing && !skip && g_MpoLayerLatch[1].LatchedPresentId==22);
     assert(g_PanelScan[1].mask==0x307 && a740_scan_owns(&g_PanelScan[1],2));
     flush=0;
-    assert(!DispIsBoScanningWithFlipInFlight(&bottom,0,&diff,&skip,&replacing));
+    assert(!DispIsBoScanningWithFlipInFlight(&bottom,0,0,&diff,&skip,&replacing));
     assert(!g_MpoActiveScanBo[1] && !g_MpoActiveScanOwnerAsid[1] && g_LatchedFlipAddr.QuadPart==456);
     assert(g_MpoLayerLatch[0].LatchedPresentId==12 && g_MpoLayerLatch[1].LatchedPresentId==23);
     assert(g_MpoLayerLatch[3].LatchedPresentId==34 && g_MpoLayerLatch[3].Active);
@@ -458,7 +464,7 @@ static void mpoCases(void) {
     assert(g_MpoFlush.DroppedSeq==flip.Seq && !g_MpoFlush.RetrySeq && g_MpoLastCommittedSeq==12);
     assert(g_MpoPendingScanBo[1]==&bottom && g_MpoLayerLatch[0].LatchedPresentId==12);
     flush=0;
-    assert(DispIsBoScanningWithFlipInFlight(&bottom,0,&diff,&skip,&replacing));
+    assert(DispIsBoScanningWithFlipInFlight(&bottom,0,0,&diff,&skip,&replacing));
     assert(g_MpoActiveScanBo[1]==&bottom && g_MpoLayerLatch[0].LatchedPresentId==55);
     assert(!replacing && !diff);
     DispWaitBoNotScanning(&bottom,25,TRUE);
@@ -469,7 +475,7 @@ static void mpoCases(void) {
     g_MpoLayerSeq+=2;
     assert(DispSnapshotPanelFlip(&flip) && flip.Count==1 && flip.Alloc==&game);
     assert(DispFlipCpuBuffer(&flip,0) && g_MpoLastCommittedSeq==16);
-    assert(!DispIsBoScanningWithFlipInFlight(&bottom,0,&diff,&skip,&replacing));
+    assert(!DispIsBoScanningWithFlipInFlight(&bottom,0,0,&diff,&skip,&replacing));
     g_MpoLayerSeq+=2;
     assert(DispSnapshotPanelFlip(&flip));
     unsigned before=writes;
@@ -591,7 +597,8 @@ if __name__ == "__main__":
                       "static VOID DispNoteConsumer(", "static VOID DispArmPrimary(", "static VOID DispTrackPanelFlipLocked(",
                       "static BOOLEAN DispPanelFlipCurrent(", "static BOOLEAN DispFlipCpuBuffer(",
                       "static VOID DispPanelUpdateLatchesLocked(", "static BOOLEAN DispIsBoScanningWithFlipInFlight(",
-                      "static VOID DispRevertToSplashFbEx(", "VOID DispWaitBoNotScanning(",
+                      "static VOID DispRevertToSplashFbEx(", "static BOOLEAN DispWaitScanoutRelease(",
+                      "VOID DispWaitBoNotScanning(",
                       "static BOOLEAN DispMpoSnapshotLayers(", "static BOOLEAN DispMpoOpaquePrimary(",
                       "static BOOLEAN DispSnapshotPanelFlip(", "static VOID DispAcknowledgePanelFlip(",
                       "static VOID DispAbortPanelStage(",

@@ -176,6 +176,9 @@ typedef struct _A740_BO {
     volatile LONG PresentedDwmSubmitSeq;
     volatile LONG DisplaySeen; /* Only objects dispatched to a target need a display snapshot. */
     volatile LONG LastWriteFence;
+    volatile LONG LastWriteFenceByRing[A740_NR_RINGS]; /* Per-ring producer write fences (prevents cross-ring preemption races!) */
+    volatile LONG LastWriteEpoch; /* HwRecoveryEpoch() when LastWriteFenceByRing was stamped */
+    volatile LONG IsUbwcScanout;  /* 1 once BO has been dispatched to DPU9 UBWC 4.0 scanout */
     volatile LONG UntrackedAccess;
     ULONG      MdssIova;    /* Cached 32-bit MDSS SMMU Stage-1 IOVA (0x40000000..0x7FFFFFFF), 0 if unmapped */
     USHORT     OwnerAsid;
@@ -380,13 +383,15 @@ BOOLEAN   HwIsFenceDonePublic(ULONG Fence);
 ULONG     HwLastSubmittedFence(VOID);
 ULONG     HwQueueTag(ULONG Prio);
 ULONG     HwRingLastSubmittedFence(ULONG Ring);
+ULONG     HwRecoveryEpoch(VOID);
+ULONG     HwMaxRingSubmittedFence(VOID);
 BOOLEAN   HwWaitFenceEx(ULONG Fence, ULONG TimeoutMs, BOOLEAN WedgeOnTimeout);
 BOOLEAN   HwWaitFence(ULONG Fence, ULONG TimeoutMs);
 NTSTATUS  HwSubmit(const ULONGLONG *IbIova, const ULONG *IbDwords, ULONG Count, PULONG Fence);
 NTSTATUS  HwSubmitPrio(ULONG Prio, const ULONGLONG *IbIova, const ULONG *IbDwords, ULONG Count, PULONG Fence);
 /* Sampled per-call durations in 100 ns units. */
 typedef struct {
-    ULONGLONG Inputs, BoLock, CrossLock, Peer, HwLock, Space, Hw;
+    ULONGLONG Inputs, BoLock, CrossLock, Peer, HwLock, Space, Hw, Scanout;
     ULONG PeerMask, QueueTag, FifoInputs, InputMiss, WsiImages;
 } A740_SUBMIT_TIMING;
 
@@ -533,7 +538,11 @@ VOID     DispGetPostInfo(DXGK_DISPLAY_INFORMATION *Info);
 VOID     DispAllocDestroyed(A740_ALLOCATION *Al);
 BOOLEAN  DispScanoutBusy(const A740_BO *Bo, PBOOLEAN VsyncWake);
 VOID     DispWaitBoNotScanning(A740_BO *Bo, ULONG TimeoutMs, BOOLEAN AllowNoFlipSkip);
+BOOLEAN  DispWaitBoNotScanningForWrite(A740_BO *Bo);
 BOOLEAN  DispIsOwnerAsidScanning(USHORT OwnerAsid);
+VOID     DispGetUbwcInfo(struct topazgpu_dpu_ubwc_info *Out);
+VOID     DispNoteGpuRecovery(ULONG Epoch, ULONG SubmittedWatermark);
+BOOLEAN  DispRecoveryDrainReady(VOID);
 VOID     DispScanoutLock(VOID);
 VOID     DispScanoutUnlock(VOID);
 VOID     DispVsyncEnable(BOOLEAN Enable);

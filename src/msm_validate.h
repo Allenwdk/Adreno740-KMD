@@ -88,6 +88,7 @@ static __inline int MsmValidateEscape(const struct topazgpu_escape *e)
     case TOPAZGPU_NR_WSI_PRESENT_READY:
         return e->size == sizeof(struct topazgpu_wsi_present_ready) ? 0 : -22;
     OP(TOPAZGPU_NR_PANEL_SCALING, topazgpu_panel_scaling);
+    OP(TOPAZGPU_NR_DPU_UBWC_INFO, topazgpu_dpu_ubwc_info);
     OP(TOPAZGPU_NR_GET_MEM_STATS, topazgpu_mem_stats);
     OP(TOPAZGPU_NR_GEM_CLOSE, drm_gem_close);
     OP(TOPAZGPU_NR_GEM_FLINK, drm_gem_flink);

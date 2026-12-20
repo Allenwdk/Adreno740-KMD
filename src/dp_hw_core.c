@@ -2513,6 +2513,94 @@ void a740_dpu9_dp_flip_dual(const A740_DP_HW_IO *io, uint32_t fb_pa_32, uint32_t
     hw_wr32(io, A740_DP_MMIO_MDP, DPU9_CTL2_OFFSET + DPU9_CTL_FLUSH, (1U << 11)); /* DMA0 */
 }
 
+void a740_dpu9_dp_flip_dual_linear(const A740_DP_HW_IO *io, uint32_t fb_pa_32, uint32_t stride_bytes,
+                                   uint32_t active_width, uint32_t active_height,
+                                   uint32_t src_format, uint32_t src_unpack,
+                                   int dual_lm, int full_teardown)
+{
+    (void)dual_lm;
+    if (!io || fb_pa_32 == 0U || stride_bytes == 0U) return;
+    if (full_teardown) {
+        if (active_width > 0U && active_height > 0U) {
+            hw_wr32(io, A740_DP_MMIO_MDP, DPU9_SSPP_DMA0_OFFSET + DPU9_SSPP_SRC_IMG_SIZE,
+                    ((active_height & 0xFFFFU) << 16) | (active_width & 0xFFFFU));
+        }
+        hw_wr32(io, A740_DP_MMIO_MDP, DPU9_SSPP_DMA0_OFFSET + DPU9_SSPP_SRC_XY, 0U);
+        hw_wr32(io, A740_DP_MMIO_MDP, DPU9_SSPP_DMA0_OFFSET + DPU9_SSPP_SRC1_ADDR, 0U);
+        hw_wr32(io, A740_DP_MMIO_MDP, DPU9_SSPP_DMA0_OFFSET + DPU9_SSPP_SRC2_ADDR, 0U);
+        hw_wr32(io, A740_DP_MMIO_MDP, DPU9_SSPP_DMA0_OFFSET + DPU9_SSPP_SRC3_ADDR, 0U);
+        hw_wr32(io, A740_DP_MMIO_MDP, DPU9_SSPP_DMA0_OFFSET + DPU9_SSPP_SRC_YSTRIDE1, 0U);
+        hw_wr32(io, A740_DP_MMIO_MDP, DPU9_SSPP_DMA0_OFFSET + DPU9_SSPP_SRC_FORMAT,
+                src_format ? (src_format & ~DPU9_SRC_FMT_FETCH_UBWC) : DPU9_FMT_XRGB8888);
+        hw_wr32(io, A740_DP_MMIO_MDP, DPU9_SSPP_DMA0_OFFSET + DPU9_SSPP_SRC_UNPACK_PATTERN,
+                src_unpack ? src_unpack : DPU9_UNPACK_BGRX);
+        hw_wr32(io, A740_DP_MMIO_MDP, DPU9_SSPP_DMA0_OFFSET + DPU9_SSPP_UBWC_STATIC_CTRL, 0U);
+        hw_wr32(io, A740_DP_MMIO_MDP, DPU9_SSPP_DMA0_OFFSET + DPU9_SSPP_FETCH_CONFIG, DPU9_FETCH_CFG_RESET);
+        hw_wr32(io, A740_DP_MMIO_MDP, DPU9_SSPP_DMA0_OFFSET + DPU9_SSPP_SRC_OP_MODE, DPU9_SRC_OP_PE_OVERRIDE);
+        hw_wr32(io, A740_DP_MMIO_MDP, DPU9_SSPP_DMA0_OFFSET + DPU9_SSPP_UBWC_ERROR_STATUS, DPU9_UBWC_ERR_CLEAR_BIT);
+    }
+    a740_dpu9_dp_flip_dual(io, fb_pa_32, stride_bytes, active_width, 0);
+}
+
+void a740_dpu9_dp_flip_dual_ubwc(const A740_DP_HW_IO *io, uint32_t base_iova,
+                                 uint32_t pixel_offset, uint32_t pixel_pitch, uint32_t flag_pitch,
+                                 uint32_t active_width, uint32_t active_height,
+                                 uint32_t src_format, uint32_t hbb,
+                                 int dual_lm, int full_setup)
+{
+    uint32_t pix_addr;
+    (void)dual_lm;
+    if (!io || base_iova == 0U || pixel_offset < 4096U || (pixel_offset & 4095U) != 0U ||
+        pixel_pitch == 0U || flag_pitch == 0U || active_width < 16U || active_height == 0U) {
+        return;
+    }
+    if ((uint64_t)base_iova + (uint64_t)pixel_offset > 0xFFFFFFFFULL) {
+        return;
+    }
+    pix_addr = base_iova + pixel_offset;
+    if (full_setup) {
+        uint32_t fmt = (src_format ? src_format : DPU9_FMT_XRGB8888) | DPU9_SRC_FMT_FETCH_UBWC;
+        hw_wr32(io, A740_DP_MMIO_MDP, DPU9_SSPP_DMA0_OFFSET + DPU9_SSPP_SRC_IMG_SIZE,
+                ((active_height & 0xFFFFU) << 16) | (active_width & 0xFFFFU));
+        hw_wr32(io, A740_DP_MMIO_MDP, DPU9_SSPP_DMA0_OFFSET + DPU9_SSPP_SRC_XY, 0U);
+        hw_wr32(io, A740_DP_MMIO_MDP, DPU9_SSPP_DMA0_OFFSET + DPU9_SSPP_SRC1_ADDR, 0U);
+        hw_wr32(io, A740_DP_MMIO_MDP, DPU9_SSPP_DMA0_OFFSET + DPU9_SSPP_SRC3_ADDR, 0U);
+        hw_wr32(io, A740_DP_MMIO_MDP, DPU9_SSPP_DMA0_OFFSET + DPU9_SSPP_SRC_FORMAT, fmt);
+        hw_wr32(io, A740_DP_MMIO_MDP, DPU9_SSPP_DMA0_OFFSET + DPU9_SSPP_SRC_UNPACK_PATTERN, DPU9_UNPACK_UBWC_WZYX);
+        hw_wr32(io, A740_DP_MMIO_MDP, DPU9_SSPP_DMA0_OFFSET + DPU9_SSPP_UBWC_STATIC_CTRL, DPU9_UBWC_STATIC_CTRL_RGB40);
+        hw_wr32(io, A740_DP_MMIO_MDP, DPU9_SSPP_DMA0_OFFSET + DPU9_SSPP_FETCH_CONFIG,
+                a740_dpu9_encode_fetch_config(hbb ? hbb : DPU9_UBWC_DEFAULT_HBB));
+        hw_wr32(io, A740_DP_MMIO_MDP, DPU9_SSPP_DMA0_OFFSET + DPU9_SSPP_SRC_OP_MODE,
+                DPU9_SRC_OP_BWC_EN | DPU9_SRC_OP_PE_OVERRIDE);
+        hw_wr32(io, A740_DP_MMIO_MDP, DPU9_SSPP_DMA0_OFFSET + DPU9_SSPP_UBWC_ERROR_STATUS, DPU9_UBWC_ERR_CLEAR_BIT);
+    }
+    hw_wr32(io, A740_DP_MMIO_MDP, DPU9_SSPP_DMA0_OFFSET + DPU9_SSPP_SRC0_ADDR, pix_addr);
+    hw_wr32(io, A740_DP_MMIO_MDP, DPU9_SSPP_DMA0_OFFSET + DPU9_SSPP_SRC2_ADDR, base_iova);
+    hw_wr32(io, A740_DP_MMIO_MDP, DPU9_SSPP_DMA0_OFFSET + DPU9_SSPP_SRC_YSTRIDE0, pixel_pitch & 0xFFFFU);
+    hw_wr32(io, A740_DP_MMIO_MDP, DPU9_SSPP_DMA0_OFFSET + DPU9_SSPP_SRC_YSTRIDE1, flag_pitch & 0xFFFFU);
+    hw_wr32(io, A740_DP_MMIO_MDP, DPU9_CTL2_OFFSET + DPU9_CTL_FLUSH, (1U << 11)); /* DMA0 */
+}
+
+uint32_t a740_dpu9_dp_observe_ubwc_errors(const A740_DP_HW_IO *io, int dual_lm,
+                                          A740_UBWC_ERR_STATE *err_state)
+{
+    uint32_t err;
+    (void)dual_lm;
+    if (!io || !io->rd32 || !io->wr32) {
+        return 0U;
+    }
+    err = hw_rd32(io, A740_DP_MMIO_MDP, DPU9_SSPP_DMA0_OFFSET + DPU9_SSPP_UBWC_ERROR_STATUS);
+    if (err != 0U) {
+        if (err_state) {
+            (void)a740_ubwc_err_observe(err_state, A740_UBWC_PIPE_DP_VIG2, err);
+        }
+        hw_wr32(io, A740_DP_MMIO_MDP, DPU9_SSPP_DMA0_OFFSET + DPU9_SSPP_UBWC_ERROR_STATUS,
+                DPU9_UBWC_ERR_CLEAR_BIT);
+        return 1U;
+    }
+    return 0U;
+}
+
 void a740_dpu9_dp_flip(const A740_DP_HW_IO *io, uint32_t fb_pa_32, uint32_t stride_bytes)
 {
     a740_dpu9_dp_flip_dual(io, fb_pa_32, stride_bytes, 0U, 0);
@@ -2563,19 +2651,29 @@ void a740_dpu9_dp_disable(const A740_DP_HW_IO *io)
 
 static void dpu9_dp_setup_sspp(const A740_DP_HW_IO *io, uint32_t sspp_off,
                                uint32_t w, uint32_t h,
+                               uint32_t full_w, uint32_t full_h,
                                uint32_t fb_pa_32, uint32_t stride_bytes)
 {
     uint32_t hw_wh = (h << 16) | w;
+    uint32_t img_wh = (full_h << 16) | full_w;
 
     hw_wr32(io, A740_DP_MMIO_MDP, sspp_off + DPU9_SSPP_SRC_SIZE, hw_wh);
+    hw_wr32(io, A740_DP_MMIO_MDP, sspp_off + DPU9_SSPP_SRC_IMG_SIZE, img_wh);
     hw_wr32(io, A740_DP_MMIO_MDP, sspp_off + DPU9_SSPP_SRC_XY, 0U);
     hw_wr32(io, A740_DP_MMIO_MDP, sspp_off + DPU9_SSPP_OUT_SIZE, hw_wh);
     hw_wr32(io, A740_DP_MMIO_MDP, sspp_off + DPU9_SSPP_OUT_XY, 0U);
     hw_wr32(io, A740_DP_MMIO_MDP, sspp_off + DPU9_SSPP_SRC0_ADDR, fb_pa_32);
+    hw_wr32(io, A740_DP_MMIO_MDP, sspp_off + DPU9_SSPP_SRC1_ADDR, 0U);
+    hw_wr32(io, A740_DP_MMIO_MDP, sspp_off + DPU9_SSPP_SRC2_ADDR, 0U);
+    hw_wr32(io, A740_DP_MMIO_MDP, sspp_off + DPU9_SSPP_SRC3_ADDR, 0U);
     hw_wr32(io, A740_DP_MMIO_MDP, sspp_off + DPU9_SSPP_SRC_YSTRIDE0, stride_bytes);
+    hw_wr32(io, A740_DP_MMIO_MDP, sspp_off + DPU9_SSPP_SRC_YSTRIDE1, 0U);
     hw_wr32(io, A740_DP_MMIO_MDP, sspp_off + DPU9_SSPP_SRC_FORMAT, DPU9_FMT_XRGB8888);
     hw_wr32(io, A740_DP_MMIO_MDP, sspp_off + DPU9_SSPP_SRC_UNPACK_PATTERN, DPU9_UNPACK_BGRX);
-    hw_wr32(io, A740_DP_MMIO_MDP, sspp_off + DPU9_SSPP_SRC_OP_MODE, (1U << 31)); /* PE_OVERRIDE */
+    hw_wr32(io, A740_DP_MMIO_MDP, sspp_off + DPU9_SSPP_UBWC_STATIC_CTRL, 0U);
+    hw_wr32(io, A740_DP_MMIO_MDP, sspp_off + DPU9_SSPP_FETCH_CONFIG, DPU9_FETCH_CFG_RESET);
+    hw_wr32(io, A740_DP_MMIO_MDP, sspp_off + DPU9_SSPP_SRC_OP_MODE, DPU9_SRC_OP_PE_OVERRIDE);
+    hw_wr32(io, A740_DP_MMIO_MDP, sspp_off + DPU9_SSPP_UBWC_ERROR_STATUS, DPU9_UBWC_ERR_CLEAR_BIT);
     hw_wr32(io, A740_DP_MMIO_MDP, sspp_off + DPU9_SSPP_DECIMATION_CONFIG, 0U);
     hw_wr32(io, A740_DP_MMIO_MDP, sspp_off + DPU9_SSPP_MULTIRECT_OPMODE, 0U);
 
@@ -2652,12 +2750,12 @@ int a740_dpu9_dp_setup_pipeline(const A740_DP_HW_IO *io, const A740_DP_TIMING *t
     hw_wr32(io, A740_DP_MMIO_MDP, DPU9_MDP_DP_PHY_INTF_SEL, (1U << 0) | (1U << 6));
 
     /* 2. SSPP VIG2 (+ VIG3 for dual-LM > 2560px) + Layer Mixers LM2 (+ LM3) + MERGE_3D_1 */
-    dpu9_dp_setup_sspp(io, DPU9_SSPP_VIG2_OFFSET, left_w, h, fb_pa_32, stride_bytes);
+    dpu9_dp_setup_sspp(io, DPU9_SSPP_VIG2_OFFSET, left_w, h, w, h, fb_pa_32, stride_bytes);
     dpu9_dp_setup_lm(io, DPU9_LM2_OFFSET, left_w, h, 0);
 
     if (dual_lm) {
         uint32_t right_pa = fb_pa_32 + (left_w * 4U);
-        dpu9_dp_setup_sspp(io, DPU9_SSPP_VIG3_OFFSET, right_w, h, right_pa, stride_bytes);
+        dpu9_dp_setup_sspp(io, DPU9_SSPP_VIG3_OFFSET, right_w, h, w, h, right_pa, stride_bytes);
         dpu9_dp_setup_lm(io, DPU9_LM3_OFFSET, right_w, h, 1);
         hw_wr32(io, A740_DP_MMIO_MDP, DPU9_MERGE_3D_1_OFFSET + DPU9_MERGE_3D_MUX, 0U);
         hw_wr32(io, A740_DP_MMIO_MDP, DPU9_MERGE_3D_1_OFFSET + DPU9_MERGE_3D_MODE,
@@ -2786,6 +2884,138 @@ void a740_dpu9_dp_flip_dual(const A740_DP_HW_IO *io, uint32_t fb_pa_32, uint32_t
     } else {
         hw_wr32(io, A740_DP_MMIO_MDP, DPU9_CTL2_OFFSET + DPU9_CTL_FLUSH, (1U << 2)); /* VIG2 */
     }
+}
+
+static void dpu9_dp_program_sspp_linear_mode(const A740_DP_HW_IO *io, uint32_t sspp_off,
+                                             uint32_t active_width, uint32_t active_height,
+                                             uint32_t src_format, uint32_t src_unpack)
+{
+    if (active_width > 0U && active_height > 0U) {
+        hw_wr32(io, A740_DP_MMIO_MDP, sspp_off + DPU9_SSPP_SRC_IMG_SIZE,
+                ((active_height & 0xFFFFU) << 16) | (active_width & 0xFFFFU));
+    }
+    hw_wr32(io, A740_DP_MMIO_MDP, sspp_off + DPU9_SSPP_SRC_XY, 0U);
+    hw_wr32(io, A740_DP_MMIO_MDP, sspp_off + DPU9_SSPP_SRC1_ADDR, 0U);
+    hw_wr32(io, A740_DP_MMIO_MDP, sspp_off + DPU9_SSPP_SRC2_ADDR, 0U);
+    hw_wr32(io, A740_DP_MMIO_MDP, sspp_off + DPU9_SSPP_SRC3_ADDR, 0U);
+    hw_wr32(io, A740_DP_MMIO_MDP, sspp_off + DPU9_SSPP_SRC_YSTRIDE1, 0U);
+    hw_wr32(io, A740_DP_MMIO_MDP, sspp_off + DPU9_SSPP_SRC_FORMAT,
+            src_format ? (src_format & ~DPU9_SRC_FMT_FETCH_UBWC) : DPU9_FMT_XRGB8888);
+    hw_wr32(io, A740_DP_MMIO_MDP, sspp_off + DPU9_SSPP_SRC_UNPACK_PATTERN,
+            src_unpack ? src_unpack : DPU9_UNPACK_BGRX);
+    hw_wr32(io, A740_DP_MMIO_MDP, sspp_off + DPU9_SSPP_UBWC_STATIC_CTRL, 0U);
+    hw_wr32(io, A740_DP_MMIO_MDP, sspp_off + DPU9_SSPP_FETCH_CONFIG, DPU9_FETCH_CFG_RESET);
+    hw_wr32(io, A740_DP_MMIO_MDP, sspp_off + DPU9_SSPP_SRC_OP_MODE, DPU9_SRC_OP_PE_OVERRIDE);
+    hw_wr32(io, A740_DP_MMIO_MDP, sspp_off + DPU9_SSPP_UBWC_ERROR_STATUS, DPU9_UBWC_ERR_CLEAR_BIT);
+}
+
+void a740_dpu9_dp_flip_dual_linear(const A740_DP_HW_IO *io, uint32_t fb_pa_32, uint32_t stride_bytes,
+                                   uint32_t active_width, uint32_t active_height,
+                                   uint32_t src_format, uint32_t src_unpack,
+                                   int dual_lm, int full_teardown)
+{
+    if (!io || fb_pa_32 == 0U || stride_bytes == 0U) return;
+    if (full_teardown) {
+        dpu9_dp_program_sspp_linear_mode(io, DPU9_SSPP_VIG2_OFFSET,
+                                         active_width, active_height, src_format, src_unpack);
+        if (dual_lm && active_width >= 2U) {
+            dpu9_dp_program_sspp_linear_mode(io, DPU9_SSPP_VIG3_OFFSET,
+                                             active_width, active_height, src_format, src_unpack);
+        }
+    }
+    a740_dpu9_dp_flip_dual(io, fb_pa_32, stride_bytes, active_width, dual_lm);
+}
+
+static void dpu9_dp_program_sspp_ubwc_mode(const A740_DP_HW_IO *io, uint32_t sspp_off,
+                                           uint32_t src_x, uint32_t active_width, uint32_t active_height,
+                                           uint32_t src_format, uint32_t hbb)
+{
+    uint32_t fmt = (src_format ? src_format : DPU9_FMT_XRGB8888) | DPU9_SRC_FMT_FETCH_UBWC;
+    hw_wr32(io, A740_DP_MMIO_MDP, sspp_off + DPU9_SSPP_SRC_IMG_SIZE,
+            ((active_height & 0xFFFFU) << 16) | (active_width & 0xFFFFU));
+    hw_wr32(io, A740_DP_MMIO_MDP, sspp_off + DPU9_SSPP_SRC_XY, src_x & 0xFFFFU);
+    hw_wr32(io, A740_DP_MMIO_MDP, sspp_off + DPU9_SSPP_SRC1_ADDR, 0U);
+    hw_wr32(io, A740_DP_MMIO_MDP, sspp_off + DPU9_SSPP_SRC3_ADDR, 0U);
+    hw_wr32(io, A740_DP_MMIO_MDP, sspp_off + DPU9_SSPP_SRC_FORMAT, fmt);
+    hw_wr32(io, A740_DP_MMIO_MDP, sspp_off + DPU9_SSPP_SRC_UNPACK_PATTERN, DPU9_UNPACK_UBWC_WZYX);
+    hw_wr32(io, A740_DP_MMIO_MDP, sspp_off + DPU9_SSPP_UBWC_STATIC_CTRL, DPU9_UBWC_STATIC_CTRL_RGB40);
+    hw_wr32(io, A740_DP_MMIO_MDP, sspp_off + DPU9_SSPP_FETCH_CONFIG,
+            a740_dpu9_encode_fetch_config(hbb ? hbb : DPU9_UBWC_DEFAULT_HBB));
+    hw_wr32(io, A740_DP_MMIO_MDP, sspp_off + DPU9_SSPP_SRC_OP_MODE,
+            DPU9_SRC_OP_BWC_EN | DPU9_SRC_OP_PE_OVERRIDE);
+    hw_wr32(io, A740_DP_MMIO_MDP, sspp_off + DPU9_SSPP_UBWC_ERROR_STATUS, DPU9_UBWC_ERR_CLEAR_BIT);
+}
+
+void a740_dpu9_dp_flip_dual_ubwc(const A740_DP_HW_IO *io, uint32_t base_iova,
+                                 uint32_t pixel_offset, uint32_t pixel_pitch, uint32_t flag_pitch,
+                                 uint32_t active_width, uint32_t active_height,
+                                 uint32_t src_format, uint32_t hbb,
+                                 int dual_lm, int full_setup)
+{
+    uint32_t pix_addr;
+    if (!io || base_iova == 0U || pixel_offset < 4096U || (pixel_offset & 4095U) != 0U ||
+        pixel_pitch == 0U || flag_pitch == 0U || active_width < 16U || active_height == 0U) {
+        return;
+    }
+    if ((uint64_t)base_iova + (uint64_t)pixel_offset > 0xFFFFFFFFULL) {
+        return;
+    }
+    pix_addr = base_iova + pixel_offset;
+
+    if (full_setup) {
+        dpu9_dp_program_sspp_ubwc_mode(io, DPU9_SSPP_VIG2_OFFSET, 0U,
+                                       active_width, active_height, src_format, hbb);
+    }
+    hw_wr32(io, A740_DP_MMIO_MDP, DPU9_SSPP_VIG2_OFFSET + DPU9_SSPP_SRC0_ADDR, pix_addr);
+    hw_wr32(io, A740_DP_MMIO_MDP, DPU9_SSPP_VIG2_OFFSET + DPU9_SSPP_SRC2_ADDR, base_iova);
+    hw_wr32(io, A740_DP_MMIO_MDP, DPU9_SSPP_VIG2_OFFSET + DPU9_SSPP_SRC_YSTRIDE0, pixel_pitch & 0xFFFFU);
+    hw_wr32(io, A740_DP_MMIO_MDP, DPU9_SSPP_VIG2_OFFSET + DPU9_SSPP_SRC_YSTRIDE1, flag_pitch & 0xFFFFU);
+
+    if (dual_lm && active_width >= 2U) {
+        /* Dual-LM UBWC MUST share identical flag/pixel plane bases and use SRC_XY=half_w on VIG3! */
+        if (full_setup) {
+            dpu9_dp_program_sspp_ubwc_mode(io, DPU9_SSPP_VIG3_OFFSET, active_width / 2U,
+                                           active_width, active_height, src_format, hbb);
+        }
+        hw_wr32(io, A740_DP_MMIO_MDP, DPU9_SSPP_VIG3_OFFSET + DPU9_SSPP_SRC0_ADDR, pix_addr);
+        hw_wr32(io, A740_DP_MMIO_MDP, DPU9_SSPP_VIG3_OFFSET + DPU9_SSPP_SRC2_ADDR, base_iova);
+        hw_wr32(io, A740_DP_MMIO_MDP, DPU9_SSPP_VIG3_OFFSET + DPU9_SSPP_SRC_YSTRIDE0, pixel_pitch & 0xFFFFU);
+        hw_wr32(io, A740_DP_MMIO_MDP, DPU9_SSPP_VIG3_OFFSET + DPU9_SSPP_SRC_YSTRIDE1, flag_pitch & 0xFFFFU);
+        hw_wr32(io, A740_DP_MMIO_MDP, DPU9_CTL2_OFFSET + DPU9_CTL_FLUSH, (1U << 2) | (1U << 18)); /* VIG2 | VIG3 */
+    } else {
+        hw_wr32(io, A740_DP_MMIO_MDP, DPU9_CTL2_OFFSET + DPU9_CTL_FLUSH, (1U << 2)); /* VIG2 */
+    }
+}
+
+uint32_t a740_dpu9_dp_observe_ubwc_errors(const A740_DP_HW_IO *io, int dual_lm,
+                                          A740_UBWC_ERR_STATE *err_state)
+{
+    uint32_t hits = 0U;
+    uint32_t err;
+    if (!io || !io->rd32 || !io->wr32) {
+        return 0U;
+    }
+    err = hw_rd32(io, A740_DP_MMIO_MDP, DPU9_SSPP_VIG2_OFFSET + DPU9_SSPP_UBWC_ERROR_STATUS);
+    if (err != 0U) {
+        if (err_state) {
+            (void)a740_ubwc_err_observe(err_state, A740_UBWC_PIPE_DP_VIG2, err);
+        }
+        hw_wr32(io, A740_DP_MMIO_MDP, DPU9_SSPP_VIG2_OFFSET + DPU9_SSPP_UBWC_ERROR_STATUS,
+                DPU9_UBWC_ERR_CLEAR_BIT);
+        hits++;
+    }
+    if (dual_lm) {
+        err = hw_rd32(io, A740_DP_MMIO_MDP, DPU9_SSPP_VIG3_OFFSET + DPU9_SSPP_UBWC_ERROR_STATUS);
+        if (err != 0U) {
+            if (err_state) {
+                (void)a740_ubwc_err_observe(err_state, A740_UBWC_PIPE_DP_VIG3, err);
+            }
+            hw_wr32(io, A740_DP_MMIO_MDP, DPU9_SSPP_VIG3_OFFSET + DPU9_SSPP_UBWC_ERROR_STATUS,
+                    DPU9_UBWC_ERR_CLEAR_BIT);
+            hits++;
+        }
+    }
+    return hits;
 }
 
 void a740_dpu9_dp_disable(const A740_DP_HW_IO *io)

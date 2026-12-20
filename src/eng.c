@@ -207,6 +207,15 @@ static VOID Blt(const A740_CMD *C)
     if (C->Src == NULL || C->Dst == NULL) {
         return;
     }
+    if ((C->Src->Desc.flags & TOPAZGPU_ALLOC_F_UBWC) != 0u ||
+        (C->Dst->Desc.flags & TOPAZGPU_ALLOC_F_UBWC) != 0u) {
+        static LONG s_UbwcBltSkipLog = 0;
+        if (InterlockedIncrement(&s_UbwcBltSkipLog) <= 8) {
+            LogPrint("eng: skip linear CPU Blt on UBWC alloc srcFlags=0x%x dstFlags=0x%x\n",
+                     C->Src->Desc.flags, C->Dst->Desc.flags);
+        }
+        return;
+    }
     if (C->Src->Bo != NULL) {
         ULONG waitFence = MsmPresentFence(C->Src);
         if (waitFence != 0u && !HwIsFenceDonePublic(waitFence)) {
@@ -329,6 +338,9 @@ static VOID Fill(const A740_CMD *C)
     ULONG i, n = C->NumRects ? C->NumRects : 1u;
 
     if (C->Dst == NULL) {
+        return;
+    }
+    if ((C->Dst->Desc.flags & TOPAZGPU_ALLOC_F_UBWC) != 0u) {
         return;
     }
     d = View(C->Dst, C->DstSeg, C->DstAddr, &md);

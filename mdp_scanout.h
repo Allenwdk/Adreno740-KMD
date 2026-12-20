@@ -69,8 +69,8 @@ static inline uint32_t mdp_compute_dual_dsi_right_offset(uint32_t width, uint32_
 }
 
 static inline uint32_t mdp_sspp_unpack_for_format(uint32_t d3d_format, uint32_t orig_bgra_unpack) {
-    /* D3DDDIFMT_A8B8G8R8 (32) / D3DDDIFMT_X8B8G8R8 (33): RGBA in memory -> swap R(2) and B(1) */
-    if (d3d_format == 32U || d3d_format == 33U) {
+    /* D3DDDIFMT_A2B10G10R10 (31), A8B8G8R8 (32), X8B8G8R8 (33): RGBA in memory -> swap R(2) and B(1) */
+    if (d3d_format == 31U || d3d_format == 32U || d3d_format == 33U) {
         return DPU_SSPP_UNPACK_RGBA;
     }
     return (orig_bgra_unpack != 0U) ? orig_bgra_unpack : DPU_SSPP_UNPACK_BGRA;

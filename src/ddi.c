@@ -3371,7 +3371,7 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
         g_IoctlSlots[i].PendingRequest = NULL;
         g_IoctlSlots[i].Stopping = 0;
     }
-    LogPrint("==== Adreno 732 (SM7675 / uke) WDDM 2.7 KMD v2.19.4.13 (PoFx + GPU D3 + dual-DSI sleep + MDSS mmcx) ====\n");
+    LogPrint("==== Adreno 732 (SM7675 / uke) WDDM 2.7 KMD v2.19.9.1 (UBWC 4.0 + OpenCL + PoFx + GPU D3) ====\n");
     if (RegistryPath != NULL && RegistryPath->Buffer != NULL) {
         UNICODE_STRING subName;
         OBJECT_ATTRIBUTES oaSvc, oaParam;
@@ -3412,7 +3412,7 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
         }
     }
 #else
-    LogPrint("==== Adreno 740 WDDM 2.7 KMD v2.19.4.0 (VidMm BO) ====\n");
+    LogPrint("==== Adreno 740 WDDM 2.7 KMD v2.19.9.0 (VidMm BO) ====\n");
 #endif
     LogFlush();
     MsmInit();

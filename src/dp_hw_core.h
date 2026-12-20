@@ -15,6 +15,7 @@
 #include <stdint.h>
 #include <stddef.h>
 #include "dp.h"
+#include "disp_ubwc.h"
 
 /* QMP Combo v6 Sub-block Offsets (qmp_combo_offsets_v3 @ 0x088E8000) */
 #define QMP_V3_COM_BASE             0x0000U
@@ -216,11 +217,16 @@
 
 /* DPU 9.0 SSPP register offsets (dpu_hw_sspp.c) */
 #define DPU9_SSPP_SRC_SIZE                      0x000U
+#define DPU9_SSPP_SRC_IMG_SIZE                  0x004U
 #define DPU9_SSPP_SRC_XY                        0x008U
 #define DPU9_SSPP_OUT_SIZE                      0x00CU
 #define DPU9_SSPP_OUT_XY                        0x010U
 #define DPU9_SSPP_SRC0_ADDR                     0x014U
+#define DPU9_SSPP_SRC1_ADDR                     0x018U
+#define DPU9_SSPP_SRC2_ADDR                     0x01CU
+#define DPU9_SSPP_SRC3_ADDR                     0x020U
 #define DPU9_SSPP_SRC_YSTRIDE0                  0x024U
+#define DPU9_SSPP_SRC_YSTRIDE1                  0x028U
 #define DPU9_SSPP_SRC_FORMAT                    0x030U
 #define DPU9_SSPP_SRC_UNPACK_PATTERN            0x034U
 #define DPU9_SSPP_SRC_OP_MODE                   0x038U
@@ -369,4 +375,15 @@ void a740_dpu9_dp_flip_ex(const A740_DP_HW_IO *io, uint32_t fb_pa_32, uint32_t s
                           uint32_t active_width);
 void a740_dpu9_dp_flip_dual(const A740_DP_HW_IO *io, uint32_t fb_pa_32, uint32_t stride_bytes,
                             uint32_t active_width, int dual_lm);
+void a740_dpu9_dp_flip_dual_linear(const A740_DP_HW_IO *io, uint32_t fb_pa_32, uint32_t stride_bytes,
+                                   uint32_t active_width, uint32_t active_height,
+                                   uint32_t src_format, uint32_t src_unpack,
+                                   int dual_lm, int full_teardown);
+void a740_dpu9_dp_flip_dual_ubwc(const A740_DP_HW_IO *io, uint32_t base_iova,
+                                 uint32_t pixel_offset, uint32_t pixel_pitch, uint32_t flag_pitch,
+                                 uint32_t active_width, uint32_t active_height,
+                                 uint32_t src_format, uint32_t hbb,
+                                 int dual_lm, int full_setup);
+uint32_t a740_dpu9_dp_observe_ubwc_errors(const A740_DP_HW_IO *io, int dual_lm,
+                                          A740_UBWC_ERR_STATE *err_state);
 void a740_dpu9_dp_disable(const A740_DP_HW_IO *io);

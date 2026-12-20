@@ -3,7 +3,7 @@ Signature="$WINDOWS NT$"
 Class=Display
 ClassGuid={4D36E968-E325-11CE-BFC1-08002BE10318}
 Provider=%Provider%
-DriverVer   = 12/15/2026,2.19.4.0
+DriverVer   = 12/21/2026,2.19.9.0
 CatalogFile=Adreno740.cat
 PnpLockdown=1
 
@@ -24,6 +24,8 @@ adreno740_ogl.dll=1
 adreno740_ogl_freedreno.dll=1
 adreno740_ogl_zink.dll=1
 freedreno_icd.aarch64.json=1
+adreno740_opencl.dll=1
+OpenCL.dll=1
 adreno740_d3d11umd_x86.dll=1
 adreno740_d3d12umd_x86.dll=1
 vulkan_freedreno_x86.dll=1
@@ -31,6 +33,8 @@ adreno740_ogl_x86.dll=1
 adreno740_ogl_freedreno_x86.dll=1
 adreno740_ogl_zink_x86.dll=1
 freedreno_icd.x86.json=1
+adreno740_opencl_x86.dll=1
+OpenCL_x86.dll=1
 
 [Manufacturer]
 %Mfg%=Adreno740,NTarm64.10.0
@@ -56,6 +60,8 @@ adreno740_ogl.dll
 adreno740_ogl_freedreno.dll
 adreno740_ogl_zink.dll
 freedreno_icd.aarch64.json
+adreno740_opencl.dll
+OpenCL.dll
 
 [Adreno740_Umd32]
 adreno740_d3d11umd_x86.dll
@@ -65,6 +71,8 @@ adreno740_ogl_x86.dll
 adreno740_ogl_freedreno_x86.dll
 adreno740_ogl_zink_x86.dll
 freedreno_icd.x86.json
+adreno740_opencl_x86.dll
+OpenCL.dll,OpenCL_x86.dll
 
 [Adreno740_AddReg]
 HKR,,InstalledDisplayDrivers,0x00010000,"adreno740_d3d11umd","adreno740_d3d12umd"
@@ -87,6 +95,8 @@ HKR,,HardwareInformation.BiosString,0x00000000,"A740.SHENG.2026"
 HKR,,HardwareInformation.qwMemorySize,0x000B0001,0x00,0x00,0x00,0x40,0x00,0x00,0x00,0x00
 HKLM,"SOFTWARE\Khronos\Vulkan\Drivers","%11%\freedreno_icd.aarch64.json",0x00010001,0
 HKLM,"SOFTWARE\WOW6432Node\Khronos\Vulkan\Drivers","%16425%\freedreno_icd.x86.json",0x00010001,0
+HKLM,"SOFTWARE\Khronos\OpenCL\Vendors","%11%\adreno740_opencl.dll",0x00010001,0
+HKLM,"SOFTWARE\WOW6432Node\Khronos\OpenCL\Vendors","%16425%\adreno740_opencl_x86.dll",0x00010001,0
 
 [Adreno740_Inst.Services]
 AddService=Adreno740,0x00000002,Adreno740_Svc
