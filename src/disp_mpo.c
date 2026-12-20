@@ -180,6 +180,7 @@ int a740_mpo_is_supported_format(uint32_t d3d_fmt)
     case A740_MPO_FMT_UNKNOWN:
     case A740_MPO_FMT_A8R8G8B8:
     case A740_MPO_FMT_X8R8G8B8:
+    case A740_MPO_FMT_A2B10G10R10:
     case A740_MPO_FMT_A8B8G8R8:
     case A740_MPO_FMT_X8B8G8R8:
     case A740_MPO_FMT_NV12:
@@ -192,6 +193,7 @@ int a740_mpo_is_supported_format(uint32_t d3d_fmt)
 static int mpo_format_has_alpha(uint32_t d3d_fmt)
 {
     return (d3d_fmt == A740_MPO_FMT_A8R8G8B8 ||
+            d3d_fmt == A740_MPO_FMT_A2B10G10R10 ||
             d3d_fmt == A740_MPO_FMT_A8B8G8R8 ||
             d3d_fmt == A740_MPO_FMT_UNKNOWN) ? 1 : 0;
 }
@@ -201,7 +203,8 @@ static uint32_t mpo_format_unpack(uint32_t d3d_fmt)
     if (d3d_fmt == A740_MPO_FMT_NV12) {
         return DPU9_MPO_UNPACK_NV12;
     }
-    if (d3d_fmt == A740_MPO_FMT_A8B8G8R8 || d3d_fmt == A740_MPO_FMT_X8B8G8R8) {
+    if (d3d_fmt == A740_MPO_FMT_A2B10G10R10 ||
+        d3d_fmt == A740_MPO_FMT_A8B8G8R8 || d3d_fmt == A740_MPO_FMT_X8B8G8R8) {
         return DPU9_MPO_UNPACK_RGBA;
     }
     return DPU9_MPO_UNPACK_BGRA;
@@ -432,13 +435,12 @@ static void mpo_fill_hw_pipe(
         hp->ubwc_static_ctrl = 0U;
         hp->fetch_config     = DPU9_FETCH_CFG_RESET;
     } else if (hp->is_ubwc) {
-        uint32_t base_fmt = alpha_en ? DPU9_MPO_FMT_RGBA8888 : DPU9_MPO_FMT_RGBX8888;
-        hp->src_format       = base_fmt | DPU9_SRC_FMT_FETCH_UBWC;
+        hp->src_format       = a740_dpu9_src_format_for_d3d(format, alpha_en ? 1 : 0, 1);
         hp->src_unpack       = DPU9_UNPACK_UBWC_WZYX;
         hp->ubwc_static_ctrl = DPU9_UBWC_STATIC_CTRL_RGB40;
         hp->fetch_config     = a740_dpu9_encode_fetch_config(ubwc_hbb ? ubwc_hbb : DPU9_UBWC_DEFAULT_HBB);
     } else {
-        hp->src_format       = alpha_en ? DPU9_MPO_FMT_RGBA8888 : DPU9_MPO_FMT_RGBX8888;
+        hp->src_format       = a740_dpu9_src_format_for_d3d(format, alpha_en ? 1 : 0, 0);
         hp->src_unpack       = mpo_format_unpack(format);
         hp->ubwc_static_ctrl = 0U;
         hp->fetch_config     = DPU9_FETCH_CFG_RESET;
@@ -448,7 +450,8 @@ static void mpo_fill_hw_pipe(
     hp->pe_c1c2_req = is_yuv ? ((src_h / 2U) << 16) | (src_w / 2U) : hp->pe_c0_req;
 
     if (pd->is_vig) {
-        uint32_t op_mode = (1U << 14); /* !MSM_FORMAT_IS_DX (8-bit RGB/NV12) */
+        /* Mainline dpu_hw_util.c:377: BIT(14) (QSEED3_OP_MODE_BIT_14) is ONLY set when !MSM_FORMAT_IS_DX! */
+        uint32_t op_mode = a740_dpu9_ubwc_is_10bit_dx(format) ? 0U : (1U << 14);
         if (alpha_en) {
             op_mode |= (1U << 10) | (1U << 29); /* alpha_en | DPU_SCALE_ALPHA_BIL(1)<<29 */
         }

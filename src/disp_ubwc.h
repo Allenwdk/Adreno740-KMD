@@ -53,11 +53,12 @@ extern "C" {
 #define DPU9_FETCH_CFG_RESET          0x00000087U
 #define DPU9_UBWC_STATIC_CTRL_RGB40   (1U << 30)
 #define DPU9_UBWC_ERR_CLEAR_BIT       (1U << 31)
+#define DPU9_SRC_FMT_DX               (1U << 14) /* MSM_FORMAT_FLAG_DX (10-bit 2:10:10:10) */
 #define DPU9_SRC_FMT_FETCH_UBWC       (2U << 30) /* MDP_FETCH_UBWC */
 #define DPU9_SRC_OP_BWC_EN            (1U << 0)  /* MDSS_MDP_OP_BWC_EN */
 #define DPU9_SRC_OP_PE_OVERRIDE       (1U << 31) /* MDSS_MDP_OP_PE_OVERRIDE */
 /* Mainline mdp_format.c mdp_formats_ubwc[] + Mesa fd6_pipe2swap(TILE6_3, !mutable):
- * Both ARGB8888 (BGRA) and ABGR8888 (RGBA) UBWC 4.0 use canonical WZYX order
+ * ARGB8888/ABGR8888 and ABGR2101010/XBGR2101010 UBWC 4.0 all use canonical WZYX order
  * [C2_R_Cr=2, C0_G_Y=0, C1_B_Cb=1, C3_ALPHA=3] = 0x03010002. */
 #define DPU9_UNPACK_UBWC_WZYX         0x03010002U
 
@@ -69,7 +70,9 @@ extern "C" {
 #define A740_UBWC_META_F_WZYX         0x1U        /* Guaranteed canonical WZYX swap (!is_mutable) */
 
 #define A740_UBWC_ERR_LOCKOUT_LIMIT   16U
-#define A740_UBWC_MAX_PIPES           10U         /* VIG0..3 (0..3), DMA0..5 (4..9) */
+#define A740_UBWC_MAX_PIPES           10U         /* 0..7=Target 0 (VIG0..1,DMA0..5), 8..9=Target 1 DP (VIG2..3) */
+#define A740_UBWC_PIPE_DP_VIG2        8U
+#define A740_UBWC_PIPE_DP_VIG3        9U
 
 /* Mainline msm_mdss_6x_setup_ubwc() encoding for MDSS_UBWC_STATIC (0x0144). */
 static inline uint32_t a740_dpu9_encode_mdss_ubwc_static(
@@ -215,11 +218,33 @@ static inline uint32_t a740_ubwc_align_up(uint32_t v, uint32_t a)
     return (v + a - 1U) & ~(a - 1U);
 }
 
-/* Only 32-bit 4-bpp 8888 RGB formats are enabled for direct UBWC 4.0 scanout. */
+/* 10-bit 2:10:10:10 DX flag check (D3DDDIFMT_A2B10G10R10 = 31 -> DRM_FORMAT_ABGR2101010). */
+static inline int a740_dpu9_ubwc_is_10bit_dx(uint32_t d3d_fmt)
+{
+    return (d3d_fmt == 31U /* D3DDDIFMT_A2B10G10R10 */) ? 1 : 0;
+}
+
+/* Mainline SSPP_SRC_FORMAT encoder for 32-bpp 8888 and 10-bit A2B10G10R10 (linear & UBWC 4.0). */
+static inline uint32_t a740_dpu9_src_format_for_d3d(uint32_t d3d_fmt, int alpha_en, int is_ubwc)
+{
+    uint32_t fmt = alpha_en ? 0x000237FFU : 0x000236FFU;
+    if (a740_dpu9_ubwc_is_10bit_dx(d3d_fmt)) {
+        fmt |= DPU9_SRC_FMT_DX;
+    }
+    if (is_ubwc) {
+        fmt |= DPU9_SRC_FMT_FETCH_UBWC;
+    }
+    return fmt;
+}
+
+/* 32-bpp 4-byte single-plane RGB formats supported on SM8550 DPU 9.0 UBWC 4.0
+ * (mainline mdp_formats_ubwc[]: ARGB8888/XRGB8888/ABGR8888/XBGR8888/ABGR2101010/XBGR2101010;
+ *  FP16 is explicitly unsupported on DPU 9.0 UBWC per dpu_hw_sspp.c). */
 static inline int a740_dpu9_ubwc_format_supported(uint32_t d3d_fmt)
 {
     return (d3d_fmt == 21U /* A8R8G8B8 */ ||
             d3d_fmt == 22U /* X8R8G8B8 */ ||
+            d3d_fmt == 31U /* A2B10G10R10 */ ||
             d3d_fmt == 32U /* A8B8G8R8 */ ||
             d3d_fmt == 33U /* X8B8G8R8 */) ? 1 : 0;
 }

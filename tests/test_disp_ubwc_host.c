@@ -14,6 +14,7 @@
 #include "../src/msm_present.h"
 #include "../src/disp_ubwc.h"
 #include "../src/disp_mpo.h"
+#include "../src/dp_hw_core.h"
 
 /* ---------------- Mock MDSS global MMIO (0x0AE00000) ---------------- */
 
@@ -532,9 +533,184 @@ static void test_fences_and_escape_abi(void)
     assert(MsmExplicitProducer(&a, 7u, 25067520u, 42u, 0, 0) == 0); /* unknown format=0 rejected */
     a.format = A740_MPO_FMT_A8R8G8B8;
     assert(MsmExplicitProducer(&a, 7u, 25067520u, 42u, 0, 0) == 1);
+    a.format = A740_MPO_FMT_A2B10G10R10;
+    assert(MsmExplicitProducer(&a, 7u, 25067520u, 42u, 0, 0) == 1); /* 10-bit A2B10G10R10 UBWC */
     assert(MsmExplicitProducer(&a, 7u, 25067519u, 42u, 0, 0) == 0); /* truncated UBWC BO */
     a.bo_offset = 4096u;
     assert(MsmExplicitProducer(&a, 7u, 25067520u + 4096u, 42u, 0, 0) == 0); /* non-zero offset */
+}
+
+/* ---------------- Test 7: 10-bit A2B10G10R10 DX UBWC 4.0 & QSEED4 DX OP_MODE ---------------- */
+
+static void test_10bit_dx_ubwc_and_qseed4(void)
+{
+    MOCK_MDP mdp;
+    A740_MPO_LUT_CACHE lut;
+    A740_MPO_HW_IO io = { &mdp, mock_mdp_rd32, mock_mdp_wr32, &lut };
+    A740_MPO_FRAME_PLAN prev, plan;
+    A740_MPO_COMMIT_RESULT cRes;
+    uint32_t v;
+
+    assert(a740_dpu9_ubwc_format_supported(A740_MPO_FMT_A2B10G10R10) == 1);
+    assert(a740_dpu9_ubwc_is_10bit_dx(A740_MPO_FMT_A2B10G10R10) == 1);
+    assert(a740_dpu9_ubwc_is_10bit_dx(A740_MPO_FMT_A8R8G8B8) == 0);
+    /* FP16 (D3DDDIFMT_A16B16G16R16F = 113) is explicitly unsupported on DPU9 UBWC */
+    assert(a740_dpu9_ubwc_format_supported(113u) == 0);
+
+    assert(a740_dpu9_src_format_for_d3d(A740_MPO_FMT_A2B10G10R10, 0, 1) == 0x800276FFU);
+    assert(a740_dpu9_src_format_for_d3d(A740_MPO_FMT_A2B10G10R10, 1, 1) == 0x800277FFU);
+    assert(a740_dpu9_src_format_for_d3d(A740_MPO_FMT_A2B10G10R10, 0, 0) == 0x000276FFU);
+
+    /* 10-bit A2B10G10R10 QSEED4-scaled UBWC: 1920x1080 -> 3048x2032 */
+    memset(&mdp, 0, sizeof(mdp));
+    memset(&lut, 0, sizeof(lut));
+    memset(&prev, 0, sizeof(prev));
+    A740_MPO_PLANE_IN p10 = make_ubwc_plane(0u, 1920u, 1080u, 3048u, 2032u,
+                                            A740_MPO_FMT_A2B10G10R10, 0x46000000u);
+    assert(a740_mpo_plan_frame(&p10, 1u, 3048u, 2032u, 1u, 0u, 0u, 1u, &plan, NULL) == 1);
+    assert(plan.pipe_count == 2u);
+    assert(plan.pipes[0].is_ubwc == 1u && plan.pipes[0].scaler_en == 1u);
+    assert(plan.pipes[0].src_format == 0x800276FFU);
+    assert(plan.pipes[0].src_unpack == DPU9_UNPACK_UBWC_WZYX);
+    /* Mainline dpu_hw_util.c:377: BIT(14) MUST be clear for MSM_FORMAT_IS_DX (10-bit)! */
+    assert((plan.pipes[0].qseed_op_mode & (1u << 14)) == 0u);
+    assert((plan.pipes[1].qseed_op_mode & (1u << 14)) == 0u);
+    a740_mpo_commit_plan(&io, &plan, &prev, 0x80000000u, 0x80000000u, &cRes);
+    assert(mock_mdp_last_write(&mdp, DPU9_MPO_SSPP_VIG0_OFF + DPU9_MPO_SSPP_SRC_FORMAT, &v) && v == 0x800276FFU);
+    assert(mock_mdp_last_write(&mdp, DPU9_MPO_SSPP_VIG1_OFF + DPU9_MPO_SSPP_SRC_FORMAT, &v) && v == 0x800276FFU);
+    assert(mock_mdp_last_write(&mdp, DPU9_MPO_SSPP_VIG0_OFF + DPU9_MPO_VIG_QSEED_BASE + DPU9_MPO_QSEED_OP_MODE, &v) &&
+           (v & (1u << 14)) == 0u);
+
+    /* Compare against 8-bit QSEED4: BIT(14) MUST be set! */
+    A740_MPO_PLANE_IN p8 = make_ubwc_plane(0u, 1920u, 1080u, 3048u, 2032u,
+                                           A740_MPO_FMT_A8R8G8B8, 0x46000000u);
+    assert(a740_mpo_plan_frame(&p8, 1u, 3048u, 2032u, 1u, 0u, 0u, 1u, &plan, NULL) == 1);
+    assert((plan.pipes[0].qseed_op_mode & (1u << 14)) != 0u);
+}
+
+/* ---------------- Test 8: External DP Target 1 (VIG2 / VIG2+VIG3) UBWC 4.0 & teardown ---------------- */
+
+typedef struct {
+    struct { uint32_t off; uint32_t val; } writes[256];
+    uint32_t  wr_count;
+    uint32_t  vig2_err;
+    uint32_t  vig3_err;
+} MOCK_DP_MDP;
+
+static uint32_t mock_dp_rd32(void *ctx, A740_DP_MMIO_REGION region, uint32_t off)
+{
+    MOCK_DP_MDP *m = (MOCK_DP_MDP *)ctx;
+    assert(region == A740_DP_MMIO_MDP);
+    if (off == DPU9_SSPP_VIG2_OFFSET + DPU9_SSPP_UBWC_ERROR_STATUS) return m->vig2_err;
+    if (off == DPU9_SSPP_VIG3_OFFSET + DPU9_SSPP_UBWC_ERROR_STATUS) return m->vig3_err;
+    return 0u;
+}
+
+static void mock_dp_wr32(void *ctx, A740_DP_MMIO_REGION region, uint32_t off, uint32_t val)
+{
+    MOCK_DP_MDP *m = (MOCK_DP_MDP *)ctx;
+    assert(region == A740_DP_MMIO_MDP);
+    if (m->wr_count < 256u) {
+        m->writes[m->wr_count].off = off;
+        m->writes[m->wr_count].val = val;
+        m->wr_count++;
+    }
+    if (off == DPU9_SSPP_VIG2_OFFSET + DPU9_SSPP_UBWC_ERROR_STATUS && (val & DPU9_UBWC_ERR_CLEAR_BIT)) {
+        m->vig2_err = 0u;
+    }
+    if (off == DPU9_SSPP_VIG3_OFFSET + DPU9_SSPP_UBWC_ERROR_STATUS && (val & DPU9_UBWC_ERR_CLEAR_BIT)) {
+        m->vig3_err = 0u;
+    }
+}
+
+static int mock_dp_last_write(const MOCK_DP_MDP *m, uint32_t off, uint32_t *out)
+{
+    for (int i = (int)m->wr_count - 1; i >= 0; i--) {
+        if (m->writes[i].off == off) {
+            *out = m->writes[i].val;
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static void test_dp_target1_ubwc_single_and_dual_lm(void)
+{
+    MOCK_DP_MDP dm;
+    A740_DP_HW_IO io;
+    A740_DPU9_UBWC_LAYOUT lay;
+    A740_UBWC_ERR_STATE err;
+    uint32_t v;
+
+    memset(&io, 0, sizeof(io));
+    io.ctx  = &dm;
+    io.rd32 = mock_dp_rd32;
+    io.wr32 = mock_dp_wr32;
+
+    /* 1. Single-LM 1920x1080 UBWC 4.0 on VIG2 */
+    memset(&dm, 0, sizeof(dm));
+    assert(a740_dpu9_compute_ubwc4_rgb8888(1920u, 1080u, &lay) == 1);
+    a740_dpu9_dp_flip_dual_ubwc(&io, 0x48000000u, lay.pixel_offset, lay.pixel_pitch, lay.flag_pitch,
+                                1920u, 1080u, a740_dpu9_src_format_for_d3d(A740_MPO_FMT_X8R8G8B8, 0, 1),
+                                16u, 0, 1);
+    assert(mock_dp_last_write(&dm, DPU9_SSPP_VIG2_OFFSET + DPU9_SSPP_SRC_IMG_SIZE, &v) && v == ((1080u << 16) | 1920u));
+    assert(mock_dp_last_write(&dm, DPU9_SSPP_VIG2_OFFSET + DPU9_SSPP_SRC_XY, &v) && v == 0u);
+    assert(mock_dp_last_write(&dm, DPU9_SSPP_VIG2_OFFSET + DPU9_SSPP_SRC0_ADDR, &v) && v == 0x48000000u + lay.pixel_offset);
+    assert(mock_dp_last_write(&dm, DPU9_SSPP_VIG2_OFFSET + DPU9_SSPP_SRC2_ADDR, &v) && v == 0x48000000u);
+    assert(mock_dp_last_write(&dm, DPU9_SSPP_VIG2_OFFSET + DPU9_SSPP_SRC_YSTRIDE0, &v) && v == lay.pixel_pitch);
+    assert(mock_dp_last_write(&dm, DPU9_SSPP_VIG2_OFFSET + DPU9_SSPP_SRC_YSTRIDE1, &v) && v == lay.flag_pitch);
+    assert(mock_dp_last_write(&dm, DPU9_SSPP_VIG2_OFFSET + DPU9_SSPP_SRC_FORMAT, &v) && v == 0x800236FFU);
+    assert(mock_dp_last_write(&dm, DPU9_SSPP_VIG2_OFFSET + DPU9_SSPP_SRC_UNPACK_PATTERN, &v) && v == DPU9_UNPACK_UBWC_WZYX);
+    assert(mock_dp_last_write(&dm, DPU9_SSPP_VIG2_OFFSET + DPU9_SSPP_UBWC_STATIC_CTRL, &v) && v == DPU9_UBWC_STATIC_CTRL_RGB40);
+    assert(mock_dp_last_write(&dm, DPU9_SSPP_VIG2_OFFSET + DPU9_SSPP_FETCH_CONFIG, &v) && v == 0x000C0087U);
+    assert(mock_dp_last_write(&dm, DPU9_SSPP_VIG2_OFFSET + DPU9_SSPP_SRC_OP_MODE, &v) && v == 0x80000001U);
+    assert(mock_dp_last_write(&dm, DPU9_CTL2_OFFSET + DPU9_CTL_FLUSH, &v) && v == (1u << 2));
+
+    /* 2. Dual-LM 4K 3840x2160 10-bit A2B10G10R10 UBWC 4.0 on VIG2+VIG3 */
+    memset(&dm, 0, sizeof(dm));
+    assert(a740_dpu9_compute_ubwc4_rgb8888(3840u, 2160u, &lay) == 1);
+    a740_dpu9_dp_flip_dual_ubwc(&io, 0x50000000u, lay.pixel_offset, lay.pixel_pitch, lay.flag_pitch,
+                                3840u, 2160u, a740_dpu9_src_format_for_d3d(A740_MPO_FMT_A2B10G10R10, 0, 1),
+                                16u, 1, 1);
+    assert(mock_dp_last_write(&dm, DPU9_SSPP_VIG2_OFFSET + DPU9_SSPP_SRC_XY, &v) && v == 0u);
+    assert(mock_dp_last_write(&dm, DPU9_SSPP_VIG3_OFFSET + DPU9_SSPP_SRC_XY, &v) && v == 1920u);
+    assert(mock_dp_last_write(&dm, DPU9_SSPP_VIG2_OFFSET + DPU9_SSPP_SRC0_ADDR, &v) && v == 0x50000000u + lay.pixel_offset);
+    assert(mock_dp_last_write(&dm, DPU9_SSPP_VIG3_OFFSET + DPU9_SSPP_SRC0_ADDR, &v) && v == 0x50000000u + lay.pixel_offset);
+    assert(mock_dp_last_write(&dm, DPU9_SSPP_VIG2_OFFSET + DPU9_SSPP_SRC2_ADDR, &v) && v == 0x50000000u);
+    assert(mock_dp_last_write(&dm, DPU9_SSPP_VIG3_OFFSET + DPU9_SSPP_SRC2_ADDR, &v) && v == 0x50000000u);
+    assert(mock_dp_last_write(&dm, DPU9_SSPP_VIG2_OFFSET + DPU9_SSPP_SRC_FORMAT, &v) && v == 0x800276FFU);
+    assert(mock_dp_last_write(&dm, DPU9_SSPP_VIG3_OFFSET + DPU9_SSPP_SRC_FORMAT, &v) && v == 0x800276FFU);
+    assert(mock_dp_last_write(&dm, DPU9_CTL2_OFFSET + DPU9_CTL_FLUSH, &v) && v == ((1u << 2) | (1u << 18)));
+
+    /* 3. Clean UBWC -> Linear teardown on Dual-LM 4K */
+    memset(&dm, 0, sizeof(dm));
+    a740_dpu9_dp_flip_dual_linear(&io, 0x60000000u, 3840u * 4u, 3840u, 2160u,
+                                  DPU9_FMT_XRGB8888, DPU9_UNPACK_BGRX, 1, 1);
+    assert(mock_dp_last_write(&dm, DPU9_SSPP_VIG3_OFFSET + DPU9_SSPP_SRC_XY, &v) && v == 0u);
+    assert(mock_dp_last_write(&dm, DPU9_SSPP_VIG3_OFFSET + DPU9_SSPP_SRC0_ADDR, &v) && v == 0x60000000u + 1920u * 4u);
+    assert(mock_dp_last_write(&dm, DPU9_SSPP_VIG2_OFFSET + DPU9_SSPP_SRC2_ADDR, &v) && v == 0u);
+    assert(mock_dp_last_write(&dm, DPU9_SSPP_VIG3_OFFSET + DPU9_SSPP_SRC2_ADDR, &v) && v == 0u);
+    assert(mock_dp_last_write(&dm, DPU9_SSPP_VIG2_OFFSET + DPU9_SSPP_SRC_YSTRIDE1, &v) && v == 0u);
+    assert(mock_dp_last_write(&dm, DPU9_SSPP_VIG3_OFFSET + DPU9_SSPP_UBWC_STATIC_CTRL, &v) && v == 0u);
+    assert(mock_dp_last_write(&dm, DPU9_SSPP_VIG3_OFFSET + DPU9_SSPP_FETCH_CONFIG, &v) && v == DPU9_FETCH_CFG_RESET);
+    assert(mock_dp_last_write(&dm, DPU9_SSPP_VIG3_OFFSET + DPU9_SSPP_SRC_OP_MODE, &v) && v == DPU9_SRC_OP_PE_OVERRIDE);
+    assert(mock_dp_last_write(&dm, DPU9_SSPP_VIG3_OFFSET + DPU9_SSPP_SRC_FORMAT, &v) && v == DPU9_FMT_XRGB8888);
+    assert(mock_dp_last_write(&dm, DPU9_SSPP_VIG3_OFFSET + DPU9_SSPP_SRC_UNPACK_PATTERN, &v) && v == DPU9_UNPACK_BGRX);
+
+    /* 4. DP VIG2 + VIG3 UBWC error observation, W1C clear & lockout */
+    a740_ubwc_err_reset(&err);
+    dm.vig2_err = 0x10u;
+    dm.vig3_err = 0x20u;
+    assert(a740_dpu9_dp_observe_ubwc_errors(&io, 1, &err) == 2u);
+    assert(dm.vig2_err == 0u && dm.vig3_err == 0u);
+    assert(err.total == 2u && err.per_pipe[A740_UBWC_PIPE_DP_VIG2] == 1u &&
+           err.per_pipe[A740_UBWC_PIPE_DP_VIG3] == 1u && err.locked_out == 0u);
+    for (uint32_t i = 0u; i < 7u; i++) {
+        dm.vig2_err = 0x04u;
+        dm.vig3_err = 0x08u;
+        assert(a740_dpu9_dp_observe_ubwc_errors(&io, 1, &err) == 2u);
+    }
+    assert(err.total == A740_UBWC_ERR_LOCKOUT_LIMIT && err.locked_out == 1u);
 }
 
 int main(void)
@@ -545,6 +721,8 @@ int main(void)
     test_mixed_mpo3_and_qseed4_ubwc();
     test_ubwc_error_observation_and_lockout();
     test_fences_and_escape_abi();
-    puts("PASS: DPU9 UBWC 4.0 global init, layout/meta, Dual-LM/MPO3/QSEED4, error lockout, multi-ring fences");
+    test_10bit_dx_ubwc_and_qseed4();
+    test_dp_target1_ubwc_single_and_dual_lm();
+    puts("PASS: DPU9 UBWC 4.0 global init, layout/meta, Dual-LM/MPO3/QSEED4, 10-bit DX, DP VIG2+3, error lockout, multi-ring fences");
     return 0;
 }

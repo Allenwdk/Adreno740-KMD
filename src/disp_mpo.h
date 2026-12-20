@@ -185,6 +185,7 @@ typedef enum _A740_DPU9_PIPE_ID {
 #define A740_MPO_FMT_UNKNOWN         0U
 #define A740_MPO_FMT_A8R8G8B8        21U
 #define A740_MPO_FMT_X8R8G8B8        22U
+#define A740_MPO_FMT_A2B10G10R10     31U
 #define A740_MPO_FMT_A8B8G8R8        32U
 #define A740_MPO_FMT_X8B8G8R8        33U
 #define A740_MPO_FMT_NV12            0x3231564EU
