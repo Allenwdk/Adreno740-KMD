@@ -3750,19 +3750,20 @@ static NTSTATUS Submit(struct drm_msm_gem_submit *A, PVOID Owner, A740_SUBMIT_TI
 
     if (Timing) Timing->QueueTag = queueTag;
 
-    /* Consumer-to-producer (DPU -> GPU) fence guard for UBWC 4.0 scanout BOs:
-     * Never let a GPU write submit overwrite a live/pending/superseded UBWC flag+pixel
-     * buffer while DPU9 is actively decompressing it (causes SSPP_UBWC_ERROR_STATUS!).
-     * Executed OUTSIDE g_BoLock with deadlock-safe skip for single-buffered compositor. */
-    {
-        BOOLEAN isCritOwner = OwnerIsCritical(Owner);
-        for (i = 0u; i < pinnedCount; i++) {
-            A740_BO *wbo = pinnedBos[i];
-            if ((bos[i].flags & MSM_SUBMIT_BO_WRITE) != 0u &&
-                InterlockedCompareExchange(&wbo->IsUbwcScanout, 0, 0) != 0 &&
-                InterlockedCompareExchange(&wbo->DisplaySeen, 0, 0) != 0) {
-                DispWaitBoNotScanningForWrite(wbo, isCritOwner);
-            }
+    /* Only actual producers need DPU release. Never treat a timeout or
+     * compositor self-deadlock escape as permission to overwrite live tiles. */
+    for (i = 0u; i < pinnedCount; i++) {
+        A740_BO *wbo = pinnedBos[i];
+        if (!(bos[i].flags & MSM_SUBMIT_BO_WRITE) ||
+            !InterlockedCompareExchange(&wbo->DisplaySeen, 0, 0) ||
+            !InterlockedCompareExchange(&wbo->IsUbwcScanout, 0, 0))
+            continue;
+        ULONGLONG start = Timing ? A740Time100ns() : 0;
+        BOOLEAN released = DispWaitBoNotScanningForWrite(wbo);
+        if (Timing) Timing->Scanout += A740Time100ns() - start;
+        if (!released) {
+            st = STATUS_IO_TIMEOUT;
+            goto unpin;
         }
     }
 
@@ -4529,11 +4530,11 @@ NTSTATUS MsmEscape(struct topazgpu_escape *E, PVOID Owner)
             A740_SUBMIT_TIMING t = {0};
             ULONGLONG start = A740Time100ns();
             E->ret = NtStatusToErrno(Submit(req, Owner, &t));
-            LogPrint("msm: submit-us pid=%u q=%u cmds=%u bos=%u in=%u tag=%x fifo=%u miss=%x total=%llu input=%llu boLock=%llu crossLock=%llu peer=%llu mask=%x hw=%llu hwLock=%llu space=%llu ret=%d\n",
+            LogPrint("msm: submit-us pid=%u q=%u cmds=%u bos=%u in=%u tag=%x fifo=%u miss=%x total=%llu input=%llu boLock=%llu crossLock=%llu peer=%llu mask=%x hw=%llu hwLock=%llu space=%llu scanout=%llu ret=%d\n",
                      (ULONG)(ULONG_PTR)PsGetCurrentProcessId(), req->queueid, req->nr_cmds, req->nr_bos,
                      req->nr_in_syncobjs, t.QueueTag, t.FifoInputs, t.InputMiss,
                      (A740Time100ns() - start) / 10, t.Inputs / 10, t.BoLock / 10,
-                     t.CrossLock / 10, t.Peer / 10, t.PeerMask, t.Hw / 10, t.HwLock / 10, t.Space / 10, E->ret);
+                     t.CrossLock / 10, t.Peer / 10, t.PeerMask, t.Hw / 10, t.HwLock / 10, t.Space / 10, t.Scanout / 10, E->ret);
         } else {
             E->ret = NtStatusToErrno(Submit(req, Owner, NULL));
         }

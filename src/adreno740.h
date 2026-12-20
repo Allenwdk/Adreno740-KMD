@@ -293,7 +293,7 @@ NTSTATUS  HwSubmit(const ULONGLONG *IbIova, const ULONG *IbDwords, ULONG Count, 
 NTSTATUS  HwSubmitPrio(ULONG Prio, const ULONGLONG *IbIova, const ULONG *IbDwords, ULONG Count, PULONG Fence);
 /* Sampled per-call durations in 100 ns units. */
 typedef struct {
-    ULONGLONG Inputs, BoLock, CrossLock, Peer, HwLock, Space, Hw;
+    ULONGLONG Inputs, BoLock, CrossLock, Peer, HwLock, Space, Hw, Scanout;
     ULONG PeerMask, QueueTag, FifoInputs, InputMiss;
 } A740_SUBMIT_TIMING;
 
@@ -427,7 +427,7 @@ VOID     DispGetPostInfo(DXGK_DISPLAY_INFORMATION *Info);
 VOID     DispAllocDestroyed(A740_ALLOCATION *Al);
 BOOLEAN  DispScanoutBusy(const A740_BO *Bo, PBOOLEAN VsyncWake);
 VOID     DispWaitBoNotScanning(A740_BO *Bo, ULONG TimeoutMs, BOOLEAN AllowNoFlipSkip);
-VOID     DispWaitBoNotScanningForWrite(A740_BO *Bo, BOOLEAN IsCritical);
+BOOLEAN  DispWaitBoNotScanningForWrite(A740_BO *Bo);
 BOOLEAN  DispIsOwnerAsidScanning(USHORT OwnerAsid);
 VOID     DispGetUbwcInfo(struct topazgpu_dpu_ubwc_info *Out);
 VOID     DispNoteGpuRecovery(ULONG Epoch, ULONG SubmittedWatermark);

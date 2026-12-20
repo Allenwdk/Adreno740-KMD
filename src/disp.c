@@ -782,7 +782,11 @@ static VOID DispLockDpFlipPassive(VOID)
 
 static VOID DispNoteTarget(A740_ALLOCATION *Al)
 {
-    if (Al && Al->Bo) InterlockedExchange(&Al->Bo->DisplaySeen, 1);
+    if (Al && Al->Bo) {
+        if (Al->Desc.flags & TOPAZGPU_ALLOC_F_UBWC)
+            InterlockedExchange(&Al->Bo->IsUbwcScanout, 1);
+        InterlockedExchange(&Al->Bo->DisplaySeen, 1);
+    }
 }
 
 /* A physical flip or synchronous staging copy resolves the redirected
@@ -3450,13 +3454,19 @@ done:
     return busy;
 }
 
-static BOOLEAN DispIsBoScanningWithFlipInFlight(const A740_BO *Bo, BOOLEAN AllowNoFlipSkip, BOOLEAN *OutHasPendingDiff, BOOLEAN *OutSkippedDeadlock)
+static BOOLEAN DispIsBoScanningWithFlipInFlight(const A740_BO *Bo, BOOLEAN ForWrite, BOOLEAN AllowNoFlipSkip, BOOLEAN *OutHasPendingDiff, BOOLEAN *OutSkippedDeadlock)
 {
     if (OutHasPendingDiff != NULL) *OutHasPendingDiff = FALSE;
     if (OutSkippedDeadlock != NULL) *OutSkippedDeadlock = FALSE;
     if (Bo == NULL || !g_DispStarted) {
         return FALSE;
     }
+
+    /* A submit needs physical release, even for the compositor. The V2
+     * snapshot covers queued, active, pending and superseded ScanIds on both
+     * heads, independently of PresentId timeout acknowledgements. */
+    if (ForWrite)
+        return DispScanoutBusy(Bo, OutHasPendingDiff);
 
     /* Target 0 (Internal Dual-DSI Panel) */
     if (InterlockedCompareExchange(&g_DisplayBlank, 0, 0) == 0 &&
@@ -3558,15 +3568,16 @@ static BOOLEAN DispIsBoScanningWithFlipInFlight(const A740_BO *Bo, BOOLEAN Allow
 /* Emulate dxgmms2 primary-scanout write lock for Turnip/DXVK swapchains that submit GPU
  * rendering via DxgkDdiEscape(DRM_MSM_GEM_SUBMIT): block recycling a BO that DPU9 is
  * actively scanning (or has armed in CTL_FLUSH) until VBlank latches the next plane buffer. */
-VOID DispWaitBoNotScanning(A740_BO *Bo, ULONG TimeoutMs, BOOLEAN AllowNoFlipSkip)
+static BOOLEAN DispWaitScanoutRelease(A740_BO *Bo, ULONG TimeoutMs, BOOLEAN AllowNoFlipSkip, BOOLEAN ForWrite)
 {
     BOOLEAN hasPend = FALSE, skippedDeadlock = FALSE;
-    if (Bo == NULL || !g_MpoScanReleaseEvtInit || KeGetCurrentIrql() != PASSIVE_LEVEL ||
-        !DispIsBoScanningWithFlipInFlight(Bo, AllowNoFlipSkip, &hasPend, &skippedDeadlock)) {
+    if (Bo == NULL || !g_MpoScanReleaseEvtInit || KeGetCurrentIrql() != PASSIVE_LEVEL)
+        return FALSE;
+    if (!DispIsBoScanningWithFlipInFlight(Bo, ForWrite, AllowNoFlipSkip, &hasPend, &skippedDeadlock)) {
         if (skippedDeadlock) {
             InterlockedIncrement(&g_MpoScanWaitSkipped);
         }
-        return;
+        return TRUE;
     }
     InterlockedIncrement(&g_MpoScanWaitHits);
     InterlockedIncrement(&g_MpoScanWaiters);
@@ -3576,22 +3587,24 @@ VOID DispWaitBoNotScanning(A740_BO *Bo, ULONG TimeoutMs, BOOLEAN AllowNoFlipSkip
     LARGE_INTEGER freq = { 0 };
     LARGE_INTEGER t0 = KeQueryPerformanceCounter(&freq);
     LONGLONG maxTicks = (freq.QuadPart > 0) ? ((freq.QuadPart * (LONGLONG)TimeoutMs) / 1000LL) : 0LL;
-    BOOLEAN timedOut = FALSE;
+    BOOLEAN timedOut = TRUE;
 
     for (ULONG iter = 0u; iter < 32u; iter++) {
         hasPend = FALSE;
         skippedDeadlock = FALSE;
-        if (!DispIsBoScanningWithFlipInFlight(Bo, AllowNoFlipSkip, &hasPend, &skippedDeadlock)) {
+        if (!DispIsBoScanningWithFlipInFlight(Bo, ForWrite, AllowNoFlipSkip, &hasPend, &skippedDeadlock)) {
             if (skippedDeadlock) {
                 InterlockedIncrement(&g_MpoScanWaitSkipped);
             }
+            timedOut = FALSE;
             break;
         }
         KeClearEvent(&g_MpoScanReleaseEvt);
-        if (!DispIsBoScanningWithFlipInFlight(Bo, AllowNoFlipSkip, &hasPend, &skippedDeadlock)) {
+        if (!DispIsBoScanningWithFlipInFlight(Bo, ForWrite, AllowNoFlipSkip, &hasPend, &skippedDeadlock)) {
             if (skippedDeadlock) {
                 InterlockedIncrement(&g_MpoScanWaitSkipped);
             }
+            timedOut = FALSE;
             break;
         }
         LARGE_INTEGER now = KeQueryPerformanceCounter(NULL);
@@ -3599,7 +3612,6 @@ VOID DispWaitBoNotScanning(A740_BO *Bo, ULONG TimeoutMs, BOOLEAN AllowNoFlipSkip
                           ? (((t0.QuadPart + maxTicks - now.QuadPart) * 10000000LL) / freq.QuadPart)
                           : ((LONGLONG)TimeoutMs * 10000LL);
         if (rem100ns <= 0LL) {
-            timedOut = TRUE;
             break;
         }
         LONGLONG wake100ns = hasPend ? 80000LL : 15000LL; /* VsyncTimerCb wakes immediately; hi-res cap prevents 15.6ms coarse stall */
@@ -3623,14 +3635,17 @@ VOID DispWaitBoNotScanning(A740_BO *Bo, ULONG TimeoutMs, BOOLEAN AllowNoFlipSkip
     if (timedOut) {
         InterlockedIncrement(&g_MpoScanWaitTimeouts);
     }
+    return !timedOut;
 }
 
-VOID DispWaitBoNotScanningForWrite(A740_BO *Bo, BOOLEAN IsCritical)
+VOID DispWaitBoNotScanning(A740_BO *Bo, ULONG TimeoutMs, BOOLEAN AllowNoFlipSkip)
 {
-    if (Bo == NULL || !g_DispStarted || !Bo->DisplaySeen || KeGetCurrentIrql() != PASSIVE_LEVEL) {
-        return;
-    }
-    DispWaitBoNotScanning(Bo, 25u, IsCritical);
+    (void)DispWaitScanoutRelease(Bo, TimeoutMs, AllowNoFlipSkip, FALSE);
+}
+
+BOOLEAN DispWaitBoNotScanningForWrite(A740_BO *Bo)
+{
+    return DispWaitScanoutRelease(Bo, 25u, FALSE, TRUE);
 }
 
 BOOLEAN DispIsOwnerAsidScanning(USHORT OwnerAsid)
