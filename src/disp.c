@@ -692,8 +692,9 @@ VOID DispGetUbwcInfo(struct topazgpu_dpu_ubwc_info *Out)
     RtlZeroMemory(Out, sizeof(*Out));
     Out->ready = DispUbwcReady() ? 1u : 0u;
     {
-        BOOLEAN t0Active = (BOOLEAN)(InterlockedCompareExchange(&g_Tgt0SrcId, 0, 0) >= 0 &&
-                                     InterlockedCompareExchange(&g_DisplayBlank, 0, 0) == 0);
+        /* Ignore transient g_DisplayBlank (SetVidPnSourceVisibility(0)) during mode changes
+         * so buffer 0 of the desktop swapchain gets UBWC 4.0 like buffers 1..N. */
+        BOOLEAN t0Active = (BOOLEAN)(InterlockedCompareExchange(&g_Tgt0SrcId, 0, 0) >= 0);
         BOOLEAN t0Eligible = (BOOLEAN)(t0Active &&
                                        InterlockedCompareExchange(&g_ActiveRotation, 0, 0) == (LONG)D3DKMDT_VPPR_IDENTITY);
         BOOLEAN t1Eligible = (BOOLEAN)(InterlockedCompareExchange(&g_DpActive, 0, 0) != 0);
