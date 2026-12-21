@@ -6,7 +6,11 @@
  * and host clang (-Wall -Wextra -Werror -fsanitize=address,undefined).
  */
 #include "disp_mpo.h"
-#include "disp_rotate.h"
+#include "disp_cursor.h"
+#ifdef _KERNEL_MODE
+#include <ntddk.h>
+#endif
+#include "dp_hw_core.h"
 
 void a740_mpo_fit_primary_ex(A740_MPO_PLANE_IN *p, uint32_t W, uint32_t H, uint32_t stretch_fill)
 {
@@ -496,7 +500,7 @@ typedef struct _MPO_CLIPPED_PLANE {
     uint8_t  is_ubwc;
     uint8_t  needs_vig;
     uint8_t  csc_mode;
-    uint8_t  pair_idx;       /* Assigned SSPP pair 0..3 */
+    uint8_t  first_pipe;     /* Wide planes also consume first_pipe + 1. */
 
     uint32_t src_x, src_y, src_w, src_h;
     uint32_t src_img_w, src_img_h;
@@ -511,7 +515,7 @@ typedef struct _MPO_CLIPPED_PLANE {
     uint32_t ubwc_hbb;
 } MPO_CLIPPED_PLANE;
 
-int a740_mpo_plan_frame(
+int a740_mpo_plan_frame_ex(
     const A740_MPO_PLANE_IN *planes,
     uint32_t plane_count,
     uint32_t panel_w,
@@ -521,7 +525,8 @@ int a740_mpo_plan_frame(
     uint32_t clone_mode,
     uint32_t require_iova,
     A740_MPO_FRAME_PLAN *out_plan,
-    uint32_t *out_failing_plane
+    uint32_t *out_failing_plane,
+    int reserve_cursor
 )
 {
     MPO_CLIPPED_PLANE vis[DPU9_MPO_MAX_PLANES];
@@ -789,7 +794,7 @@ int a740_mpo_plan_frame(
         vis[vis_cnt].is_ubwc     = (uint8_t)is_ubwc;
         vis[vis_cnt].needs_vig   = (uint8_t)needs_vig;
         vis[vis_cnt].csc_mode    = is_yuv ? mpo_select_csc_mode(p->color_space) : (uint8_t)A740_CSC_NONE;
-        vis[vis_cnt].pair_idx    = 0U;
+        vis[vis_cnt].first_pipe  = 0U;
         vis[vis_cnt].src_x       = (uint32_t)csrc_l;
         vis[vis_cnt].src_y       = (uint32_t)csrc_t;
         vis[vis_cnt].src_w       = final_sw;
@@ -828,10 +833,10 @@ int a740_mpo_plan_frame(
 
     /* Assign SSPP pairs deterministically:
      *   - Pair 0 (VIG0+VIG1) goes to whichever plane needs VIG (YUV/scaling), else vis[0] (bottom-most).
-     *   - Pairs 1..3 (DMA0+1, DMA2+3, DMA4+5) go to remaining planes in ascending stage order. */
+     *   - Remaining planes take DMA pipes in stage order, in pairs unless cursor slots are reserved. */
     {
         uint32_t vig_stage = 0U;
-        uint8_t next_dma_pair = 1U;
+        uint8_t next_dma = A740_PIPE_DMA0;
         for (uint32_t s = 0U; s < vis_cnt; s++) {
             if (vis[s].needs_vig) {
                 vig_stage = s;
@@ -840,9 +845,17 @@ int a740_mpo_plan_frame(
         }
         for (uint32_t s = 0U; s < vis_cnt; s++) {
             if (s == vig_stage) {
-                vis[s].pair_idx = 0U;
+                vis[s].first_pipe = A740_PIPE_VIG0;
             } else {
-                vis[s].pair_idx = next_dma_pair++;
+                /* When cursor caps are published DMA3..5 are reserved for
+                 * both targets, even while hidden. Pack narrow planes so
+                 * four-layer frames can still fit. Check and Set agree. */
+                vis[s].first_pipe = next_dma;
+                next_dma += (reserve_cursor && vis[s].dst_w <= half_w) ? 1U : 2U;
+                if (reserve_cursor && next_dma > A740_PIPE_DMA3) {
+                    if (out_failing_plane) *out_failing_plane = vis[s].orig_idx;
+                    return 0;
+                }
             }
         }
     }
@@ -865,8 +878,8 @@ int a740_mpo_plan_frame(
 
     for (uint32_t s = 0U; s < vis_cnt; s++) {
         const MPO_CLIPPED_PLANE *vp = &vis[s];
-        uint8_t left_pipe = (uint8_t)(vp->pair_idx * 2U);
-        uint8_t right_pipe = (uint8_t)(vp->pair_idx * 2U + 1U);
+        uint8_t left_pipe = vp->first_pipe;
+        uint8_t right_pipe = (uint8_t)(left_pipe + 1U);
 
         out_plan->stage_blend_op[s]    = vp->blend_op;
         out_plan->stage_const_alpha[s] = DPU9_MPO_BLEND_ALPHA_OPAQUE;
@@ -1262,13 +1275,83 @@ uint32_t a740_mpo_compute_write_flush_mask(
     }
 }
 
-void a740_mpo_commit_plan(
+/* The panel's four MPO stages use mix 2..5. Use the next stage even when
+ * fewer planes are visible so a DIRQL reconfiguration never moves the cursor.
+ * DP uses BASE (mix 1), with separate local coordinates on LM2 and LM3. */
+#define PANEL_CURSOR_MIX (DPU9_MPO_MAX_PLANES + 2u)
+#define PANEL_CURSOR_FETCH (1u << 4)
+
+static void cursor_blend(const A740_MPO_HW_IO *io, uint32_t lm, uint32_t mix)
+{
+    uint32_t stage = lm + DPU9_MPO_LM_STAGE0_BASE + (mix - 2u) * DPU9_MPO_LM_STAGE_STRIDE;
+    mpo_wr32(io, stage + DPU9_MPO_LM_BLEND_ALPHA, DPU9_MPO_BLEND_ALPHA_OPAQUE);
+    mpo_wr32(io, stage + DPU9_MPO_LM_BLEND_OP, DPU9_MPO_BLEND_OP_PREMULTI);
+}
+
+int a740_cursor_commit(const A740_MPO_HW_IO *io, int dp, int dual,
+                       const A740_CURSOR_PLAN *plan, uint32_t old_mask, uint32_t pa)
+{
+    uint32_t ctl = dp ? DPU9_CTL2_OFFSET : DPU9_MPO_CTL0_OFF;
+    uint32_t mix = dp ? 2u : PANEL_CURSOR_MIX;
+    uint32_t mixers = dp ? ((1u << 8) | (dual ? 1u << 9 : 0u)) :
+                            DPU9_MPO_FLUSH_LM0 | DPU9_MPO_FLUSH_LM1;
+    uint32_t flush = 0;
+    if (!(old_mask | plan->mask)) return 1;
+    if (mpo_rd32(io, ctl + DPU9_MPO_CTL_FLUSH) & a740_cursor_pending_mask(dp, dual))
+        return 0;
+
+    for (unsigned i = 0; i < (dp && dual ? 2u : 1u); ++i) {
+        uint8_t id = !dp ? A740_PIPE_DMA4 : i ? A740_PIPE_DMA3 : A740_PIPE_DMA5;
+        const A740_CURSOR_SLICE *r = &plan->slice[i];
+        if (plan->mask & (1u << i)) {
+            A740_MPO_HW_PIPE hp;
+            mpo_fill_hw_pipe(&hp, id, (uint8_t)(mix - 2), 0, A740_MPO_FMT_A8R8G8B8,
+                             1, A740_CSC_NONE, 0, 0, r->sx, r->sy, r->w, r->h,
+                             A740_CURSOR_SIZE, A740_CURSOR_SIZE, r->dx, r->dy, r->w, r->h,
+                             pa, 0, 0, A740_CURSOR_STRIDE, 0, NULL);
+            mpo_program_sspp_full(io, &hp);
+            flush |= hp.flush_bit;
+        }
+    }
+    if (old_mask != plan->mask) {
+        uint32_t fetch = mpo_rd32(io, ctl + DPU9_MPO_CTL_FETCH_PIPE_ACT);
+        for (unsigned i = 0; i < (!dp || dual ? 2u : 1u); ++i) {
+            uint32_t lm = dp ? (i ? DPU9_LM3_OFFSET : DPU9_LM2_OFFSET)
+                             : (i ? DPU9_MPO_LM1_OFF : DPU9_MPO_LM0_OFF);
+            uint32_t ext = dp ? (i ? DPU9_CTL_LAYER_EXT2_LM3 : DPU9_CTL_LAYER_EXT4_LM2)
+                              : (i ? DPU9_MPO_CTL_LAYER_EXT4_LM1 : DPU9_MPO_CTL_LAYER_EXT4_LM0);
+            uint32_t bit = dp ? (1u << (i ? 3 : 5)) : PANEL_CURSOR_FETCH;
+            uint32_t shift = dp ? 4u : 0u;
+            uint32_t route = mpo_rd32(io, ctl + ext) & ~(15u << shift);
+            uint32_t alpha = 1u << (mix - 1);
+            uint32_t op = mpo_rd32(io, lm + DPU9_MPO_LM_OP_MODE) & ~alpha;
+            fetch &= ~bit;
+            if (plan->mask & (dp ? 1u << i : 1u)) {
+                cursor_blend(io, lm, mix);
+                op |= alpha;
+                route |= mix << shift;
+                fetch |= bit;
+            }
+            mpo_wr32(io, lm + DPU9_MPO_LM_OP_MODE, op);
+            mpo_wr32(io, ctl + ext, route);
+        }
+        mpo_wr32(io, ctl + DPU9_MPO_CTL_FETCH_PIPE_ACT, fetch);
+        flush |= mixers | DPU9_MPO_FLUSH_CTL;
+    }
+    /* Trigger only our changes. As for independent MPO flips, never echo
+     * another SSPP's pending bits back into the self-clearing trigger. */
+    mpo_wr32(io, ctl + DPU9_MPO_CTL_FLUSH, flush);
+    return 1;
+}
+
+void a740_mpo_commit_plan_ex(
     const A740_MPO_HW_IO *io,
     const A740_MPO_FRAME_PLAN *plan,
     const A740_MPO_FRAME_PLAN *prev_plan,
     uint32_t orig_lm0_op,
     uint32_t orig_lm1_op,
-    A740_MPO_COMMIT_RESULT *out_res
+    A740_MPO_COMMIT_RESULT *out_res,
+    int panel_cursor
 )
 {
     A740_MPO_COMMIT_RESULT res;
@@ -1319,11 +1402,22 @@ void a740_mpo_commit_plan(
         res.layer_flushed_mask |= (1U << plan->pipes[p].layer_index);
     }
 
+    /* Keep cursor routing out of the cached primary plan and layer fences. */
+    uint32_t ext4 = plan->ctl_layer[4], fetch = plan->fetch_pipe_active;
+    uint32_t color3 = plan->lm_color3_mask;
+    if (panel_cursor) {
+        ext4 |= PANEL_CURSOR_MIX;
+        fetch |= PANEL_CURSOR_FETCH;
+        color3 |= 1u << (PANEL_CURSOR_MIX - 1u);
+        cursor_blend(io, DPU9_MPO_LM0_OFF, PANEL_CURSOR_MIX);
+        cursor_blend(io, DPU9_MPO_LM1_OFF, PANEL_CURSOR_MIX);
+    }
+
     /* 2. Program LM_0 and LM_1 (identical blend stages, LM_0 bit31=0, LM_1 bit31=1 SPLIT_LEFT_RIGHT) */
     {
         uint32_t lm_wh = ((plan->panel_h & 0xFFFFU) << 16) | ((plan->panel_w / 2U) & 0xFFFFU);
-        uint32_t lm0_op = (orig_lm0_op & (1U << 30)) | plan->lm_color3_mask;
-        uint32_t lm1_op = (orig_lm1_op & (1U << 30)) | (1U << 31) | plan->lm_color3_mask;
+        uint32_t lm0_op = (orig_lm0_op & (1U << 30)) | color3;
+        uint32_t lm1_op = (orig_lm1_op & (1U << 30)) | (1U << 31) | color3;
 
         mpo_wr32(io, DPU9_MPO_LM0_OFF + DPU9_MPO_LM_OUT_SIZE,       lm_wh);
         mpo_wr32(io, DPU9_MPO_LM0_OFF + DPU9_MPO_LM_BORDER_COLOR_0, 0U);
@@ -1351,15 +1445,15 @@ void a740_mpo_commit_plan(
     mpo_wr32(io, DPU9_MPO_CTL0_OFF + DPU9_MPO_CTL_LAYER_EXT_LM0,  plan->ctl_layer[1]);
     mpo_wr32(io, DPU9_MPO_CTL0_OFF + DPU9_MPO_CTL_LAYER_EXT2_LM0, plan->ctl_layer[2]);
     mpo_wr32(io, DPU9_MPO_CTL0_OFF + DPU9_MPO_CTL_LAYER_EXT3_LM0, plan->ctl_layer[3]);
-    mpo_wr32(io, DPU9_MPO_CTL0_OFF + DPU9_MPO_CTL_LAYER_EXT4_LM0, plan->ctl_layer[4]);
+    mpo_wr32(io, DPU9_MPO_CTL0_OFF + DPU9_MPO_CTL_LAYER_EXT4_LM0, ext4);
 
     mpo_wr32(io, DPU9_MPO_CTL0_OFF + DPU9_MPO_CTL_LAYER_LM1,      plan->ctl_layer[0]);
     mpo_wr32(io, DPU9_MPO_CTL0_OFF + DPU9_MPO_CTL_LAYER_EXT_LM1,  plan->ctl_layer[1]);
     mpo_wr32(io, DPU9_MPO_CTL0_OFF + DPU9_MPO_CTL_LAYER_EXT2_LM1, plan->ctl_layer[2]);
     mpo_wr32(io, DPU9_MPO_CTL0_OFF + DPU9_MPO_CTL_LAYER_EXT3_LM1, plan->ctl_layer[3]);
-    mpo_wr32(io, DPU9_MPO_CTL0_OFF + DPU9_MPO_CTL_LAYER_EXT4_LM1, plan->ctl_layer[4]);
+    mpo_wr32(io, DPU9_MPO_CTL0_OFF + DPU9_MPO_CTL_LAYER_EXT4_LM1, ext4);
 
-    mpo_wr32(io, DPU9_MPO_CTL0_OFF + DPU9_MPO_CTL_FETCH_PIPE_ACT, plan->fetch_pipe_active);
+    mpo_wr32(io, DPU9_MPO_CTL0_OFF + DPU9_MPO_CTL_FETCH_PIPE_ACT, fetch);
 
     {
         uint32_t prev_flush = (prev_plan && prev_plan->valid) ? prev_plan->sspp_flush_mask : 0U;

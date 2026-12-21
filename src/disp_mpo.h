@@ -358,7 +358,21 @@ int a740_mpo_is_supported_colorspace(uint32_t d3d_fmt, uint32_t cs);
  *   - require_iova == 1: SetVidPnSourceAddressWithMultiPlaneOverlay3 commit mode (all visible planes need iova_base != 0)
  * Returns 1 if supported (and populates *out_plan), 0 if unsupported (sets *out_failing_plane).
  */
-int a740_mpo_plan_frame(
+int a740_mpo_plan_frame_ex(
+    const A740_MPO_PLANE_IN *planes,
+    uint32_t plane_count,
+    uint32_t panel_w,
+    uint32_t panel_h,
+    uint32_t active_rotation,
+    uint32_t lut_active,
+    uint32_t clone_mode,
+    uint32_t require_iova,
+    A740_MPO_FRAME_PLAN *out_plan,
+    uint32_t *out_failing_plane,
+    int reserve_cursor
+);
+
+static inline int a740_mpo_plan_frame(
     const A740_MPO_PLANE_IN *planes,
     uint32_t plane_count,
     uint32_t panel_w,
@@ -369,7 +383,11 @@ int a740_mpo_plan_frame(
     uint32_t require_iova,
     A740_MPO_FRAME_PLAN *out_plan,
     uint32_t *out_failing_plane
-);
+)
+{
+    return a740_mpo_plan_frame_ex(planes, plane_count, panel_w, panel_h, active_rotation,
+                                  lut_active, clone_mode, require_iova, out_plan, out_failing_plane, 0);
+}
 
 /* Build a single-plane full-screen VIG0+VIG1 revert plan (e.g. legacy flip / BSOD / splash) */
 void a740_mpo_build_single_plane_plan(
@@ -395,14 +413,27 @@ uint32_t a740_mpo_compute_write_flush_mask(
  * either per-pipe partial SSPP update/iFlip or full atomic LM+CTL stage commit.
  * If *out_res != NULL, records flush mask & path taken.
  */
-void a740_mpo_commit_plan(
+void a740_mpo_commit_plan_ex(
+    const A740_MPO_HW_IO *io,
+    const A740_MPO_FRAME_PLAN *plan,
+    const A740_MPO_FRAME_PLAN *prev_plan,
+    uint32_t orig_lm0_op,
+    uint32_t orig_lm1_op,
+    A740_MPO_COMMIT_RESULT *out_res,
+    int panel_cursor
+);
+
+static inline void a740_mpo_commit_plan(
     const A740_MPO_HW_IO *io,
     const A740_MPO_FRAME_PLAN *plan,
     const A740_MPO_FRAME_PLAN *prev_plan,
     uint32_t orig_lm0_op,
     uint32_t orig_lm1_op,
     A740_MPO_COMMIT_RESULT *out_res
-);
+)
+{
+    a740_mpo_commit_plan_ex(io, plan, prev_plan, orig_lm0_op, orig_lm1_op, out_res, 0);
+}
 
 /* Read and W1C-clear SSPP_UBWC_ERROR_STATUS on every active UBWC pipe in *plan.
  * Returns number of pipes that reported a non-zero error status. */
