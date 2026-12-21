@@ -5,6 +5,10 @@
 #include "adreno740.h"
 #include "disp_cursor.h"
 #include "disp_mpo.h"
+#include "a740_memory.h"
+#include <aux_klib.h>
+#include "a740_vram.h"
+#include "a740_dmi.h"
 
 /* Official WDK 10.0.26100 structs from d3dkmdt.h (DXGK_NODE_PERFDATA, DXGK_ADAPTER_PERFDATA,
  * DXGK_ADAPTER_PERFDATACAPS, DXGK_GPUVERSION) — zero hand-packed layout mismatches! */
@@ -245,6 +249,82 @@ static NTSTATUS TgAddDevice(const PDEVICE_OBJECT Pdo, PVOID *Ctx)
     return STATUS_SUCCESS;
 }
 
+/* Run once per start at PASSIVE_LEVEL. No MMIO or physical mapping. */
+static ULONGLONG A740GetReservation(VOID)
+{
+    UCHAR table[A740_RESERVATION_RECORD_LENGTH] = {0};
+    ULONG length = 0, i;
+    PPHYSICAL_MEMORY_RANGE ranges;
+    ULONGLONG reservation, valid = 0;
+    if (KeGetCurrentIrql() != PASSIVE_LEVEL || !NT_SUCCESS(AuxKlibInitialize()) ||
+        !NT_SUCCESS(AuxKlibGetSystemFirmwareTable(0x41435049u, 0x52564753u,
+            table, sizeof(table), &length))) return 0;
+    reservation = A740ReservationBase(table, length);
+    if (!reservation) return 0;
+    ranges = MmGetPhysicalMemoryRanges();
+    if (!ranges) return 0;
+    for (i = 0; ; ++i) {
+        LONGLONG base = ranges[i].BaseAddress.QuadPart;
+        LONGLONG size = ranges[i].NumberOfBytes.QuadPart;
+        if (!base && !size) {
+            if (i) valid = reservation;
+            break;
+        }
+        if (base < 0 || size <= 0 || !A740OutsideRam(reservation, base, size)) break;
+    }
+    ExFreePool(ranges);
+    return valid;
+}
+
+/* Device properties are volatile and republished on each adapter start. */
+static VOID A740SetProperty(PDEVICE_OBJECT pdo, ULONG id, DEVPROPTYPE type, ULONG length, PVOID data)
+{
+    DEVPROPKEY key = {{0x4265e5c8,0x0794,0x4268,{0x86,0x43,0x97,0x90,0x87,0x06,0xa9,0x1d}},0};
+    NTSTATUS status;
+    key.pid = id;
+    status = IoSetDevicePropertyData(pdo, &key, 0, 0, type, length, data);
+    if (!NT_SUCCESS(status)) LogPrint("GPU property %lu status=%08x\n", id, status);
+}
+
+static VOID A740PublishGpu(A740_ADAPTER *a)
+{
+    A740_DDR_INFO dmi = {0};
+    ULONG size = 65536, actual = 0, sp = 6, chip = (ULONG)A740_CHIP_ID;
+    ULONG rate = (ULONG)(A740_DDR_MAX_HZ / 1000000ULL);
+    ULONG reserved = a->VramReservationBase ? (ULONG)(A740_VRAM_SIZE >> 20) : 0;
+    if (!a->Pdo || !a->VramReservationBase || KeGetCurrentIrql() != PASSIVE_LEVEL) return;
+    if (NT_SUCCESS(AuxKlibInitialize())) {
+        UCHAR *raw = (UCHAR *)ExAllocatePool2(POOL_FLAG_PAGED, size, A740_POOL_TAG);
+        if (raw) {
+            if (NT_SUCCESS(AuxKlibGetSystemFirmwareTable(0x52534d42u, 0, raw, size, &actual)) && actual <= size)
+                (void)A740ReadDmi(raw, actual, &dmi);
+            ExFreePool(raw);
+        }
+    }
+#define GPU_STR(id, str) A740SetProperty(a->Pdo, id, DEVPROP_TYPE_STRING, sizeof(str), (PVOID)(str))
+#define GPU_U32(id, v) A740SetProperty(a->Pdo, id, DEVPROP_TYPE_UINT32, sizeof(ULONG), &(v))
+    GPU_STR(2, L"C510v2");
+    GPU_STR(3, L"4 nm");
+    GPU_U32(4, sp);
+    GPU_U32(5, chip);
+    GPU_U32(6, reserved);
+    GPU_U32(7, rate);
+
+    switch (dmi.vendor) {
+    case 1: GPU_STR(9, L"Micron"); break;
+    case 2: GPU_STR(9, L"Samsung"); break;
+    case 3: GPU_STR(9, L"SK hynix"); break;
+    case 4: GPU_STR(9, L"CXMT"); break;
+    default: break;
+    }
+    if (dmi.width) GPU_U32(10, dmi.width);
+    if (dmi.family == 0x23) GPU_STR(11, L"LPDDR5");
+    if (dmi.platform5x) GPU_STR(12, L"LPDDR5X");
+#undef GPU_STR
+#undef GPU_U32
+}
+
+
 static NTSTATUS TgStartDevice(const PVOID Ctx, PDXGK_START_INFO StartInfo, PDXGKRNL_INTERFACE Dxgk,
                               PULONG NumSources, PULONG NumChildren)
 {
@@ -276,6 +356,9 @@ static NTSTATUS TgStartDevice(const PVOID Ctx, PDXGK_START_INFO StartInfo, PDXGK
         *NumSources = 2;
         *NumChildren = 2;
     }
+    a->VramReservationBase = A740GetReservation();
+    A740PublishGpu(a);
+    LogPrint("StartDevice: VRAM reservation base=%llx\n", a->VramReservationBase);
     a->Started = TRUE;
     LogPrint("StartDevice: Adreno 740 WDDM 2.7 Full Display+3D GpuMmu adapter ready (NumSources=%u NumChildren=%u)\n",
              *NumSources, *NumChildren);
@@ -289,6 +372,7 @@ static NTSTATUS TgStopDevice(const PVOID Ctx)
 
     LogPrint("StopDevice\n");
     if (a != NULL) {
+        a->VramReservationBase = 0;
         a->Started = FALSE;
     }
     HwBindInterruptLock(NULL);
@@ -499,12 +583,17 @@ static NTSTATUS QueryAdapterInfoInner(const A740_ADAPTER *A, const DXGKARG_QUERY
         if (Q->OutputDataSize < sizeof(*s)) {
             return STATUS_BUFFER_TOO_SMALL;
         }
-        LogPrint("QueryAdapterInfo QUERYSEGMENT4 pDesc=%p inStride=%llu sizeof=%llu\n",
-                 s->pSegmentDescriptor, (ULONGLONG)s->SegmentDescriptorStride,
-                 (ULONGLONG)sizeof(DXGK_SEGMENTDESCRIPTOR4));
-        s->NbSegment = 1;
-        if (s->pSegmentDescriptor == NULL || s->SegmentDescriptorStride < sizeof(DXGK_SEGMENTDESCRIPTOR4)) {
-            s->SegmentDescriptorStride = sizeof(DXGK_SEGMENTDESCRIPTOR4);
+        const UINT count = (A && A->VramReservationBase) ? 2u : 1u;
+        /* First query sets the count only, per DXGK_QUERYSEGMENTOUT4. */
+        if (!s->NbSegment) {
+            s->NbSegment = count;
+            return STATUS_SUCCESS;
+        }
+        if (s->NbSegment != count || !s->pSegmentDescriptor ||
+            s->SegmentDescriptorStride < sizeof(DXGK_SEGMENTDESCRIPTOR4) ||
+            s->SegmentDescriptorStride % __alignof(DXGK_SEGMENTDESCRIPTOR4) ||
+            s->SegmentDescriptorStride > (MAXULONG_PTR - (ULONG_PTR)s->pSegmentDescriptor) / count) {
+            return STATUS_INVALID_PARAMETER;
         }
         s->PagingBufferSegmentId = 0;
         s->PagingBufferSize = 16 * PAGE_SIZE;
@@ -518,6 +607,15 @@ static NTSTATUS QueryAdapterInfoInner(const A740_ADAPTER *A, const DXGKARG_QUERY
             d[0].Flags.Aperture = TRUE;
             d[0].Flags.CacheCoherent = TRUE;
             d[0].Flags.DirectFlip = TRUE;
+            if (count == 2u) {
+                /* Firmware-owned DDR. Allocation/eviction masks stay on segment 1.
+                 * No CPU mapping, paging buffers, page tables or scanout here. */
+                DXGK_SEGMENTDESCRIPTOR4 *local = (DXGK_SEGMENTDESCRIPTOR4 *)(
+                    s->pSegmentDescriptor + s->SegmentDescriptorStride);
+                RtlZeroMemory(local, sizeof(*local));
+                local->BaseAddress.QuadPart = A->VramReservationBase;
+                local->Size = A740_VRAM_SIZE;
+            }
         }
         return STATUS_SUCCESS;
     }
@@ -606,9 +704,8 @@ static NTSTATUS QueryAdapterInfoInner(const A740_ADAPTER *A, const DXGKARG_QUERY
             return STATUS_BUFFER_TOO_SMALL;
         }
         RtlZeroMemory(ap, Q->OutputDataSize);
-        ap->MemoryFrequency = 3200000000ULL;
-        ap->MaxMemoryFrequency = 3200000000ULL;
-        ap->MaxMemoryFrequencyOC = 3200000000ULL;
+        ap->MemoryFrequency = (A && A->VramReservationBase) ? A740_DDR_REPORTED_HZ : 3200000000ULL;
+        ap->MaxMemoryFrequency = (A && A->VramReservationBase) ? A740_DDR_MAX_HZ : 3200000000ULL;
         ap->Power = (HwCurrentFState() == 0u) ? 3500u : (HwCurrentFState() == 1u ? 800u : 150u);
 
         ULONG temp = HwReadTsens();
@@ -623,7 +720,7 @@ static NTSTATUS QueryAdapterInfoInner(const A740_ADAPTER *A, const DXGKARG_QUERY
             return STATUS_BUFFER_TOO_SMALL;
         }
         RtlZeroMemory(pc, Q->OutputDataSize);
-        pc->MaxMemoryBandwidth = 51200000000ULL; /* 51.2 GB/s LPDDR5X */
+        pc->MaxMemoryBandwidth = (A && A->VramReservationBase) ? A740_DDR_PEAK_BYTES_PER_SEC : 51200000000ULL;
         pc->TemperatureMax = 1150u;              /* 115.0 C in deci-Celsius */
         pc->TemperatureWarning = 950u;           /* 95.0 C in deci-Celsius */
         return STATUS_SUCCESS;
@@ -635,7 +732,7 @@ static NTSTATUS QueryAdapterInfoInner(const A740_ADAPTER *A, const DXGKARG_QUERY
         }
         RtlZeroMemory(gv, Q->OutputDataSize);
         RtlStringCbCopyW(gv->BiosVersion, sizeof(gv->BiosVersion), L"A740.4001.0018");
-        RtlStringCbCopyW(gv->GpuArchitecture, sizeof(gv->GpuArchitecture), L"Adreno 740");
+        RtlStringCbCopyW(gv->GpuArchitecture, sizeof(gv->GpuArchitecture), L"Adreno 740 / A7xx Gen 2 C510v2");
         return STATUS_SUCCESS;
     }
     case DXGKQAITYPE_DEVICE_TYPE_CAPS: {
