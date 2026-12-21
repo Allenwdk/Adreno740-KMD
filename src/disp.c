@@ -130,6 +130,7 @@ static volatile LONG            g_VsyncSwWatchdogFires = 0;
 static volatile LONG            g_VsyncHwHealthy = 0;
 static PKINTERRUPT              g_MdssIrqObj = NULL;
 static volatile LONG            g_MdssIrqConnected = 0;
+static volatile LONG            g_MdssIrqDeclared = 0;
 static volatile LONG            g_MdssIsrCount = 0;
 static KSPIN_LOCK               g_MdssIrqLock;
 static BOOLEAN DispHwVsyncIsrThunk(PKINTERRUPT Interrupt, PVOID Context);
@@ -577,26 +578,27 @@ static BOOLEAN IsG116GateOpenQuiet(volatile UCHAR *Cc)
 /* Hardware DPU9 INTF_1 VSYNC interrupt (MDP_SSPP_TOP0_INTR bit 27 on SM8550 DPU 9.0). */
 static VOID DispSetIntfVsyncIrqMask(BOOLEAN Enable)
 {
-    ULONG en, st, clr;
+    ULONG st;
 
     if (g_MdpVa == NULL || g_DispCcVa == NULL || !IsG116GateOpenQuiet(g_DispCcVa)) {
         return;
     }
+    if (InterlockedCompareExchange(&g_MdssIrqDeclared, 0, 0) == 0) {
+        return; /* no MDSS interrupt resource declared: keep the DPU line quiet */
+    }
     st = MmioR32(g_MdpVa, DPU_TOP0_INTR_STATUS);
-    en = MmioR32(g_MdpVa, DPU_TOP0_INTR_EN);
     if (Enable) {
-        en |= DPU_TOP0_INTF1_VSYNC_BIT;
-        MmioW32(g_MdpVa, DPU_TOP0_INTR_EN, en);
-        clr = st & DPU_TOP0_INTF12_VSYNC_MASK;
-        if (clr != 0u) {
-            MmioW32(g_MdpVa, DPU_TOP0_INTR_CLEAR, clr);
+        /* Linux dpu_core_irq_preinstall(): disable everything, enable only the
+         * sources we registered. Writing the exact mask avoids inheriting
+         * stale enables left by ABL (e.g. underrun bits) that we never clear. */
+        MmioW32(g_MdpVa, DPU_TOP0_INTR_EN, DPU_TOP0_INTF1_VSYNC_BIT);
+        if (st != 0u) {
+            MmioW32(g_MdpVa, DPU_TOP0_INTR_CLEAR, st);
         }
     } else {
-        en &= ~DPU_TOP0_INTF12_VSYNC_MASK;
-        MmioW32(g_MdpVa, DPU_TOP0_INTR_EN, en);
-        clr = st & DPU_TOP0_INTF12_VSYNC_MASK;
-        if (clr != 0u) {
-            MmioW32(g_MdpVa, DPU_TOP0_INTR_CLEAR, clr);
+        MmioW32(g_MdpVa, DPU_TOP0_INTR_EN, 0u);
+        if (st != 0u) {
+            MmioW32(g_MdpVa, DPU_TOP0_INTR_CLEAR, st);
         }
     }
 }
@@ -632,6 +634,21 @@ static VOID DispConnectMdssInterrupt(VOID)
     }
     desc = res->List[0].PartialResourceList.PartialDescriptors;
     n = res->List[0].PartialResourceList.Count;
+    {
+        ULONG irqCount = 0u;
+        for (i = 0u; i < n; i++) {
+            if (desc[i].Type == CmResourceTypeInterrupt &&
+                (desc[i].Flags & CM_RESOURCE_INTERRUPT_MESSAGE) == 0u) {
+                irqCount++;
+            }
+        }
+        if (irqCount >= 2u) {
+            InterlockedExchange(&g_MdssIrqDeclared, 1);
+        } else {
+            LogPrint("disp: MDSS IRQ: only %u interrupt resource(s), no second line (stay on ExTimer VSYNC)\n", irqCount);
+            return;
+        }
+    }
     for (i = 0u; i < n; i++) {
         if (desc[i].Type != CmResourceTypeInterrupt) {
             continue;
@@ -666,13 +683,13 @@ static VOID DispConnectMdssInterrupt(VOID)
                 LogPrint("disp: MDSS IRQ connected vec=0x%x irql=%u share=%u (SPI 83 hardware VSYNC)\n",
                          desc[i].u.Interrupt.Vector, desc[i].u.Interrupt.Level, desc[i].ShareDisposition);
             } else {
-                LogPrint("disp: MDSS IRQ connect failed vec=0x%x -> %08x (stay on ExTimer VSYNC)\n",
+                LogPrint("disp: MDSS IRQ connect vec=0x%x -> %08x (assuming Dxgkrnl owns the line; shared ISR path)\n",
                          desc[i].u.Interrupt.Vector, st);
             }
             return;
         }
     }
-    LogPrint("disp: MDSS IRQ: only %u interrupt resource(s), no second line (stay on ExTimer VSYNC)\n", n);
+    LogPrint("disp: MDSS IRQ: no usable second line found\n");
 }
 
 /* DIRQL entry called from the shared DxgkDdiInterruptRoutine (TgInterruptRoutine)
@@ -687,17 +704,27 @@ BOOLEAN DispHwVsyncIsr(VOID)
         !IsG116GateOpenQuiet(g_DispCcVa)) {
         return FALSE;
     }
+    /* Only claim the DPU VSYNC once the MDSS line (SPI 83) is really connected to
+     * us. Before the ACPI table is updated the line is unowned, and its status
+     * bit can be latched by our own INTR_EN write - do not turn that into VSYNC. */
+    if (InterlockedCompareExchange(&g_MdssIrqDeclared, 0, 0) == 0) {
+        return FALSE;
+    }
     InterlockedIncrement(&g_MdssIsrCount);
     top = MmioR32(g_MdssVa, MDSS_TOP_HW_INTR_STATUS);
     if ((top & MDSS_TOP_HW_INTR_MDP_BIT) == 0u) {
         return FALSE;
     }
+    /* Linux dpu_core_irq(): read the full status and write it back to clear.
+     * Clearing only the VSYNC bits would leave any other pending DPU source
+     * (underrun, etc.) asserted and turn the level-triggered MDSS line into
+     * an interrupt storm (bugcheck 0x133 DPC_WATCHDOG_VIOLATION). */
     st = MmioR32(g_MdpVa, DPU_TOP0_INTR_STATUS);
-    clr = st & DPU_TOP0_INTF12_VSYNC_MASK;
-    if (clr != 0u) {
-        MmioW32(g_MdpVa, DPU_TOP0_INTR_CLEAR, clr);
-        claimed = TRUE;
+    if (st != 0u) {
+        MmioW32(g_MdpVa, DPU_TOP0_INTR_CLEAR, st);
     }
+    claimed = TRUE; /* MDSS top-level MDP interrupt was ours */
+    clr = st & DPU_TOP0_INTF12_VSYNC_MASK;
     if (clr != 0u) {
         InterlockedIncrement(&g_HwVsyncIrqCount);
         InterlockedExchange(&g_HwVsyncLastQpcMs, (LONG)(KeQueryPerformanceCounter(NULL).QuadPart / 10000ULL));
@@ -3787,6 +3814,7 @@ VOID DispStop(VOID)
         g_MdssIrqObj = NULL;
         InterlockedExchange(&g_MdssIrqConnected, 0);
     }
+    InterlockedExchange(&g_MdssIrqDeclared, 0);
     DispSetIntfVsyncIrqMask(FALSE);
     InterlockedExchange(&g_VsyncHwHealthy, 0);
     KeAcquireSpinLock(&g_VsyncLock, &irql);

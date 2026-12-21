@@ -330,16 +330,21 @@ static BOOLEAN TgInterruptRoutine(const PVOID Ctx, ULONG Msg)
 {
     A740_ADAPTER *a = (A740_ADAPTER *)Ctx;
     BOOLEAN queueDpc = FALSE;
-    BOOLEAN dispIrq = FALSE;
     UNREFERENCED_PARAMETER(Msg);
-    dispIrq = DispHwVsyncIsr();
+    /* Dxgkrnl may connect the MDSS line (SPI 83) to this shared ISR as well.
+     * DispHwVsyncIsr() only claims the interrupt when the MDSS top-level MDP
+     * status bit is set and clears the full DPU status, so a GPU RBBM interrupt
+     * (SPI 300) cannot be mistaken for a VSYNC. */
+    if (DispHwVsyncIsr()) {
+        return TRUE;
+    }
     if (HwIsr(&queueDpc)) {
         if (queueDpc && a != NULL && a->Started && a->Dxgk.DxgkCbQueueDpc != NULL) {
             a->Dxgk.DxgkCbQueueDpc(a->Dxgk.DeviceHandle);
         }
         return TRUE;
     }
-    return dispIrq;
+    return FALSE;
 }
 
 static VOID TgDpcRoutine(const PVOID Ctx)
