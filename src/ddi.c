@@ -331,20 +331,16 @@ static BOOLEAN TgInterruptRoutine(const PVOID Ctx, ULONG Msg)
     A740_ADAPTER *a = (A740_ADAPTER *)Ctx;
     BOOLEAN queueDpc = FALSE;
     UNREFERENCED_PARAMETER(Msg);
-    /* Dxgkrnl may connect the MDSS line (SPI 83) to this shared ISR as well.
-     * DispHwVsyncIsr() only claims the interrupt when the MDSS top-level MDP
-     * status bit is set and clears the full DPU status, so a GPU RBBM interrupt
-     * (SPI 300) cannot be mistaken for a VSYNC. */
-    if (DispHwVsyncIsr()) {
-        return TRUE;
-    }
+    /* When Dxgkrnl owns SPI 83 instead of letting IoConnectInterruptEx bind it,
+     * DispHwVsyncIsrShared() handles the MDSS line without skipping RBBM. */
+    BOOLEAN dispHandled = DispHwVsyncIsrShared();
     if (HwIsr(&queueDpc)) {
         if (queueDpc && a != NULL && a->Started && a->Dxgk.DxgkCbQueueDpc != NULL) {
             a->Dxgk.DxgkCbQueueDpc(a->Dxgk.DeviceHandle);
         }
         return TRUE;
     }
-    return FALSE;
+    return dispHandled;
 }
 
 static VOID TgDpcRoutine(const PVOID Ctx)
@@ -2660,7 +2656,7 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
     NTSTATUS st;
 
     LogOpen();
-    LogPrint("==== Adreno 740 WDDM 2.7 KMD v2.19.13.1 (DPU9 cursor) ====\n");
+    LogPrint("==== Adreno 740 WDDM 2.7 KMD v2.19.14.0 (MDSS hardware VSYNC) ====\n");
     LogFlush();
     MsmInit();
 
