@@ -2656,7 +2656,7 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
     NTSTATUS st;
 
     LogOpen();
-    LogPrint("==== Adreno 740 WDDM 2.7 KMD v2.19.14.1 (MDSS hardware VSYNC) ====\n");
+    LogPrint("==== Adreno 740 WDDM 2.7 KMD v2.19.14.2 (MPO3 scanout release) ====\n");
     LogFlush();
     MsmInit();
 

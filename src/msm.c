@@ -233,6 +233,10 @@ static ULONG MsmWaitDwmComposeIdle(ULONG LastSeenSeq, ULONG TimeoutMs)
         TimeoutMs = 100u;
     }
     if (LastSeenSeq != 0u) {
+        /* Capture the work this acquire must cover once. A later DWM
+         * submit can race every wake on an animating desktop. Still
+         * drain the current ring-0 consumer fence below. */
+        ULONG required = (ULONG)InterlockedCompareExchange(&g_DwmSubmitSeq, 0, 0);
         LONGLONG maxTicks = (freq.QuadPart * (LONGLONG)TimeoutMs) / 1000LL;
         LONGLONG t0 = now.QuadPart;
         BOOLEAN waited = FALSE;
@@ -241,11 +245,8 @@ static ULONG MsmWaitDwmComposeIdle(ULONG LastSeenSeq, ULONG TimeoutMs)
             KIRQL irql;
             KeAcquireSpinLock(&g_DwmComposeLock, &irql);
             curFlipSeq = (ULONG)InterlockedCompareExchange(&g_DwmLastFlipSubmitSeq, 0, 0);
-            ULONG curSubSeq = (ULONG)InterlockedCompareExchange(&g_DwmSubmitSeq, 0, 0);
-            /* Wait until DWM has completed at least one NEW Ring 0 submit + primary flip
-             * strictly after LastSeenSeq, AND no newer Ring 0 submit is still mid-flight. */
             BOOLEAN needWait = ((LONG)(curFlipSeq - LastSeenSeq) <= 0) ||
-                               ((LONG)(curSubSeq - curFlipSeq) > 0);
+                               ((LONG)(curFlipSeq - required) < 0);
             if (needWait) {
                 KeClearEvent(&g_DwmComposeEvent);
             }
@@ -3839,10 +3840,22 @@ static NTSTATUS Submit(struct drm_msm_gem_submit *A, PVOID Owner, A740_SUBMIT_TI
                 !InterlockedCompareExchange(&wbo->DisplaySeen, 0, 0) ||
                 !InterlockedCompareExchange(&wbo->IsUbwcScanout, 0, 0))
                 continue;
+            /* A peer wait can turn a formerly free image into the front
+             * buffer. Do not reserve ring 0 against its replacement. */
+            if (turn) {
+                BOOLEAN vsync;
+                if (!DispScanoutBusy(wbo, &vsync)) continue;
+                SubmitLock(&g_CrossRingSubmitLock, Timing ? &Timing->CrossLock : NULL);
+                SubmitEndComposeTurn();
+                turn = FALSE;
+                KeReleaseMutex(&g_CrossRingSubmitLock, FALSE);
+            }
             ULONGLONG start = Timing ? A740Time100ns() : 0;
             BOOLEAN released = DispWaitBoNotScanningForWrite(wbo);
             if (Timing) Timing->Scanout += A740Time100ns() - start;
             if (!released) {
+                LogPrint("msm: scanout write blocked id=%llu bo=%lu flags=0x%x ring=%lu bos=%lu dwm=%u\n",
+                         wbo->ScanId, wbo->Handle, bos[i].flags, targetRing, pinnedCount, compositor);
                 st = STATUS_IO_TIMEOUT;
                 goto unpin;
             }

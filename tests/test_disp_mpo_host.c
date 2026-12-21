@@ -12,6 +12,7 @@
 #include <string.h>
 
 #include "../src/disp_mpo.h"
+#include "../src/disp_flip_sync.h"
 #include "../src/disp_rotate.h"
 
 static int g_Fail = 0;
@@ -915,8 +916,40 @@ static void test_stretch_fill_and_sharp_de(void)
     CHECK(fs.dst_t == 158 && fs.dst_b == 1872);
 }
 
+static void test_client_scanout_release(void)
+{
+    CHECK(a740_mpo_client_needs_composition(2, 1, 0));
+    CHECK(!a740_mpo_client_needs_composition(2, 0, 0));
+    CHECK(!a740_mpo_client_needs_composition(2, 1, 1));
+    CHECK(!a740_mpo_client_needs_composition(1, 1, 0));
+
+    MOCK_MDP m = {0};
+    A740_MPO_HW_IO io = { &m, mock_rd32, mock_wr32, NULL };
+    A740_MPO_FRAME_PLAN prev, off;
+    A740_MPO_COMMIT_RESULT res;
+    A740_SCAN_SLOT slot = { .active = 17 };
+    a740_mpo_build_single_plane_plan(3048, 2032, A740_MPO_FMT_X8R8G8B8,
+                                     12288, 0x40000000u, 0, &prev);
+    a740_mpo_build_disable_plan(3048, 2032, &off);
+    a740_mpo_commit_plan(&io, &off, &prev, 0, 0, &res);
+    CHECK(res.full_reconfig && !m.dp_pipe_touched);
+    CHECK(res.flush_written == (prev.sspp_flush_mask | DPU9_MPO_FLUSH_LM0 |
+                                 DPU9_MPO_FLUSH_LM1 | DPU9_MPO_FLUSH_CTL));
+    CHECK(mock_rd32(&m, DPU9_MPO_CTL0_OFF + DPU9_MPO_CTL_FETCH_PIPE_ACT) == 0);
+    CHECK(mock_rd32(&m, DPU9_MPO_CTL0_OFF + DPU9_MPO_CTL_LAYER_LM0) == DPU9_MPO_CTL_BORDER_OUT);
+    CHECK(mock_rd32(&m, DPU9_MPO_CTL0_OFF + DPU9_MPO_CTL_FLUSH) == res.flush_written);
+    a740_scan_arm(&slot, 0, 0, res.flush_written);
+    a740_scan_latch(&slot, DPU9_MPO_FLUSH_VIG1);
+    CHECK(a740_scan_owns(&slot, 17));
+    a740_scan_latch(&slot, DPU9_MPO_FLUSH_LM0);
+    CHECK(a740_scan_owns(&slot, 17));
+    a740_scan_latch(&slot, 0);
+    CHECK(!a740_scan_owns(&slot, 17));
+}
+
 int main(void)
 {
+    test_client_scanout_release();
     test_qseed_golden_and_residency();
     test_qseed_with_dma_background();
     test_qseed_reconfig_fields();
