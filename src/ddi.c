@@ -330,14 +330,16 @@ static BOOLEAN TgInterruptRoutine(const PVOID Ctx, ULONG Msg)
 {
     A740_ADAPTER *a = (A740_ADAPTER *)Ctx;
     BOOLEAN queueDpc = FALSE;
+    BOOLEAN dispIrq = FALSE;
     UNREFERENCED_PARAMETER(Msg);
+    dispIrq = DispHwVsyncIsr();
     if (HwIsr(&queueDpc)) {
         if (queueDpc && a != NULL && a->Started && a->Dxgk.DxgkCbQueueDpc != NULL) {
             a->Dxgk.DxgkCbQueueDpc(a->Dxgk.DeviceHandle);
         }
         return TRUE;
     }
-    return FALSE;
+    return dispIrq;
 }
 
 static VOID TgDpcRoutine(const PVOID Ctx)

@@ -439,6 +439,7 @@ VOID     DispScanoutLock(VOID);
 VOID     DispScanoutUnlock(VOID);
 VOID     DispVsyncEnable(BOOLEAN Enable);
 VOID     DispVsyncEnableSource(UINT SrcId, BOOLEAN Enable);
+BOOLEAN  DispHwVsyncIsr(VOID);
 VOID     DispPresentRects(A740_ALLOCATION *Dst, const UCHAR *DstPixels, const RECT *Rects, ULONG Count);
 VOID     DispScanoutWork(VOID);
 VOID     DispSystemDisplayEnable(VOID);

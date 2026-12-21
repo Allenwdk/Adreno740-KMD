@@ -124,6 +124,20 @@ static PEX_TIMER                g_VsyncTimer = NULL;
 static PEX_TIMER                g_DpVsyncTimer = NULL;
 static volatile LONG            g_DpVsyncEnabled = 0;
 static volatile LONGLONG        g_LastVsyncQpc = 0;
+static volatile LONG            g_HwVsyncIrqCount = 0;
+static volatile LONG            g_HwVsyncLastQpcMs = 0;
+static volatile LONG            g_VsyncSwWatchdogFires = 0;
+static volatile LONG            g_VsyncHwHealthy = 0;
+static PKINTERRUPT              g_MdssIrqObj = NULL;
+static volatile LONG            g_MdssIrqConnected = 0;
+static volatile LONG            g_MdssIsrCount = 0;
+static KSPIN_LOCK               g_MdssIrqLock;
+static BOOLEAN DispHwVsyncIsrThunk(PKINTERRUPT Interrupt, PVOID Context);
+static BOOLEAN                  g_MdssIrqLockInit = FALSE;
+static KDPC                     g_HwVsyncDpc;
+static KDEFERRED_ROUTINE        DispHwVsyncDpc;
+static LONGLONG DispComputeNextVsyncDelay100ns(LONG Hz, BOOLEAN InitialSnap);
+
 static KEVENT                   g_BrightKick;
 static KEVENT                   g_BrightStop;
 static PKTHREAD                 g_BrightThread = NULL;
@@ -261,8 +275,15 @@ static BOOLEAN DispIsSampledBlack(A740_ALLOCATION *Al)
 static volatile LONG            g_MpoActive = 0;
 
 /* Mainline Linux dpu_hw_intf.c & SM8550 DPU 9.0 / DSI 6G v2.7.0 verified register offsets */
+#define DPU_TOP0_INTR_EN            0x010u
 #define DPU_TOP0_INTR_STATUS        0x014u
+#define DPU_TOP0_INTR_CLEAR         0x018u
 #define DPU_TOP0_INTF12_UDR_MASK    0x14000000u /* INTF1 bit 26 | INTF2 bit 28 */
+#define DPU_TOP0_INTF1_VSYNC_BIT    0x08000000u /* dpu_9_0_sm8550.h: intf_1 intr_vsync = bit 27 */
+#define DPU_TOP0_INTF2_VSYNC_BIT    0x20000000u /* dpu_9_0_sm8550.h: intf_2 intr_vsync = bit 29 */
+#define DPU_TOP0_INTF12_VSYNC_MASK  (DPU_TOP0_INTF1_VSYNC_BIT | DPU_TOP0_INTF2_VSYNC_BIT)
+#define MDSS_TOP_HW_INTR_STATUS     0x010u
+#define MDSS_TOP_HW_INTR_MDP_BIT    0x00000001u /* mdss.xml: HW_INTR_STATUS.INTR_MDP = bit 0 */
 #define DPU_INTF_TIMING_EN          0x000u
 #define DPU_INTF_HSYNC_CTL          0x008u
 #define DPU_INTF_VSYNC_PERIOD_F0    0x00Cu
@@ -551,6 +572,148 @@ static BOOLEAN IsG116GateOpenQuiet(volatile UCHAR *Cc)
             (ahbCbcr & 0x80000001u) == 1u &&
             (gdscr & 0x80000007u) == 0x80000000u &&
             (cfgGdscr & 0x00018000u) == 0x00010000u) ? TRUE : FALSE;
+}
+
+/* Hardware DPU9 INTF_1 VSYNC interrupt (MDP_SSPP_TOP0_INTR bit 27 on SM8550 DPU 9.0). */
+static VOID DispSetIntfVsyncIrqMask(BOOLEAN Enable)
+{
+    ULONG en, st, clr;
+
+    if (g_MdpVa == NULL || g_DispCcVa == NULL || !IsG116GateOpenQuiet(g_DispCcVa)) {
+        return;
+    }
+    st = MmioR32(g_MdpVa, DPU_TOP0_INTR_STATUS);
+    en = MmioR32(g_MdpVa, DPU_TOP0_INTR_EN);
+    if (Enable) {
+        en |= DPU_TOP0_INTF1_VSYNC_BIT;
+        MmioW32(g_MdpVa, DPU_TOP0_INTR_EN, en);
+        clr = st & DPU_TOP0_INTF12_VSYNC_MASK;
+        if (clr != 0u) {
+            MmioW32(g_MdpVa, DPU_TOP0_INTR_CLEAR, clr);
+        }
+    } else {
+        en &= ~DPU_TOP0_INTF12_VSYNC_MASK;
+        MmioW32(g_MdpVa, DPU_TOP0_INTR_EN, en);
+        clr = st & DPU_TOP0_INTF12_VSYNC_MASK;
+        if (clr != 0u) {
+            MmioW32(g_MdpVa, DPU_TOP0_INTR_CLEAR, clr);
+        }
+    }
+}
+
+/* The GPU device's _CRS carries two line-based interrupts: SPI 300 (Adreno RBBM,
+ * owned by Dxgkrnl) and SPI 83 (MDSS top-level MDP). Dxgkrnl only connects the first
+ * line to DxgkDdiInterruptRoutine, so the MDSS line is connected here directly from
+ * the translated resource list. Falls back silently to the ExTimer VSYNC source if
+ * the ACPI table does not (yet) declare the second interrupt. */
+static VOID DispConnectMdssInterrupt(VOID)
+{
+    DXGK_DEVICE_INFO info;
+    PCM_RESOURCE_LIST res;
+    PCM_PARTIAL_RESOURCE_DESCRIPTOR desc;
+    ULONG i, n, firstIrq = 0u;
+
+    if (InterlockedCompareExchange(&g_MdssIrqConnected, 0, 0) != 0 || g_DispDxgk.DxgkCbGetDeviceInformation == NULL) {
+        return;
+    }
+    RtlZeroMemory(&info, sizeof(info));
+    if (!NT_SUCCESS(g_DispDxgk.DxgkCbGetDeviceInformation(g_DispDxgk.DeviceHandle, &info)) ||
+        info.TranslatedResourceList == NULL) {
+        LogPrint("disp: MDSS IRQ: no translated resource list (stay on ExTimer VSYNC)\n");
+        return;
+    }
+    res = info.TranslatedResourceList;
+    if (res->Count == 0u) {
+        return;
+    }
+    if (!g_MdssIrqLockInit) {
+        KeInitializeSpinLock(&g_MdssIrqLock);
+        g_MdssIrqLockInit = TRUE;
+    }
+    desc = res->List[0].PartialResourceList.PartialDescriptors;
+    n = res->List[0].PartialResourceList.Count;
+    for (i = 0u; i < n; i++) {
+        if (desc[i].Type != CmResourceTypeInterrupt) {
+            continue;
+        }
+        if ((desc[i].Flags & CM_RESOURCE_INTERRUPT_MESSAGE) != 0u) {
+            continue; /* only line-based GIC SPIs are expected here */
+        }
+        if (firstIrq == 0u) {
+            firstIrq = desc[i].u.Interrupt.Vector;
+            continue; /* first line is the GPU RBBM IRQ owned by Dxgkrnl */
+        }
+        {
+            IO_CONNECT_INTERRUPT_PARAMETERS p;
+            NTSTATUS st;
+            RtlZeroMemory(&p, sizeof(p));
+            p.Version = CONNECT_FULLY_SPECIFIED;
+            p.FullySpecified.PhysicalDeviceObject = info.PhysicalDeviceObject;
+            p.FullySpecified.InterruptObject = &g_MdssIrqObj;
+            p.FullySpecified.ServiceRoutine = DispHwVsyncIsrThunk;
+            p.FullySpecified.ServiceContext = NULL;
+            p.FullySpecified.SpinLock = &g_MdssIrqLock;
+            p.FullySpecified.SynchronizeIrql = (KIRQL)desc[i].u.Interrupt.Level;
+            p.FullySpecified.FloatingSave = FALSE;
+            p.FullySpecified.ShareVector = (desc[i].ShareDisposition == CmResourceShareShared) ? TRUE : FALSE;
+            p.FullySpecified.Vector = desc[i].u.Interrupt.Vector;
+            p.FullySpecified.Irql = (KIRQL)desc[i].u.Interrupt.Level;
+            p.FullySpecified.InterruptMode = (desc[i].Flags & CM_RESOURCE_INTERRUPT_LATCHED) ? Latched : LevelSensitive;
+            p.FullySpecified.ProcessorEnableMask = desc[i].u.Interrupt.Affinity;
+            st = IoConnectInterruptEx(&p);
+            if (NT_SUCCESS(st)) {
+                InterlockedExchange(&g_MdssIrqConnected, 1);
+                LogPrint("disp: MDSS IRQ connected vec=0x%x irql=%u share=%u (SPI 83 hardware VSYNC)\n",
+                         desc[i].u.Interrupt.Vector, desc[i].u.Interrupt.Level, desc[i].ShareDisposition);
+            } else {
+                LogPrint("disp: MDSS IRQ connect failed vec=0x%x -> %08x (stay on ExTimer VSYNC)\n",
+                         desc[i].u.Interrupt.Vector, st);
+            }
+            return;
+        }
+    }
+    LogPrint("disp: MDSS IRQ: only %u interrupt resource(s), no second line (stay on ExTimer VSYNC)\n", n);
+}
+
+/* DIRQL entry called from the shared DxgkDdiInterruptRoutine (TgInterruptRoutine)
+ * when the MDSS SPI line is asserted. Returns TRUE when the interrupt belonged to
+ * the display engine (and was dismissed), FALSE otherwise. */
+BOOLEAN DispHwVsyncIsr(VOID)
+{
+    ULONG top, st, clr;
+    BOOLEAN claimed = FALSE;
+
+    if (!g_DispStarted || g_MdpVa == NULL || g_MdssVa == NULL || g_DispCcVa == NULL ||
+        !IsG116GateOpenQuiet(g_DispCcVa)) {
+        return FALSE;
+    }
+    InterlockedIncrement(&g_MdssIsrCount);
+    top = MmioR32(g_MdssVa, MDSS_TOP_HW_INTR_STATUS);
+    if ((top & MDSS_TOP_HW_INTR_MDP_BIT) == 0u) {
+        return FALSE;
+    }
+    st = MmioR32(g_MdpVa, DPU_TOP0_INTR_STATUS);
+    clr = st & DPU_TOP0_INTF12_VSYNC_MASK;
+    if (clr != 0u) {
+        MmioW32(g_MdpVa, DPU_TOP0_INTR_CLEAR, clr);
+        claimed = TRUE;
+    }
+    if (clr != 0u) {
+        InterlockedIncrement(&g_HwVsyncIrqCount);
+        InterlockedExchange(&g_HwVsyncLastQpcMs, (LONG)(KeQueryPerformanceCounter(NULL).QuadPart / 10000ULL));
+        if (InterlockedCompareExchange(&g_VsyncHwHealthy, 0, 0) == 0) {
+            InterlockedExchange(&g_VsyncHwHealthy, 1);
+        }
+        KeInsertQueueDpc(&g_HwVsyncDpc, NULL, NULL);
+    }
+    return claimed;
+}
+
+static BOOLEAN DispHwVsyncIsrThunk(PKINTERRUPT Interrupt, PVOID Context)
+{
+    UNREFERENCED_PARAMETER(Interrupt);
+    UNREFERENCED_PARAMETER(Context);
+    return DispHwVsyncIsr();
 }
 
 static uint32_t DispMpoMmioRd32(void *ctx, uint32_t mdp_off)
@@ -2706,6 +2869,41 @@ static BOOLEAN VsyncNotifyRoutine(PVOID Ctx)
     return notified;
 }
 
+/* DPC-context hardware VSYNC completion: runs after the MDSS SPI ISR cleared the
+ * DPU9 INTF VSYNC bit. Reports CRTC_VSYNC (or the MPO2 variant) to Dxgkrnl and
+ * wakes the scanout waiters, exactly like the legacy software timer callback did. */
+static VOID DispHwVsyncDpc(PKDPC Dpc, PVOID Ctx, PVOID Arg1, PVOID Arg2)
+{
+    BOOLEAN ret = FALSE;
+
+    UNREFERENCED_PARAMETER(Dpc);
+    UNREFERENCED_PARAMETER(Ctx);
+    UNREFERENCED_PARAMETER(Arg1);
+    UNREFERENCED_PARAMETER(Arg2);
+    if (!g_DispStarted || InterlockedCompareExchange(&g_VsyncEnabled, 0, 0) == 0) {
+        return;
+    }
+    {
+        static LONG s_HwFirstLogged = 0;
+        if (InterlockedIncrement(&s_HwFirstLogged) == 1) {
+            LogPrint("disp: hardware INTF VSYNC IRQ driving CRTC_VSYNC (MDSS SPI 83)\n");
+        }
+    }
+    if (g_DispDxgk.DxgkCbSynchronizeExecution != NULL) {
+        (void)g_DispDxgk.DxgkCbSynchronizeExecution(
+            g_DispDxgk.DeviceHandle, VsyncNotifyRoutine, NULL, 0, &ret);
+    }
+    MsmNotifyScanout();
+    if (g_MpoScanReleaseEvtInit &&
+        (InterlockedExchange(&g_MpoScanReleased, 0) != 0 ||
+         InterlockedCompareExchange(&g_MpoScanWaiters, 0, 0) > 0)) {
+        KeSetEvent(&g_MpoScanReleaseEvt, IO_NO_INCREMENT, FALSE);
+    }
+    if (g_MpoFlushEvtInit) {
+        KeSetEvent(&g_MpoFlushEvt, IO_NO_INCREMENT, FALSE);
+    }
+}
+
 static VOID DispDpRecordCommittedFlip(PHYSICAL_ADDRESS PrimaryAddr, ULONGLONG PresentId,
                                       BOOLEAN HwAddrChanged, ULONG FrameBeforeFlush,
                                       ULONG CtlFlushBefore, ULONG FlushMask, BOOLEAN HwCheck,
@@ -3059,6 +3257,28 @@ static VOID VsyncTimerCb(PEX_TIMER Timer, PVOID Ctx)
     if (!g_DispStarted || InterlockedCompareExchange(&g_VsyncEnabled, 0, 0) == 0) {
         return;
     }
+    /* Hardware INTF VSYNC IRQ is the primary source. This timer tick is only a
+     * watchdog for blanked / clock-gated / IRQ-lost states; when the hardware path
+     * is healthy, do not duplicate CRTC_VSYNC here (just re-arm the watchdog). */
+    if (InterlockedCompareExchange(&g_VsyncHwHealthy, 0, 0) != 0) {
+        LONG nowMs = (LONG)(KeQueryPerformanceCounter(NULL).QuadPart / 10000ULL);
+        LONG lastMs = InterlockedCompareExchange(&g_HwVsyncLastQpcMs, 0, 0);
+        if (lastMs != 0 && (nowMs - lastMs) < 100) {
+            /* Hardware IRQ is alive: re-arm this timer only as a low-rate watchdog. */
+            KeAcquireSpinLock(&g_VsyncLock, &irql);
+            if (g_DispStarted && g_VsyncTimer != NULL && InterlockedCompareExchange(&g_VsyncEnabled, 0, 0) != 0) {
+                EXT_SET_PARAMETERS params;
+                ExInitializeSetTimerParameters(&params);
+                params.NoWakeTolerance = 0;
+                (void)ExSetTimer(g_VsyncTimer, -166667LL, 0, &params);
+            }
+            KeReleaseSpinLock(&g_VsyncLock, irql);
+            return;
+        }
+        InterlockedExchange(&g_VsyncHwHealthy, 0);
+        LogPrint("disp: hardware VSYNC IRQ stale -> falling back to ExTimer VSYNC\n");
+    }
+    InterlockedIncrement(&g_VsyncSwWatchdogFires);
     if (g_DispDxgk.DxgkCbSynchronizeExecution != NULL) {
         (void)g_DispDxgk.DxgkCbSynchronizeExecution(
             g_DispDxgk.DeviceHandle, VsyncNotifyRoutine, NULL, 0, &ret);
@@ -3353,6 +3573,10 @@ NTSTATUS DispStart(PDXGKRNL_INTERFACE Dxgk)
     g_MpoFlushNeedsHwCheck = 0;
     g_VsyncEnabled = 0;
     g_DpVsyncEnabled = 0;
+    g_VsyncHwHealthy = 0;
+    g_HwVsyncIrqCount = 0;
+    g_VsyncSwWatchdogFires = 0;
+    g_MdssIsrCount = 0;
     g_TargetHz = 120;
     g_HwPanelHz = 0;
     g_ScanCount = 0;
@@ -3392,6 +3616,7 @@ NTSTATUS DispStart(PDXGKRNL_INTERFACE Dxgk)
     }
     KeInitializeDpc(&g_ScanDpc, ScanDpc, NULL);
     KeInitializeDpc(&g_ScanReleaseDpc, DispScanReleaseDpc, NULL);
+    KeInitializeDpc(&g_HwVsyncDpc, DispHwVsyncDpc, NULL);
     KeInitializeEvent(&g_MpoScanReleaseEvt, NotificationEvent, FALSE);
     g_MpoScanReleaseEvtInit = TRUE;
     g_MpoScanWaitTimer = ExAllocateTimer(MpoScanWaitTimerCb, NULL, EX_TIMER_HIGH_RESOLUTION);
@@ -3505,6 +3730,7 @@ NTSTATUS DispStart(PDXGKRNL_INTERFACE Dxgk)
         DispPublishPanelState(TRUE);
     }
 
+    DispConnectMdssInterrupt();
     LogPrint("disp: started %ux%u @ %uHz (fb=0x%llx->%p shadow=%p bytes=%llu hiResVsync=1 scanThread=%u brightAsync=1 dp=target1)\n",
              g_PostInfo.Width, g_PostInfo.Height,
              g_HwPanelHz ? g_HwPanelHz : 120u,
@@ -3552,6 +3778,17 @@ VOID DispStop(VOID)
     }
     DpStop();
     PEX_TIMER swt = NULL;
+    if (InterlockedCompareExchange(&g_MdssIrqConnected, 0, 0) != 0 && g_MdssIrqObj != NULL) {
+        IO_DISCONNECT_INTERRUPT_PARAMETERS dp;
+        RtlZeroMemory(&dp, sizeof(dp));
+        dp.Version = CONNECT_FULLY_SPECIFIED;
+        dp.ConnectionContext.InterruptObject = g_MdssIrqObj;
+        (void)IoDisconnectInterruptEx(&dp);
+        g_MdssIrqObj = NULL;
+        InterlockedExchange(&g_MdssIrqConnected, 0);
+    }
+    DispSetIntfVsyncIrqMask(FALSE);
+    InterlockedExchange(&g_VsyncHwHealthy, 0);
     KeAcquireSpinLock(&g_VsyncLock, &irql);
     g_DispStarted = FALSE;
     InterlockedExchange(&g_VsyncEnabledSrc[0], 0);
@@ -4078,18 +4315,28 @@ static VOID DispVsyncRecomputeLocked(BOOLEAN RearmIfRunning)
                              InterlockedCompareExchange(&g_VsyncEnabledSrc[t0Src], 0, 0) != 0);
     BOOLEAN t1En = (BOOLEAN)(t1Src >= 0 && t1Src < 2 &&
                              InterlockedCompareExchange(&g_VsyncEnabledSrc[t1Src], 0, 0) != 0);
-    LONG wasT0 = InterlockedExchange(&g_VsyncEnabled, t0En ? 1 : 0);
+    (VOID)InterlockedExchange(&g_VsyncEnabled, t0En ? 1 : 0);
     LONG wasT1 = InterlockedExchange(&g_DpVsyncEnabled, t1En ? 1 : 0);
 
+    if (t0En && g_DispStarted) {
+        DispSetIntfVsyncIrqMask(TRUE);
+        LogPrint("disp: INTF1 VSYNC IRQ enabled (TOP0_EN bit27), ExTimer stays active until HW IRQ seen\n");
+    } else if (!t0En && g_DispStarted) {
+        DispSetIntfVsyncIrqMask(FALSE);
+        InterlockedExchange(&g_VsyncHwHealthy, 0);
+    }
     if (g_DispStarted && g_VsyncTimer != NULL) {
-        if (t0En && (!wasT0 || RearmIfRunning)) {
+        if (t0En) {
             EXT_SET_PARAMETERS params;
             LONG hz = InterlockedCompareExchange(&g_TargetHz, 0, 0);
             LONGLONG delay100ns = DispComputeNextVsyncDelay100ns(hz, TRUE);
+            if (InterlockedCompareExchange(&g_VsyncHwHealthy, 0, 0) != 0 && delay100ns < 166667LL) {
+                delay100ns = 166667LL; /* HW IRQ healthy: this timer is only a slow watchdog */
+            }
             ExInitializeSetTimerParameters(&params);
             params.NoWakeTolerance = 0;
             (void)ExSetTimer(g_VsyncTimer, -delay100ns, 0, &params);
-        } else if (!t0En) {
+        } else {
             (void)ExCancelTimer(g_VsyncTimer, NULL);
         }
     }
@@ -6785,6 +7032,8 @@ static VOID DispEnterLowPower(VOID)
         (VOID)ExCancelTimer(g_DpVsyncTimer, NULL);
     }
     KeReleaseSpinLock(&g_VsyncLock, irql);
+    DispSetIntfVsyncIrqMask(FALSE);
+    InterlockedExchange(&g_VsyncHwHealthy, 0);
     if (KeGetCurrentIrql() == PASSIVE_LEVEL && g_TimerResSet) {
         (VOID)ExSetTimerResolution(5000u, FALSE);
         g_TimerResSet = FALSE;
@@ -9323,7 +9572,7 @@ static VOID DispMpoCommitPlanLocked(
         }
         ULONG udrCnt = DispReadTop0UdrStatus();
         ULONG scEn = (Plan->pipe_count > 0u && Plan->pipes[0].scaler_en) ? 1u : 0u;
-        LogPrint("disp: MPO3 HW commit #%u stages=%u pipes=%u sc=%u ubwc=0x%x(tot=%u err=%u) iflip=%u(tot=%u) reconfig=%u multiTot=%u fetch=0x%x flush=0x%x top0Udr=0x%x sw=%ld(sk=%ld to=%ld) bf=%ld(fc=%ld ll=%ld lf=%ld)\n",
+        LogPrint("disp: MPO3 HW commit #%u stages=%u pipes=%u sc=%u ubwc=0x%x(tot=%u err=%u) iflip=%u(tot=%u) reconfig=%u multiTot=%u fetch=0x%x flush=0x%x top0Udr=0x%x sw=%ld(sk=%ld to=%ld) bf=%ld(fc=%ld ll=%ld lf=%ld) hwVsync=%ld swWd=%ld hwOk=%ld mdssIsr=%ld mdssCon=%ld\n",
                  g_MpoHwCommitCount, Plan->stage_count, Plan->pipe_count, scEn,
                  Plan->ubwc_pipe_mask, g_UbwcFlipCount, g_UbwcErrState.total,
                  cRes.fast_iflip, g_MpoFastIflipCount, cRes.full_reconfig,
@@ -9334,7 +9583,12 @@ static VOID DispMpoCommitPlanLocked(
                  InterlockedCompareExchange(&g_MpoBusyFlushWaits, 0, 0),
                  InterlockedCompareExchange(&g_MpoFlushConflictWaits, 0, 0),
                  InterlockedCompareExchange(&g_MpoLateLineWaits, 0, 0),
-                 InterlockedCompareExchange(&g_MpoLatchFallbackHits, 0, 0));
+                 InterlockedCompareExchange(&g_MpoLatchFallbackHits, 0, 0),
+                 InterlockedCompareExchange(&g_HwVsyncIrqCount, 0, 0),
+                 InterlockedCompareExchange(&g_VsyncSwWatchdogFires, 0, 0),
+                 InterlockedCompareExchange(&g_VsyncHwHealthy, 0, 0),
+                 InterlockedCompareExchange(&g_MdssIsrCount, 0, 0),
+                 InterlockedCompareExchange(&g_MdssIrqConnected, 0, 0));
     }
 }
 
