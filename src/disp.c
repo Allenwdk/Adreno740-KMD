@@ -694,12 +694,15 @@ static VOID DispConnectMdssInterrupt(VOID)
             } else {
                 g_MdssIrqObj = NULL;
                 /* On WDDM/ARM64 Dxgkrnl owns the QCOM0740 _CRS lines and returns
-                 * STATUS_INVALID_PARAMETER (0xc00000ef) to IoConnectInterruptEx,
+                 * STATUS_INVALID_PARAMETER_1 (0xc00000ef) to IoConnectInterruptEx,
                  * routing SPI 83 to DxgkDdiInterruptRoutine (TgInterruptRoutine). */
-                if (st == STATUS_INVALID_PARAMETER || st == STATUS_SHARING_VIOLATION) {
+                if (st == STATUS_INVALID_PARAMETER_1 || st == STATUS_INVALID_PARAMETER ||
+                    st == STATUS_SHARING_VIOLATION) {
                     InterlockedExchange(&g_MdssIrqShared, 1);
-                    LogPrint("disp: MDSS IRQ connect vec=0x%lx -> %08lx (Dxgkrnl shared ISR path)\n",
-                             desc[i].u.Interrupt.Vector, (ULONG)st);
+                    LogPrint("disp: MDSS IRQ connect vec=0x%lx -> %08lx (Dxgkrnl shared ISR path; irql=%lu share=%u mode=%s)\n",
+                             desc[i].u.Interrupt.Vector, (ULONG)st,
+                             (ULONG)desc[i].u.Interrupt.Level, (UINT)desc[i].ShareDisposition,
+                             (desc[i].Flags & CM_RESOURCE_INTERRUPT_LATCHED) ? "edge" : "level");
                 } else {
                     InterlockedExchange(&g_MdssIrqShared, 0);
                     LogPrint("disp: MDSS IRQ connect vec=0x%lx -> %08lx (stay on ExTimer VSYNC)\n",
