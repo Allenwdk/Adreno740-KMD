@@ -1518,16 +1518,8 @@ static NTSTATUS APIENTRY TgPresent(const HANDLE hContext, DXGKARG_PRESENT *A)
         if (A->Flags.RedirectedFlip && src != NULL && src->hDeviceSpecificAllocation != NULL) {
             A740_ALLOCATION *srcAl = (A740_ALLOCATION *)src->hDeviceSpecificAllocation;
             if (srcAl->Bo != NULL) {
-                ULONG waitFence = KeGetCurrentIrql() == PASSIVE_LEVEL ? MsmPresentFence(srcAl) : 0u;
-                if (waitFence != 0u && !HwIsFenceDonePublic(waitFence)) {
-                    static ULONG s_RedirWaitLogs = 0u;
-                    if (!HwWaitFenceEx(waitFence, 100u, FALSE))
-                        return HwWedged() ? STATUS_DEVICE_HARDWARE_ERROR : STATUS_IO_TIMEOUT;
-                    if (++s_RedirWaitLogs <= 8u) {
-                        LogPrint("ddi: RedirectedFlip synced producer fence=%u bo=%u (%ux%u)\n",
-                                 waitFence, srcAl->Bo->Handle, srcAl->Desc.width, srcAl->Desc.height);
-                    }
-                }
+                if (KeGetCurrentIrql() == PASSIVE_LEVEL && !MsmWaitPresentReady(srcAl, 100u))
+                    return HwWedged() ? STATUS_DEVICE_HARDWARE_ERROR : STATUS_IO_TIMEOUT;
                 MsmMarkRedirected(srcAl->Bo);
             }
         }
@@ -1578,10 +1570,8 @@ static NTSTATUS APIENTRY TgPresent(const HANDLE hContext, DXGKARG_PRESENT *A)
          * GPU frame never blocks EngThread (DWM Node 0 / Paging Node 1 / 3D-VA Node 2). */
         if (c->Op == A740_CMD_BLT && c->Src->Bo != NULL &&
             KeGetCurrentIrql() == PASSIVE_LEVEL) {
-            ULONG waitFence = MsmPresentFence(c->Src);
-            if (waitFence != 0u && !HwIsFenceDonePublic(waitFence)) {
-                (void)HwWaitFenceEx(waitFence, 250u, FALSE);
-            }
+            if (!MsmWaitPresentReady(c->Src, 250u))
+                return HwWedged() ? STATUS_DEVICE_HARDWARE_ERROR : STATUS_IO_TIMEOUT;
         }
     }
     if (c->Op != A740_CMD_NOP && A->pPatchLocationListOut != NULL && A->PatchLocationListOutSize >= 2u &&
@@ -2656,7 +2646,7 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
     NTSTATUS st;
 
     LogOpen();
-    LogPrint("==== Adreno 740 WDDM 2.7 KMD v2.19.14.2 (MPO3 scanout release) ====\n");
+    LogPrint("==== Adreno 740 WDDM 2.7 KMD v2.19.22.0 (MPO3 scanout release) ====\n");
     LogFlush();
     MsmInit();
 

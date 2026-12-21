@@ -186,6 +186,21 @@ static inline int A740RingFull(A740_RING_WAIT *w, uint64_t now100ns,
 #define A740_RBBM_INT_0_FAULT_MASK          ((1u << 1) | (1u << 4) | (1u << 9) | (1u << 11) | (1u << 23))
 #define A740_RBBM_STATUS_SHADER_ACTIVE_MASK 0x00E70480u /* TSE|RAS|UCHE|TP|SP|VSC|CCU|RB */
 
+/* CP_HW_ERROR can precede HANG_DETECT. The first dump clears CB0_FSR,
+ * so latch translation faults on either interrupt. FSR 0x400 alone is benign. */
+#define A740_RBBM_CP_HW_ERROR_IRQ (1u << 9)
+#define A740_RBBM_HANG_IRQ        (1u << 23)
+static inline int A740TranslationFault(uint32_t irq, uint32_t fsr)
+{
+    return irq != 0xffffffffu && fsr != 0xffffffffu &&
+           (irq & (A740_RBBM_CP_HW_ERROR_IRQ | A740_RBBM_HANG_IRQ)) && (fsr & (1u << 1));
+}
+
+static inline uint32_t A740HangcheckErrors(uint32_t pending, int translation)
+{
+    return (pending & A740_RBBM_INT_0_FAULT_MASK) | (translation ? A740_RBBM_HANG_IRQ : 0u);
+}
+
 /* Mainline include/soc/qcom/tcs.h BCM_TCS_CMD bitfields */
 #define A740_BCM_TCS_COMMIT_BIT             (1u << 30)
 #define A740_BCM_TCS_VALID_BIT              (1u << 29)
