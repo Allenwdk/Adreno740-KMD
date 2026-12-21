@@ -3,6 +3,7 @@
  *         with Per-Process 39-bit GpuMmu Virtual Address Isolation & WSL2 GPU-PV Support
  */
 #include "adreno740.h"
+#include "disp_cursor.h"
 #include "disp_mpo.h"
 
 /* Official WDK 10.0.26100 structs from d3dkmdt.h (DXGK_NODE_PERFDATA, DXGK_ADAPTER_PERFDATA,
@@ -358,6 +359,7 @@ static NTSTATUS TgSetPowerState(const PVOID Ctx, ULONG Uid, DEVICE_POWER_STATE P
 static VOID TgResetDevice(const PVOID Ctx)
 {
     UNREFERENCED_PARAMETER(Ctx);
+    DispCursorReset();
 }
 
 static VOID TgUnload(VOID)
@@ -420,6 +422,10 @@ static NTSTATUS QueryAdapterInfoInner(const A740_ADAPTER *A, const DXGKARG_QUERY
         c->WDDMVersion = DXGKDDI_WDDMv2_7;
         c->HighestAcceptableAddress.QuadPart = A740_SMMU_PA_LIMIT;
         c->MaxAllocationListSlotId = 16;
+        if (DispCursorSupported()) {
+            c->MaxPointerWidth = c->MaxPointerHeight = A740_CURSOR_SIZE;
+            c->PointerCaps.Color = 1;
+        }
         c->SchedulingCaps.MultiEngineAware = 1;
         c->SchedulingCaps.PreemptionAware = 1;
         c->SchedulingCaps.NoDmaPatching = 1; /* Required by WDDM 2.x D3D12Core pre-OpenAdapter12 gate; proven stable with DWM/D3D11 */
@@ -2118,6 +2124,7 @@ static NTSTATUS APIENTRY TgSubmitCommandVirtual(const HANDLE hAdapter, const DXG
 static NTSTATUS APIENTRY TgResetFromTimeout(const HANDLE hAdapter)
 {
     A740_ADAPTER *a = (A740_ADAPTER *)hAdapter;
+    DispCursorReset();
     LogPrint("TDR: ResetFromTimeout invoked (wedged=%u done=%u last=%u)\n",
              HwWedged() ? 1u : 0u, HwCompletedFence(), HwLastSubmittedFence());
     EngPurgeNode(A740_NUM_NODES);
@@ -2141,6 +2148,7 @@ static NTSTATUS APIENTRY TgRestartFromTimeout(const HANDLE hAdapter)
     if (!HwReady() || HwWedged()) {
         (void)HwRecover();
     }
+    DispCursorRestart();
     return STATUS_SUCCESS;
 }
 
@@ -2549,15 +2557,13 @@ static NTSTATUS APIENTRY TgSetPalette(const HANDLE hAdapter, const DXGKARG_SETPA
 static NTSTATUS APIENTRY TgSetPointerPosition(const HANDLE hAdapter, const DXGKARG_SETPOINTERPOSITION *A)
 {
     UNREFERENCED_PARAMETER(hAdapter);
-    UNREFERENCED_PARAMETER(A);
-    return STATUS_SUCCESS;
+    return DispSetPointerPosition(A);
 }
 
 static NTSTATUS APIENTRY TgSetPointerShape(const HANDLE hAdapter, const DXGKARG_SETPOINTERSHAPE *A)
 {
     UNREFERENCED_PARAMETER(hAdapter);
-    UNREFERENCED_PARAMETER(A);
-    return STATUS_SUCCESS;
+    return DispSetPointerShape(A);
 }
 
 static NTSTATUS APIENTRY TgControlModeBehavior(const HANDLE hAdapter, DXGKARG_CONTROLMODEBEHAVIOR *A)
@@ -2647,7 +2653,7 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
     NTSTATUS st;
 
     LogOpen();
-    LogPrint("==== Adreno 740 WDDM 2.7 KMD v2.19.12.0 (VidMm BO) ====\n");
+    LogPrint("==== Adreno 740 WDDM 2.7 KMD v2.19.13.0 (DPU9 cursor) ====\n");
     LogFlush();
     MsmInit();
 
