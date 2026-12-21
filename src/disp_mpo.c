@@ -953,6 +953,15 @@ int a740_mpo_plan_frame_ex(
     return 1;
 }
 
+void a740_mpo_build_disable_plan(uint32_t w, uint32_t h, A740_MPO_FRAME_PLAN *plan)
+{
+    mpo_zero_mem(plan, sizeof(*plan));
+    plan->valid = 1U;
+    plan->panel_w = w;
+    plan->panel_h = h;
+    plan->ctl_layer[0] = DPU9_MPO_CTL_BORDER_OUT;
+}
+
 void a740_mpo_build_single_plane_plan(
     uint32_t panel_w,
     uint32_t panel_h,

@@ -16,7 +16,9 @@ def section(src, start, end):
 def main():
     msm = (ROOT / "src/msm.c").read_text()
     disp = (ROOT / "src/disp.c").read_text()
-    src = STUBS + section(disp, "static BOOLEAN DispWaitScanoutRelease(", "BOOLEAN DispIsOwnerAsidScanning(")
+    src = STUBS + section(disp, "BOOLEAN DispScanoutBusy(", "/* Best-effort snapshot")
+    src += WRITER + section(disp, "static BOOLEAN DispWaitScanoutRelease(", "BOOLEAN DispIsOwnerAsidScanning(")
+    src += section(msm, "static ULONG MsmWaitDwmComposeIdle(", "VOID MsmResetLastOwner(")
     src += section(msm, "/* Private notification events:", "static KSPIN_LOCK g_ScanoutWaitLock;")
     src += "static LIST_ENTRY g_ScanoutWaitList;\n"
     src += section(msm, "typedef enum { ScanAll,", "static KDPC g_ScanoutWakeDpc;")
@@ -45,11 +47,12 @@ STUBS = r"""
 #include <string.h>
 #include "msm_present.h"
 #include "disp_flip_sync.h"
+#include "disp_mpo.h"
 
 typedef unsigned ULONG;
 typedef __u64 ULONGLONG;
 typedef __s64 LONGLONG;
-typedef int LONG, BOOLEAN, KIRQL, KEVENT;
+typedef int LONG, BOOLEAN, *PBOOLEAN, KIRQL, KEVENT;
 typedef void VOID;
 typedef void *PEX_TIMER;
 typedef struct { LONGLONG QuadPart; } LARGE_INTEGER;
@@ -57,7 +60,7 @@ typedef struct { int NoWakeTolerance; } EXT_SET_PARAMETERS;
 typedef struct link { struct link *Flink, *Blink; } LIST_ENTRY, *PLIST_ENTRY;
 typedef struct { ULONG tail[4]; } A740_AS;
 typedef struct { LIST_ENTRY Link; A740_AS *As; } A740_BO_VMA;
-typedef struct { ULONG LastFence, LastRing, DisplaySeen, IsUbwcScanout;
+typedef struct { ULONG LastFence, LastRing, DisplaySeen, IsUbwcScanout, ScanId;
                  LIST_ENTRY SharedLink, Vmas; } A740_BO;
 typedef struct {int unused;} A740_RING_WAIT;
 typedef struct {ULONGLONG Scanout, Peer, ComposeDelay, Hw, Space, CrossLock, BoLock;
@@ -67,7 +70,10 @@ enum {FALSE, TRUE, A740_NR_RINGS=4, PASSIVE_LEVEL=0, STATUS_RETRY=1,
 #define RTL_NUMBER_OF(a) (sizeof(a)/sizeof(*(a)))
 #define RtlZeroMemory(a,n) memset(a,0,n)
 #define CONTAINING_RECORD(e,t,m) ((t*)((char*)(e)-offsetof(t,m)))
-#define InterlockedCompareExchange(p,a,b) (*(p))
+#define InterlockedCompareExchange(p,a,b) __sync_val_compare_and_swap(p,b,a)
+#define InterlockedExchange(p,a) __sync_lock_test_and_set(p,a)
+#define InterlockedCompareExchange64(p,a,b) (*(p))
+#define LogPrint(...) ((void)0)
 #define InterlockedIncrement(p) (++*(p))
 #define InterlockedDecrement(p) (--*(p))
 #define KeGetCurrentIrql() 0
@@ -78,7 +84,7 @@ enum {FALSE, TRUE, A740_NR_RINGS=4, PASSIVE_LEVEL=0, STATUS_RETRY=1,
 #define KeReleaseSpinLock(l,i) ((void)(i))
 #define ExInitializeSetTimerParameters(p) ((void)(p))
 #define ExSetTimer(t,d,x,p) (watchdog=-(d))
-#define KeWaitForSingleObject(e,a,b,c,d) sleep_event(e,(d)->QuadPart)
+#define KeWaitForSingleObject(e,a,b,c,d) wait_object(e,(d)->QuadPart)
 #define HwAsLastRingFence(p,r) ((p)->tail[r])
 #define HwWedged() 0
 #define HwReady() 1
@@ -86,6 +92,9 @@ enum {FALSE, TRUE, A740_NR_RINGS=4, PASSIVE_LEVEL=0, STATUS_RETRY=1,
 #define SubmitLock(l,t) assert(!(*(l))++)
 #define KeReleaseMutex(l,b) assert((*(l))-- == 1)
 static int g_BoLock, g_CrossRingSubmitLock, g_MpoScanWaitHits, g_MpoScanWaiters;
+static int g_MpoWriteTimeouts, g_DwmComposeReady=1, g_DwmComposeEvent;
+static ULONG g_DwmLastFlipSubmitSeq, g_DwmSubmitSeq, g_DwmLastRing0Fence;
+static LONGLONG g_DwmLastFlipQpc, g_DwmLastSubmitQpc;
 static int g_MpoScanWaitTimeouts, g_MpoScanWaitSkipped, g_MpoScanReleaseEvt;
 static int g_MpoScanReleaseEvtInit=1, g_DispStarted=1, *g_MpoScanWaitTimer=&g_DispStarted;
 static LIST_ENTRY g_SharedBos, g_ComposeYielders;
@@ -93,7 +102,24 @@ static A740_AS *g_ComposeTurnAs, dwm, app, other;
 static ULONG g_ComposeTurnMask, retired, waits, queued, probes, misses;
 static ULONGLONG g_ComposeTurnUntil, now, watchdog, releaseAt;
 static int fail, expire, retry;
-static A740_SCAN_SLOT panel;
+enum {STATUS_SUCCESS=0};
+typedef struct { A740_BO *Bo; } A740_ALLOCATION;
+static A740_ALLOCATION *g_FlipAlloc, *g_DpFlipAlloc;
+static struct { A740_ALLOCATION *Alloc; int Enabled; } g_MpoLayers[4];
+static int g_MdpVa=1, g_DispCcVa=1, g_ScanLock, g_DirectFlipBusy, g_DpDirectFlipBusy;
+static int g_ScanPending, g_DisplayBlank, g_Tgt0SrcId, g_MpoActive, g_MpoLayerSeq;
+static int g_VsyncEnabled=1, g_DpActive, g_DpVisible, g_DpScanPending, g_DpVsyncEnabled=1;
+static A740_SCAN_SLOT g_PanelScan[4], g_DpScan;
+#define IsG116GateOpenQuiet(p) (p)
+#define MmioR32(p,o) (now<releaseAt ? 1u : 0u)
+static void sleep_event(int *event, LONGLONG due);
+static int wait_object(int *event, LONGLONG due) {
+    if (event!=&g_ScanLock) { sleep_event(event,due); return 0; }
+    assert(!due && !g_BoLock && !g_CrossRingSubmitLock && !g_ScanLock);
+    if (++probes<=misses) return 1;
+    g_ScanLock=1;
+    return 0;
+}
 static void init(LIST_ENTRY *h) { h->Flink=h->Blink=h; }
 static void InsertTailList(LIST_ENTRY *h, LIST_ENTRY *e) {
     e->Blink=h->Blink; e->Flink=h; h->Blink->Flink=e; h->Blink=e;
@@ -110,20 +136,28 @@ static LARGE_INTEGER KeQueryPerformanceCounter(LARGE_INTEGER *freq) {
     if (freq) freq->QuadPart=10000000;
     return (LARGE_INTEGER){(LONGLONG)now};
 }
+"""
+
+WRITER = r"""
 static int DispIsBoScanningWithFlipInFlight(A740_BO *bo, int write, int skip, int *vs, int *dead) {
     assert(write && !skip && bo && !*dead && !g_BoLock && !g_CrossRingSubmitLock);
-    *vs=0;
-    if (++probes<=misses) return 1;
-    a740_scan_latch(&panel, now<releaseAt ? 1 : 0);
-    return *vs=a740_scan_owns(&panel,1);
+    return DispScanoutBusy(bo,vs);
 }
-static void sleep_event(int *event, LONGLONG due);
+static void DispLogScanoutTimeout(const A740_BO *bo) { assert(bo && !g_ComposeTurnAs); }
+static int wait_fence(ULONG f);
+#define HwWaitFenceEx(f,t,w) wait_fence(f)
 """
 
 DEVICE = r"""
 static void sleep_event(int *event, LONGLONG due) {
     assert(!g_BoLock && !g_CrossRingSubmitLock && due<0);
-    if (event==&g_MpoScanReleaseEvt) {
+    if (event==&g_DwmComposeEvent) {
+        // More submits arrive between every primary flip and wake.
+        assert(g_DwmSubmitSeq<=11050);
+        g_DwmLastFlipSubmitSeq=g_DwmSubmitSeq++;
+        now+=100;
+    } else if (event==&g_MpoScanReleaseEvt) {
+        assert(!g_ComposeTurnAs && !g_ScanLock);
         assert(watchdog==(ULONGLONG)-due);
         now+=watchdog;
     } else {
@@ -144,7 +178,7 @@ static int wait_fence(ULONG f) {
     if (f==20) {
         assert(g_ComposeTurnAs==&dwm && g_ComposeTurnMask==4);
         if (fail==1) return 0;
-        if (fail==2) panel.active=1;
+        if (fail==2) g_PanelScan[0].active=1;
         // New work on a previously idle peer ring during the first CPU wait.
         app.tail[1]=21;
     }
@@ -159,7 +193,6 @@ static int enqueue(A740_AS *as, A740_RING_WAIT *space) {
     ++queued;
     return 0;
 }
-#define HwWaitFenceEx(f,t,w) wait_fence(f)
 #define HwSubmitPrioEx(p,a,i,d,c,n,f,t,s,m) enqueue(a,s)
 #define MsmSleepUs(us) assert(!g_BoLock && !g_CrossRingSubmitLock && !g_ComposeTurnAs)
 static int submit(A740_AS *submitAs, ULONG targetRing, TimingData *Timing,
@@ -192,25 +225,25 @@ static void test_consumer_wakes(void) {
 int main(void) {
     test_consumer_wakes();
     init(&g_SharedBos); init(&g_ComposeYielders);
-    A740_BO bo={.DisplaySeen=1,.IsUbwcScanout=1}, *pins[]={&bo};
+    A740_BO bo={.DisplaySeen=1,.IsUbwcScanout=1,.ScanId=1}, *pins[]={&bo};
     struct drm_msm_gem_submit_bo entry={.flags=MSM_SUBMIT_BO_READ};
     TimingData t={0};
-    panel.active=1;
+    g_PanelScan[0].active=1;
     assert(!submit(&other,2,&t,pins,1,&entry) && !probes);
     entry.flags=MSM_SUBMIT_BO_WRITE;
     bo.DisplaySeen=0;
     assert(!submit(&other,2,&t,pins,1,&entry) && !probes);
     bo.DisplaySeen=1;
     // A brief mutex collision does not cost a timer tick.
-    panel.active=0; misses=6;
+    g_PanelScan[0].active=0; misses=6;
     assert(!submit(&other,2,&t,pins,1,&entry) && probes>misses && !now);
     misses=10000;
     assert(submit(&other,2,&t,pins,1,&entry)==STATUS_IO_TIMEOUT && now==250000);
     assert(watchdog==2500 && probes<300);
     // Timer expiry cannot release a physical owner.
-    misses=0; panel.active=1;
+    misses=0; g_PanelScan[0].active=1;
     assert(submit(&other,2,&t,pins,1,&entry)==STATUS_IO_TIMEOUT && now==500000);
-    a740_scan_arm(&panel,2,0,1); releaseAt=now+160000;
+    a740_scan_arm(&g_PanelScan[0],2,0,1); releaseAt=now+160000;
     assert(!submit(&other,2,&t,pins,1,&entry) && now==releaseAt);
     assert(g_MpoScanWaitTimeouts==2 && !g_MpoScanWaitSkipped);
     // Shared BO omitted from bos[]. Failure must release the reservation.
@@ -224,7 +257,8 @@ int main(void) {
     fail=2;
     assert(submit(&dwm,0,&t,pins,1,&entry)==STATUS_IO_TIMEOUT);
     assert(!g_ComposeTurnAs && !queued);
-    panel.active=0; retired=app.tail[1]=0;
+    assert(g_MpoWriteTimeouts==3);
+    g_PanelScan[0].active=0; retired=app.tail[1]=0;
     t=(TimingData){0}; fail=0; retry=1;
     assert(!submit(&dwm,0,&t,NULL,0,NULL));
     assert(queued==1 && t.PeerPasses==2 && t.PeerMask==6 && t.PeerAsMask==6);
@@ -238,7 +272,51 @@ int main(void) {
     expire=1; g_ComposeTurnAs=&dwm; g_ComposeTurnMask=4; g_ComposeTurnUntil=now+123;
     assert(!submit(&app,2,&t,NULL,0,NULL) && t.ComposeDelay==173);
     assert(g_ComposeYielders.Flink==&g_ComposeYielders);
-    puts("PASS: transient retry, DPU timeout, peer revalidation, compositor yield and expiry");
+    g_DwmLastFlipQpc=(LONGLONG)now;
+    g_DwmLastFlipSubmitSeq=11047;
+    g_DwmSubmitSeq=11050;
+    g_DwmLastRing0Fence=31;
+    assert(MsmWaitDwmComposeIdle(11047,25)==11050 && retired==31);
+    // A panel disable needs a cleared mask even with healthy VSYNC.
+    // Neither the pending queue nor another display head may be skipped.
+    BOOLEAN vs=0;
+    A740_ALLOCATION al={&bo};
+    g_MpoActive=g_ScanPending=g_MpoLayers[1].Enabled=1;
+    g_MpoLayers[1].Alloc=&al;
+    assert(DispScanoutBusy(&bo,&vs) && !vs);
+    g_MpoLayers[1].Enabled=0;
+    g_PanelScan[1].active=1;
+    a740_scan_arm(&g_PanelScan[1],0,0,1);
+    releaseAt=now+1;
+    assert(DispScanoutBusy(&bo,&vs) && vs);
+    g_DispCcVa=0;
+    ++now;
+    assert(DispScanoutBusy(&bo,&vs) && !vs);
+    g_DispCcVa=g_DpActive=g_DpScan.active=1;
+    assert(DispScanoutBusy(&bo,&vs) && vs && !g_PanelScan[1].active);
+    a740_scan_arm(&g_DpScan,0,0,4);
+    assert(!DispScanoutBusy(&bo,&vs) && !vs);
+    assert(!g_ScanLock && !g_DirectFlipBusy && !g_DpDirectFlipBusy);
+    // Both images occur on the same RW list. The replacement submit
+    // cannot run while the old front owns a static overlay. An unrelated
+    // layer's flip does not retire it. Decline that promotion up front.
+    g_ComposeTurnAs=NULL;
+    init(&g_SharedBos);
+    A740_BO back={.DisplaySeen=1,.IsUbwcScanout=1,.ScanId=2};
+    A740_BO *images[]={&back,&bo};
+    struct drm_msm_gem_submit_bo rw={.flags=MSM_SUBMIT_BO_READ|MSM_SUBMIT_BO_WRITE};
+    struct drm_msm_gem_submit_bo entries[]={rw,rw};
+    g_PanelScan[1].active=1;
+    g_PanelScan[0].active=3;
+    a740_scan_arm(&g_PanelScan[0],4,0,1);
+    queued=0;
+    assert(submit(&other,2,&t,images,2,entries)==STATUS_IO_TIMEOUT && !queued);
+    assert(g_PanelScan[0].active==4 && g_PanelScan[1].active==1);
+    assert(a740_mpo_client_needs_composition(2,1,0));
+    a740_scan_arm(&g_PanelScan[1],0,0,1);
+    releaseAt=now+80000;
+    assert(!submit(&other,2,&t,images,2,entries) && queued==1 && now==releaseAt);
+    puts("PASS: DPU ownership, retry, timeout, peer revalidation, DWM progress and yield");
 }
 """
 

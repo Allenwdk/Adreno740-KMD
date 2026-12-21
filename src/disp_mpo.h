@@ -389,6 +389,18 @@ static inline int a740_mpo_plan_frame(
                                   lut_active, clone_mode, require_iova, out_plan, out_failing_plane, 0);
 }
 
+/* Turnip's non-VM_BIND submit list can declare the entire swapchain
+ * writable. A client plane can stay on screen across arbitrary DWM flips,
+ * including the very submit needed to replace it. Let DWM compose these
+ * surfaces before a physical owner exists. Never waive a write barrier. */
+static inline int a740_mpo_client_needs_composition(uint32_t count, int ubwc, int compositor)
+{
+    return count > 1u && ubwc && !compositor;
+}
+
+/* Empty mixer routing, with the cursor still handled by commit_plan_ex. */
+void a740_mpo_build_disable_plan(uint32_t w, uint32_t h, A740_MPO_FRAME_PLAN *plan);
+
 /* Build a single-plane full-screen VIG0+VIG1 revert plan (e.g. legacy flip / BSOD / splash) */
 void a740_mpo_build_single_plane_plan(
     uint32_t panel_w,
