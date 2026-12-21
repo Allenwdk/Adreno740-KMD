@@ -121,6 +121,9 @@ typedef struct _A740_BO {
     BOOLEAN    VidMmBacked;    /* Physical pages owned/paged by Windows dxgmms2 (never TgFreePhysicalMdl) */
     BOOLEAN    VidMmResident;  /* TRUE while dxgmms2 has committed all PFNs and SMMU PTEs are mapped */
     BOOLEAN    VidMmEvicting;  /* TRUE while MsmBoVidMmEvictPages is draining/unmapping outside g_BoLock */
+    KMUTEX     VidMmLock;      /* Serializes paging and non-submit VMA changes. Acquire before g_BoLock. */
+    PKEVENT    VidMmDrain;     /* Single eviction waiter, protected by g_BoLock */
+    ULONG      VidMmCommits;
     PVOID      VidMmBackingAlloc; /* Genuine TOPAZGPU_ALLOC_VIDMM_BO owner; only it may commit/evict pages */
     BOOLEAN    Evicted;        /* Physical pages evicted to pageable section (or all-zero) */
     BOOLEAN    EvictBusy;      /* Eviction or restore currently in progress outside g_BoLock */
@@ -387,8 +390,8 @@ A740_BO *MsmBoCreate(SIZE_T Size);
 A740_BO *MsmBoCreateContiguous(SIZE_T Size);
 BOOLEAN  MsmWantWcForVidMm(SIZE_T AlignedSize, ULONG GemFlags, BOOLEAN IsCritical);
 A740_BO *MsmBoAcquireVidMmShell(ULONG Handle, SIZE_T ExpectedSize, PVOID BackingAlloc);
-VOID     MsmBoVidMmCommitPages(A740_BO *Bo, PVOID BackingAlloc, PMDL Mdl);
-VOID     MsmBoVidMmEvictPages(A740_BO *Bo, PVOID BackingAlloc, BOOLEAN DetachOwner);
+VOID     MsmBoVidMmUpdatePages(A740_ALLOCATION *Al, const DXGK_BUILDPAGINGBUFFER_UPDATEPAGETABLE *Update,
+                              BOOLEAN DetachOwner);
 VOID     MsmRemapAllBos(VOID);
 A740_BO *MsmBoAcquire(ULONG Name);
 VOID     MsmBoRelease(A740_BO *Bo);

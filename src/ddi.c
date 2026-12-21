@@ -1087,7 +1087,7 @@ static VOID AllocRelease(A740_ALLOCATION *Al)
     if (Al->Desc.kind == TOPAZGPU_ALLOC_VIDMM_BO && Al->Bo != NULL && Al->Bo->VidMmBacked) {
         /* Only the genuine VidMm backing allocation may detach dxgmms2 pages; never let
          * a TOPAZGPU_ALLOC_UMD shared/present wrapper rip backing out from under a live BO! */
-        MsmBoVidMmEvictPages(Al->Bo, Al, TRUE);
+        MsmBoVidMmUpdatePages(Al, NULL, TRUE);
     }
     AllocUnmapAperture(Al);
     AllocUnmapPt(Al);
@@ -1752,7 +1752,7 @@ static NTSTATUS APIENTRY TgBuildPagingBuffer(const HANDLE hAdapter, DXGKARG_BUIL
         }
         if (u->UpdateMode == DXGK_PAGETABLEUPDATE_CPU_VIRTUAL &&
             u->PageTableAddress.CpuVirtual != NULL &&
-            u->pPageTableEntries != NULL) {
+            u->pPageTableEntries != NULL && u->NumPageTableEntries != 0u) {
             volatile ULONGLONG *pt = (volatile ULONGLONG *)u->PageTableAddress.CpuVirtual;
             A740_ALLOCATION *vidMmAl = NULL;
             BOOLEAN vidMmAlAddedRef = FALSE;
@@ -1821,57 +1821,8 @@ static NTSTATUS APIENTRY TgBuildPagingBuffer(const HANDLE hAdapter, DXGKARG_BUIL
             }
             /* WDDM 2.x GpuMmu standard surfaces & VidMm-backed GEM BOs */
             if (vidMmAl != NULL) {
-                A740_ALLOCATION *ptAl = vidMmAl;
-                if (ptAl->Size >= PAGE_SIZE && ptAl->Size <= 0x20000000ULL &&
-                    (ptAl->VidMmOwnerProcess == NULL || proc == ptAl->VidMmOwnerProcess)) {
-                    SIZE_T totalPages = ptAl->Size >> PAGE_SHIFT;
-                    SIZE_T startPage = (SIZE_T)(u->AllocationOffsetInBytes >> PAGE_SHIFT);
-                    const DXGK_PTE *firstPte = &u->pPageTableEntries[0];
-                    if (firstPte->Valid) {
-                        if (startPage == 0 && u->FirstPteVirtualAddress != 0ULL) {
-                            ptAl->VidMmGpuVa = u->FirstPteVirtualAddress;
-                        }
-                        if (ptAl->PtMdl == NULL) {
-                            PMDL m = IoAllocateMdl(NULL, (ULONG)ptAl->Size, FALSE, FALSE, NULL);
-                            if (m != NULL) {
-                                m->MdlFlags |= MDL_PAGES_LOCKED;
-                                RtlZeroMemory(MmGetMdlPfnArray(m), totalPages * sizeof(PFN_NUMBER));
-                                ptAl->PtMdl = m;
-                                ptAl->PtMappedPages = 0;
-                            }
-                        }
-                        if (ptAl->PtMdl != NULL) {
-                            PPFN_NUMBER pfns = MmGetMdlPfnArray(ptAl->PtMdl);
-                            BOOLEAN pfnOk = TRUE;
-                            for (UINT idx = 0; idx < u->NumPageTableEntries; idx++) {
-                                SIZE_T pg = startPage + (SIZE_T)idx;
-                                if (pg >= totalPages) {
-                                    break;
-                                }
-                                const DXGK_PTE *pte = &u->pPageTableEntries[u->Flags.Repeat ? 0u : idx];
-                                PFN_NUMBER pfn = (PFN_NUMBER)pte->PageAddress;
-                                if (pte->Valid && pfn != 0) {
-                                    if ((ULONGLONG)pfn >= (1ULL << 24)) {
-                                        pfnOk = FALSE;
-                                        break;
-                                    }
-                                    if (pfns[pg] == 0) {
-                                        ptAl->PtMappedPages++;
-                                    }
-                                    pfns[pg] = pfn;
-                                }
-                            }
-                            if (pfnOk && ptAl->PtMappedPages >= totalPages) {
-                                MsmBoVidMmCommitPages(ptAl->Bo, ptAl, ptAl->PtMdl);
-                            }
-                        }
-                    } else if (ptAl->PtMappedPages > 0 || ptAl->Bo->VidMmResident) {
-                        MsmBoVidMmEvictPages(ptAl->Bo, ptAl, FALSE);
-                        if (ptAl->PtMdl != NULL) {
-                            RtlZeroMemory(MmGetMdlPfnArray(ptAl->PtMdl), totalPages * sizeof(PFN_NUMBER));
-                        }
-                        ptAl->PtMappedPages = 0;
-                    }
+                if (vidMmAl->VidMmOwnerProcess == NULL || proc == vidMmAl->VidMmOwnerProcess) {
+                    MsmBoVidMmUpdatePages(vidMmAl, u, FALSE);
                 }
                 if (vidMmAlAddedRef) {
                     AllocRelease(vidMmAl);
@@ -1951,11 +1902,7 @@ static NTSTATUS APIENTRY TgBuildPagingBuffer(const HANDLE hAdapter, DXGKARG_BUIL
         if (nrAl != NULL && nrAl->Desc.kind == TOPAZGPU_ALLOC_VIDMM_BO &&
             nrAl->Bo != NULL && nrAl->Bo->VidMmBacked &&
             !A->NotifyResidency.Resident) {
-            MsmBoVidMmEvictPages(nrAl->Bo, nrAl, FALSE);
-            if (nrAl->PtMdl != NULL) {
-                RtlZeroMemory(MmGetMdlPfnArray(nrAl->PtMdl), (nrAl->Size >> PAGE_SHIFT) * sizeof(PFN_NUMBER));
-            }
-            nrAl->PtMappedPages = 0;
+            MsmBoVidMmUpdatePages(nrAl, NULL, FALSE);
         }
         break;
     }
@@ -2700,7 +2647,7 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
     NTSTATUS st;
 
     LogOpen();
-    LogPrint("==== Adreno 740 WDDM 2.7 KMD v2.19.11.0 (VidMm BO) ====\n");
+    LogPrint("==== Adreno 740 WDDM 2.7 KMD v2.19.12.0 (VidMm BO) ====\n");
     LogFlush();
     MsmInit();
 
