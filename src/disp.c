@@ -754,7 +754,6 @@ static BOOLEAN DispUbwcReady(VOID)
     return (BOOLEAN)(g_DispStarted &&
                      g_ZeroCopyHwVerified &&
                      g_MdssSmmuActive &&
-                     DispMdssSmmuStage1Active() &&
                      g_MdssUbwcState.ready != 0u &&
                      g_UbwcErrState.locked_out == 0u);
 }
@@ -793,6 +792,9 @@ static VOID DispInitMdssUbwc(BOOLEAN IsResume)
 static BOOLEAN DispResolveAllocUbwc(const A740_ALLOCATION *Al, A740_DPU9_UBWC_LAYOUT *Out)
 {
     if (!DispUbwcReady() || Al == NULL || Al->Bo == NULL || !BoIsWc(Al->Bo)) {
+        return FALSE;
+    }
+    if (!Al->Bo->Contiguous && !DispMdssSmmuStage1Active()) {
         return FALSE;
     }
     if (!DispAllocHasUbwcHint(Al)) {
