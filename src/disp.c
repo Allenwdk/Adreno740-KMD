@@ -621,28 +621,52 @@ static VOID DispCursorRetry(PEX_TIMER Timer, PVOID Context)
 static VOID DispCursorInit(VOID)
 {
     PHYSICAL_ADDRESS lo, hi, boundary = {0};
+    ULONG fetchAct;
     /* Only take ownership of a verified, source-split VIG0+1 boot path.
      * Never steal firmware DMA pipes on a different topology. */
     if (!g_ScanThread || !g_ZeroCopyHwVerified || !g_MdssSmmuActive || !g_IntfTimingValid ||
         g_ActiveCtlOff != DPU_CTL0_OFFSET || g_LeftSsppOff != DPU_SSPP_VIG0_OFFSET ||
         g_RightSsppOff != DPU_SSPP_VIG1_OFFSET || !(g_OrigLm1Op & (1u << 31)) ||
-        !IsG116GateOpenQuiet(g_DispCcVa) ||
-        MmioR32(g_MdpVa, DPU_CTL0_OFFSET + DPU_CTL_FETCH_PIPE_ACT) != (3u << 16)) return;
+        !IsG116GateOpenQuiet(g_DispCcVa)) {
+        LogPrint("disp: DPU9 cursor skipped: state scan=%d zc=%d smmu=%d intf=%d ctl=0x%x l=0x%x r=0x%x lm1Op=0x%x g116=%d\n",
+                 g_ScanThread ? 1 : 0, g_ZeroCopyHwVerified ? 1 : 0, g_MdssSmmuActive ? 1 : 0,
+                 g_IntfTimingValid ? 1 : 0, g_ActiveCtlOff, g_LeftSsppOff, g_RightSsppOff,
+                 g_OrigLm1Op, IsG116GateOpenQuiet(g_DispCcVa) ? 1 : 0);
+        return;
+    }
+    fetchAct = MmioR32(g_MdpVa, DPU_CTL0_OFFSET + DPU_CTL_FETCH_PIPE_ACT);
+    if (fetchAct != (3u << 16)) {
+        LogPrint("disp: DPU9 cursor skipped: ctl0 fetch=0x%x\n", fetchAct);
+        return;
+    }
     for (ULONG i = 0; i < 2; ++i) {
         ULONG lm = DPU_CTL0_OFFSET + 4u * i;
         ULONG layer = MmioR32(g_MdpVa, lm + DPU9_MPO_CTL_LAYER_LM0);
         ULONG ext = MmioR32(g_MdpVa, lm + DPU9_MPO_CTL_LAYER_EXT_LM0);
-        /* ABL can use BASE or STAGE_0. Reject unexpected high stages and
+        ULONG ext4 = MmioR32(g_MdpVa, lm + DPU9_MPO_CTL_LAYER_EXT4_LM0);
+        /* Real sheng ABL boots VIG0/1 at mix stage 5 (ctlLm=0x0100002d), which
+         * is still strictly below PANEL_CURSOR_MIX (6). Reject stages >= 6 and
          * pre-existing DMA4 routes, including the second multirect slot. */
-        if ((layer & 7u) > 2u || ((layer >> 3) & 7u) > 2u || (ext & 5u) ||
-            (MmioR32(g_MdpVa, lm + DPU9_MPO_CTL_LAYER_EXT4_LM0) & 0x0f0fu)) return;
-    }
-    for (ULONG c = 1; c < DPU_CTL_COUNT; ++c)
-        if (MmioR32(g_MdpVa, DPU_CTL0_OFFSET + c * DPU_CTL_STRIDE + DPU_CTL_FETCH_PIPE_ACT) & 0x38u)
+        if ((layer & 7u) > DPU9_MPO_MAX_PLANES + 1u || ((layer >> 3) & 7u) > DPU9_MPO_MAX_PLANES + 1u ||
+            (ext & 5u) || (ext4 & 0x0f0fu)) {
+            LogPrint("disp: DPU9 cursor skipped: lm%u layer=0x%08x ext=0x%08x ext4=0x%08x\n",
+                     i, layer, ext, ext4);
             return;
+        }
+    }
+    for (ULONG c = 1; c < DPU_CTL_COUNT; ++c) {
+        ULONG cf = MmioR32(g_MdpVa, DPU_CTL0_OFFSET + c * DPU_CTL_STRIDE + DPU_CTL_FETCH_PIPE_ACT);
+        if (cf & 0x38u) {
+            LogPrint("disp: DPU9 cursor skipped: ctl%u fetch=0x%x\n", c, cf);
+            return;
+        }
+    }
 
     g_CursorTimer = ExAllocateTimer(DispCursorRetry, NULL, EX_TIMER_HIGH_RESOLUTION);
-    if (!g_CursorTimer) return;
+    if (!g_CursorTimer) {
+        LogPrint("disp: DPU9 cursor skipped: ExAllocateTimer failed\n");
+        return;
+    }
     lo.QuadPart = 0x80000000LL;
     hi.QuadPart = 0xFFFFFFFFLL;
     g_CursorVa = MmAllocateContiguousMemorySpecifyCache(A740_CURSOR_POOL_BYTES, lo, hi, boundary, MmWriteCombined);
@@ -652,6 +676,8 @@ static VOID DispCursorInit(VOID)
         g_CursorVa = MmAllocateContiguousMemorySpecifyCache(A740_CURSOR_POOL_BYTES, lo, hi, boundary, MmWriteCombined);
     }
     if (!g_CursorVa || !a740_cursor_pool_valid(MmGetPhysicalAddress(g_CursorVa).QuadPart)) {
+        LogPrint("disp: DPU9 cursor skipped: pool va=%p pa=0x%llx\n",
+                 g_CursorVa, g_CursorVa ? (unsigned long long)MmGetPhysicalAddress(g_CursorVa).QuadPart : 0ULL);
         if (g_CursorVa) MmFreeContiguousMemorySpecifyCache(g_CursorVa, A740_CURSOR_POOL_BYTES, MmWriteCombined);
         g_CursorVa = NULL;
         (void)ExDeleteTimer(g_CursorTimer, TRUE, TRUE, NULL);
@@ -667,7 +693,7 @@ static VOID DispCursorInit(VOID)
     g_CursorReset = g_CursorPending = g_CursorModeset = 0;
     g_CursorHiddenSources = g_CursorPoweredOff = 0;
     InterlockedExchange(&g_CursorReserved, 1);
-    LogPrint("disp: DPU9 color cursor enabled, DMA4 panel and DMA5/3 DP\n");
+    LogPrint("disp: DPU9 color cursor enabled, DMA4 panel and DMA5/3 DP (pa=0x%08x)\n", g_CursorPa);
 }
 
 /* Both slots may still be owned by hardware until the DMA flush clears.
