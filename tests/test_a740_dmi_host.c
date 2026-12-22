@@ -7,7 +7,7 @@ int main(void)
     unsigned char b[128] = {0};
     A740_DDR_INFO d = {0};
     const char strings[] = "DIMM0\0Micron\0";
-    const char board[] = "Xiaomi\0";
+    const char board[] = "Tablet\0";
     const char memory[] = "Memory: LPDDR5X, 64-bit, onboard\0";
     unsigned int n = 8;
     b[n] = 2; b[n+1] = 5; b[n+4] = 1; n += 5;

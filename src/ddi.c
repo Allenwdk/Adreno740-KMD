@@ -608,13 +608,16 @@ static NTSTATUS QueryAdapterInfoInner(const A740_ADAPTER *A, const DXGKARG_QUERY
             d[0].Flags.CacheCoherent = TRUE;
             d[0].Flags.DirectFlip = TRUE;
             if (count == 2u) {
-                /* Firmware-owned DDR. Allocation/eviction masks stay on segment 1.
-                 * No CPU mapping, paging buffers, page tables or scanout here. */
+                /* Firmware-owned DDR is exposed for adapter-memory reporting only.
+                 * Allocation/eviction masks stay on segment 1. A zero commit limit
+                 * makes this second descriptor display-only, with no CPU mapping,
+                 * paging buffers, page tables or scanout ownership. */
                 DXGK_SEGMENTDESCRIPTOR4 *local = (DXGK_SEGMENTDESCRIPTOR4 *)(
                     s->pSegmentDescriptor + s->SegmentDescriptorStride);
                 RtlZeroMemory(local, sizeof(*local));
                 local->BaseAddress.QuadPart = A->VramReservationBase;
                 local->Size = A740_VRAM_SIZE;
+                local->CommitLimit = 0;
             }
         }
         return STATUS_SUCCESS;
@@ -732,7 +735,7 @@ static NTSTATUS QueryAdapterInfoInner(const A740_ADAPTER *A, const DXGKARG_QUERY
         }
         RtlZeroMemory(gv, Q->OutputDataSize);
         RtlStringCbCopyW(gv->BiosVersion, sizeof(gv->BiosVersion), L"A740.4001.0018");
-        RtlStringCbCopyW(gv->GpuArchitecture, sizeof(gv->GpuArchitecture), L"Adreno 740 / A7xx Gen 2 C510v2");
+        RtlStringCbCopyW(gv->GpuArchitecture, sizeof(gv->GpuArchitecture), L"Adreno 740");
         return STATUS_SUCCESS;
     }
     case DXGKQAITYPE_DEVICE_TYPE_CAPS: {
