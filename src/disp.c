@@ -1283,11 +1283,20 @@ VOID DispGetUbwcInfo(struct topazgpu_dpu_ubwc_info *Out)
                                         (sw > 0u && sh > 0u &&
                                          a740_rot_needs_sw_transform(activeRot, sw, sh, pw, ph) == 0u)));
         BOOLEAN t1Eligible = (BOOLEAN)(InterlockedCompareExchange(&g_DpActive, 0, 0) != 0);
-        Out->scanout_eligible = (DispUbwcReady() &&
-                                 !g_LutActive &&
-                                 !DispIsTarget0CloneMode() &&
-                                 (t0Eligible || t1Eligible))
-                              ? 1u : 0u;
+        LONG t1Src = InterlockedCompareExchange(&g_Tgt1SrcId, 0, 0);
+        BOOLEAN globalEligible = (BOOLEAN)(DispUbwcReady() &&
+                                           !g_LutActive &&
+                                           !DispIsTarget0CloneMode());
+        ULONG srcMask = 0u;
+        if (globalEligible) {
+            if (t0Eligible && t0Src >= 0 && t0Src <= 1)
+                srcMask |= (1u << (ULONG)t0Src);
+            if (t1Eligible && t1Src >= 0 && t1Src <= 1)
+                srcMask |= (1u << (ULONG)t1Src);
+        }
+        Out->scanout_eligible = (globalEligible && (t0Eligible || t1Eligible)) ? 1u : 0u;
+        /* reserved[0]: bit 8 = per-VidPnSourceId mask valid; bits [1:0] = source 0/1 eligible. */
+        Out->reserved[0] = 0x100u | srcMask;
     }
     Out->ubwc_dec_version  = g_MdssUbwcState.dec_hw_ver;
     Out->ubwc_static       = g_MdssUbwcState.mdss_static;
