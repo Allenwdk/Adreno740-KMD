@@ -120,6 +120,8 @@ typedef struct {
     BOOLEAN Retry;
     BOOLEAN Registered;
     ULONG Physical, Transient, Consumer;
+    BOOLEAN WindowOnly;
+    ULONG ComposeFence;
 } MSM_SCANOUT_WAIT;
 
 static KSPIN_LOCK g_ScanoutWaitLock;
@@ -207,7 +209,7 @@ VOID MsmNotifyCompositorFlip(VOID)
     }
 }
 
-static ULONG MsmWaitDwmComposeIdle(ULONG LastSeenSeq, ULONG TimeoutMs)
+static ULONG MsmWaitDwmComposeIdle(ULONG LastSeenSeq, ULONG TimeoutMs, ULONGLONG Spent100ns)
 {
     ULONG curFlipSeq = (ULONG)InterlockedCompareExchange(&g_DwmLastFlipSubmitSeq, 0, 0);
     if (InterlockedCompareExchange(&g_DwmComposeReady, 0, 0) == 0 ||
@@ -237,7 +239,10 @@ static ULONG MsmWaitDwmComposeIdle(ULONG LastSeenSeq, ULONG TimeoutMs)
          * submit can race every wake on an animating desktop. Still
          * drain the current ring-0 consumer fence below. */
         ULONG required = (ULONG)InterlockedCompareExchange(&g_DwmSubmitSeq, 0, 0);
-        LONGLONG maxTicks = (freq.QuadPart * (LONGLONG)TimeoutMs) / 1000LL;
+        /* The per-image wait shares the old sequence deadline. */
+        ULONGLONG budget = (ULONGLONG)TimeoutMs * 10000ULL;
+        LONGLONG remaining = Spent100ns < budget ? (LONGLONG)(budget - Spent100ns) : 0;
+        LONGLONG maxTicks = (freq.QuadPart * remaining) / 10000000LL;
         LONGLONG t0 = now.QuadPart;
         BOOLEAN waited = FALSE;
         BOOLEAN timedOut = FALSE;
@@ -4401,7 +4406,10 @@ static __u32 MsmSampleScanout(void *Context, __u32 Handle, __u64 *Id, int *Vsync
             BOOLEAN vsync = FALSE;
             busy = DispScanoutBusy(bo, &vsync);
             *VsyncWake = vsync;
-            if (vsync) wait->Physical++;
+            if (wait->WindowOnly && bo->DisplaySeen) {
+                /* A transition to physical scanout needs the legacy guard. */
+                valid = FALSE;
+            } else if (vsync) wait->Physical++;
             else if (busy) {
                 wait->Retry = TRUE;
                 wait->Transient++;
@@ -4412,6 +4420,11 @@ static __u32 MsmSampleScanout(void *Context, __u32 Handle, __u64 *Id, int *Vsync
                     InterlockedExchange(&wait->Pinned, 1);
                 else if (wait->Registered && !bo->PresentedDwmSubmitSeq)
                     InterlockedExchange(&wait->ConsumerFence, (LONG)bo->ConsumerFence);
+            } else if (wait->ComposeFence && !HwIsFenceDonePublic(wait->ComposeFence)) {
+                busy = TRUE;
+                wait->Consumer++;
+                if (wait->Registered)
+                    InterlockedExchange(&wait->ConsumerFence, (LONG)wait->ComposeFence);
             }
         }
         KeReleaseMutex(&g_BoLock, FALSE);
@@ -4421,6 +4434,55 @@ static __u32 MsmSampleScanout(void *Context, __u32 Handle, __u64 *Id, int *Vsync
     }
     if (wait->Retry && !wait->RetryStart) wait->RetryStart = A740Time100ns();
     return MsmScanoutResult(HwWedged() || !HwReady(), valid, busy);
+}
+
+/* Called under g_BoLock. A fence from a previous use of this image
+ * cannot establish that DWM has consumed its latest producer write. */
+static BOOLEAN MsmHasDwmHandoff(A740_BO *Bo)
+{
+    ULONG write = (ULONG)Bo->LastWriteFence;
+    if (!Bo->ScanId) return FALSE;
+    if (InterlockedCompareExchange(&Bo->PresentedDwmSubmitSeq, 0, 0)) return TRUE;
+    return write && Bo->ConsumerFence && (LONG)(Bo->ConsumerFence - write) > 0 &&
+           (ULONG)Bo->LastWriteEpoch == HwRecoveryEpoch();
+}
+
+/* Legacy D3D11 rotates shared back buffers through V1. The caller holds a
+ * BO reference across the wait, so its GEM handle cannot be recycled.
+ * Only a proven retirement can bypass the device-wide fallback. */
+static ULONG MsmWaitLegacyCompose(ULONG Handle, BOOLEAN Tracked, BOOLEAN WindowOnly, ULONG LastSeenSeq,
+                                  ULONG TimeoutMs)
+{
+    static volatile LONG samples;
+    ULONGLONG start = A740Time100ns();
+    BOOLEAN released = FALSE;
+    ULONG seq;
+    if (Tracked || WindowOnly) {
+        MSM_SCANOUT_WAIT wait = {0};
+        struct topazgpu_wait_scanout_idle_v2 w = {0};
+        /* Windowed rotations can lack a redirected present marker.
+         * Cover work already submitted on ring 0, then recheck pins,
+         * pending redirection and ownership. Waiting for a future flip
+         * can block the very producer needed to trigger that flip. */
+        if (!Tracked) {
+            wait.WindowOnly = TRUE;
+            wait.ComposeFence = (ULONG)InterlockedCompareExchange(&g_DwmLastRing0Fence, 0, 0);
+        }
+        w.handle = Handle;
+        w.timeout_ms = TimeoutMs > 25u ? 25u : TimeoutMs;
+        MsmWaitScanoutV2(&w, A740Time100ns, MsmSampleScanout, MsmWaitScanoutChange, &wait);
+        MsmEndScanoutWait(&wait);
+        released = w.result == TOPAZGPU_SCANOUT_RETIRED;
+    }
+    if (released)
+        seq = (ULONG)InterlockedCompareExchange(&g_DwmLastFlipSubmitSeq, 0, 0);
+    else
+        seq = MsmWaitDwmComposeIdle(LastSeenSeq, TimeoutMs, A740Time100ns() - start);
+    if ((ULONG)InterlockedIncrement(&samples) % 127u == 0)
+        LogPrint("msm: legacy-acquire pid=%u bo=%u tracked=%u window=%u retired=%u us=%llu\n",
+                 (ULONG)(ULONG_PTR)PsGetCurrentProcessId(), Handle, (ULONG)Tracked,
+                 (ULONG)WindowOnly, (ULONG)released, (A740Time100ns() - start) / 10);
+    return seq;
 }
 
 NTSTATUS MsmEscape(struct topazgpu_escape *E, PVOID Owner)
@@ -4505,6 +4567,8 @@ NTSTATUS MsmEscape(struct topazgpu_escape *E, PVOID Owner)
         BOOLEAN isCrit = OwnerIsCritical(Owner);
         USHORT ownerAsid = OwnerProcessAsid(Owner);
         BOOLEAN sharedWithDwm = FALSE;
+        BOOLEAN tracked = FALSE;
+        BOOLEAN windowOnly = FALSE;
         ULONG lastSeenSeq = 0u;
         A740_BO *bo = NULL;
         KeWaitForSingleObject(&g_BoLock, Executive, KernelMode, FALSE, NULL);
@@ -4513,6 +4577,8 @@ NTSTATUS MsmEscape(struct topazgpu_escape *E, PVOID Owner)
             bo->Refs++;
             if (!isCrit && dev != NULL) {
                 sharedWithDwm = bo->OnSharedList;
+                tracked = sharedWithDwm && MsmHasDwmHandoff(bo);
+                windowOnly = sharedWithDwm && !tracked;
                 lastSeenSeq = dev->LastDwmComposeSeq;
                 dev->LastWaitScanBoHandle = bo->Handle;
             }
@@ -4526,7 +4592,7 @@ NTSTATUS MsmEscape(struct topazgpu_escape *E, PVOID Owner)
                 BOOLEAN dwmComposing = (BOOLEAN)(!DispIsOwnerAsidScanning(ownerAsid) ||
                                                  ((LONG)(subSeq - flipSeq) > 0));
                 if (dwmComposing) {
-                    ULONG newSeq = MsmWaitDwmComposeIdle(lastSeenSeq, w->timeout_ms);
+                    ULONG newSeq = MsmWaitLegacyCompose(bo->Handle, tracked, windowOnly, lastSeenSeq, w->timeout_ms);
                     dev->LastDwmComposeSeq = newSeq;
                 } else {
                     dev->LastDwmComposeSeq = flipSeq;
