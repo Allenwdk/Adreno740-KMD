@@ -1267,10 +1267,21 @@ VOID DispGetUbwcInfo(struct topazgpu_dpu_ubwc_info *Out)
     Out->ready = DispUbwcReady() ? 1u : 0u;
     {
         /* Ignore transient g_DisplayBlank (SetVidPnSourceVisibility(0)) during mode changes
-         * so buffer 0 of the desktop swapchain gets UBWC 4.0 like buffers 1..N. */
-        BOOLEAN t0Active = (BOOLEAN)(InterlockedCompareExchange(&g_Tgt0SrcId, 0, 0) >= 0);
+         * so buffer 0 of the desktop swapchain gets UBWC 4.0 like buffers 1..N.
+         * Keep UBWC eligible on pre-rotated SmoothRotation frames across all 4 orientations
+         * so 0<->90/180/270 transitions never tear down/reallocate the swapchain. */
+        LONG t0Src = InterlockedCompareExchange(&g_Tgt0SrcId, 0, 0);
+        LONG t0Idx = (t0Src >= 0 && t0Src <= 1) ? t0Src : 0;
+        ULONG activeRot = (ULONG)InterlockedCompareExchange(&g_ActiveRotation, 0, 0);
+        ULONG sw = (ULONG)InterlockedCompareExchange(&g_SrcWidth[t0Idx], 0, 0);
+        ULONG sh = (ULONG)InterlockedCompareExchange(&g_SrcHeight[t0Idx], 0, 0);
+        ULONG pw = g_PostInfo.Width ? g_PostInfo.Width : SHENG_FB_WIDTH;
+        ULONG ph = g_PostInfo.Height ? g_PostInfo.Height : SHENG_FB_HEIGHT;
+        BOOLEAN t0Active = (BOOLEAN)(t0Src >= 0);
         BOOLEAN t0Eligible = (BOOLEAN)(t0Active &&
-                                       InterlockedCompareExchange(&g_ActiveRotation, 0, 0) == (LONG)D3DKMDT_VPPR_IDENTITY);
+                                       (activeRot == (ULONG)D3DKMDT_VPPR_IDENTITY ||
+                                        (sw > 0u && sh > 0u &&
+                                         a740_rot_needs_sw_transform(activeRot, sw, sh, pw, ph) == 0u)));
         BOOLEAN t1Eligible = (BOOLEAN)(InterlockedCompareExchange(&g_DpActive, 0, 0) != 0);
         Out->scanout_eligible = (DispUbwcReady() &&
                                  !g_LutActive &&
