@@ -19,7 +19,9 @@ def main():
     src += section(disp, "static BOOLEAN DispHwVsyncHealthy(", "static VOID DispPromotePanelFlipsLocked(")
     src += SYNC
     src += section(disp, "static VOID DispCompleteVsync(", "static VOID DispDpRecordCommittedFlip(")
-    src += section(disp, "static VOID DispArmVsyncLocked(", "static volatile LONG g_DispLowPower")
+    src += section(disp, "static LONGLONG DispComputeNextVsyncDelay100ns(", "static EXT_CALLBACK MpoScanWaitTimerCb")
+    src += section(disp, "static VOID DispCheckSharedCadenceLocked(", "static volatile LONG g_DispLowPower")
+    assert "DispResetSharedTimingLocked();" in section(disp, "static VOID DispEnterLowPower(VOID)\n{", "BOOLEAN DispIsLowPower(")
     with tempfile.TemporaryDirectory() as tmp:
         exe = Path(tmp) / "vsync"
         subprocess.run([os.environ.get("CC", "clang"), "-std=c11", "-O1", "-g",
@@ -33,7 +35,8 @@ STUBS = r"""
 #include <assert.h>
 #include <stdio.h>
 typedef void VOID, *PVOID, *PKDPC, *PEX_TIMER, EXT_CALLBACK(PEX_TIMER,PVOID);
-typedef int BOOLEAN, KIRQL;
+typedef int BOOLEAN, KIRQL, LONG;
+typedef unsigned int ULONG;
 typedef long long LONGLONG;
 typedef struct { int NoWakeTolerance; } EXT_SET_PARAMETERS;
 typedef struct { LONGLONG QuadPart; } LARGE_INTEGER;
@@ -45,7 +48,12 @@ static int g_HwVsyncDelivered, g_VsyncSwWatchdogFires, g_VsyncSwBlank;
 static int g_MpoScanReleaseEvtInit=1, g_MpoScanReleased, g_MpoScanWaiters=1;
 static int g_MpoScanReleaseEvt, g_MpoFlushEvtInit=1, g_MpoFlushEvt;
 static PEX_TIMER g_VsyncTimer=&g_VsyncEnabled;
-static int g_MdpVa=1, g_DispCcVa=1, gate=1, mask=1;
+static void *g_MdpVa=&g_DispStarted, *g_DispCcVa=&g_DispStarted;
+static int gate=1, mask=1, fail_disable;
+static int g_IntfTimingValid;
+static ULONG g_IntfVtotal=2200, line=120;
+static struct { ULONG Height; } g_PostInfo;
+enum { SHENG_FB_HEIGHT=2032, DPU_TOP0_INTR_EN=1, DPU_INTF1_OFFSET=2, DPU_INTF_LINE_COUNT_REG=3 };
 static int locked, reject, race;
 static LONGLONG g_HwVsyncLastQpc, g_HwVsyncStaleTicks, now, delay;
 #define UNREFERENCED_PARAMETER(p) ((void)(p))
@@ -63,12 +71,14 @@ static LONGLONG g_HwVsyncLastQpc, g_HwVsyncStaleTicks, now, delay;
 #define MsmNotifyScanout() assert(!locked)
 #define NT_SUCCESS(s) ((s)>=0)
 #define IsG116GateOpenQuiet(p) gate
-#define MmioR32(p,reg) (assert(gate),mask)
-#define DispComputeNextVsyncDelay100ns(h,s) (assert((h)==120 && !(s)),83333LL)
+#define MmioR32(p,reg) (assert(gate), (reg)==DPU_TOP0_INTR_EN ? (ULONG)mask : line)
 static int DispSetIntfVsyncIrqMask(int enable) {
-    assert(locked && enable && !g_DisplayBlank && !mask);
-    g_HwVsyncLastQpc=0;
-    return g_HwVsyncArmed=mask=1;
+    assert(locked && !g_DisplayBlank);
+    g_HwVsyncLastQpc=g_HwVsyncArmed=0;
+    if (!enable && fail_disable) gate=0;
+    if (!gate) return 0;
+    g_HwVsyncArmed=mask=enable;
+    return 1;
 }
 """
 
@@ -87,6 +97,14 @@ static struct {
 """
 
 TESTS = r"""
+static void expired_edge(void) {
+    g_HwVsyncLastQpc=++now;
+    DispHwVsyncDpc(NULL,NULL,NULL,NULL);
+    assert(delay==DISP_HW_VSYNC_WATCHDOG_100NS);
+    now+=g_HwVsyncStaleTicks;
+    VsyncTimerCb(NULL,NULL);
+}
+
 int main(void) {
     g_HwVsyncStaleTicks=19200000LL*DISP_HW_VSYNC_STALE_MS/1000;
     for (int i=0; i<120; ++i) {
@@ -123,7 +141,55 @@ int main(void) {
     VsyncTimerCb(NULL,NULL);
     DispHwVsyncDpc(NULL,NULL,NULL,NULL);
     assert(!delay && !locked);
-    puts("PASS: VSYNC watchdog, lost mask, rejected notify, IRQ race, blank and stop");
+    assert(!g_SharedTimerOnly);
+    g_DisplayBlank=0; g_VsyncEnabled=1;
+    DispResetSharedTimingLocked();
+    VsyncTimerCb(NULL,NULL);
+    expired_edge();
+    for (int i=0; i<9; ++i) {
+        now+=160000;
+        VsyncTimerCb(NULL,NULL);
+    }
+    assert(g_SharedMissCount==1 && mask);
+    // Unrelated stalls outside the window cannot retire a working IRQ.
+    now+=26*g_HwVsyncStaleTicks;
+    expired_edge();
+    assert(g_SharedMissCount==1 && mask);
+    g_MdssIrqConnected=1; g_MdssIrqShared=0;
+    for (int i=0; i<4; ++i) expired_edge();
+    assert(mask && !g_SharedTimerOnly);
+    g_MdssIrqConnected=0; g_MdssIrqShared=1;
+    DispResetSharedTimingLocked();
+    fail_disable=1;
+    for (int i=0; i<3; ++i) expired_edge();
+    assert(!gate && !g_HwVsyncArmed && !g_SharedTimerOnly);
+    fail_disable=0; gate=1;
+    VsyncTimerCb(NULL,NULL);
+    assert(mask && g_HwVsyncArmed);
+    g_IntfTimingValid=1;
+    const int hz[]={60,120,144};
+    const LONGLONG periods[]={166667,83333,69480};
+    for (int i=0; i<3; ++i) {
+        g_TargetHz=hz[i];
+        expired_edge(); expired_edge();
+        assert(mask && !g_SharedTimerOnly);
+        expired_edge();
+        assert(g_SharedTimerOnly && !mask && !g_HwVsyncArmed && delay==periods[i]);
+        // An already queued DPC cannot publish a duplicate or reset the watchdog.
+        int sent=g_HwVsyncDelivered;
+        g_HwVsyncLastQpc=++now;
+        DispHwVsyncDpc(NULL,NULL,NULL,NULL);
+        assert(g_HwVsyncDelivered==sent && delay==periods[i]);
+        line=150;
+        VsyncTimerCb(NULL,NULL);
+        assert(delay<periods[i] && delay>periods[i]*9/10 && !mask);
+        line=120;
+        g_HwVsyncLastQpc=0;
+        DispResetSharedTimingLocked();
+        VsyncTimerCb(NULL,NULL);
+        assert(mask && g_HwVsyncArmed && !locked && !g_SharedMissCount);
+    }
+    puts("PASS: VSYNC watchdog, mask repair, IRQ race, blank, shared fallback and 60/120/144 Hz recovery");
 }
 """
 

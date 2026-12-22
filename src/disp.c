@@ -148,6 +148,19 @@ static KDEFERRED_ROUTINE        DispHwVsyncDpc;
 #define DISP_HW_VSYNC_STALE_MS       20LL
 #define DISP_HW_VSYNC_WATCHDOG_100NS (DISP_HW_VSYNC_STALE_MS * 10000LL)
 
+/* Only g_VsyncLock updates these while running. The ISR and DPC also
+ * consult the latch so a late shared edge cannot restart the watchdog. */
+static volatile LONG g_SharedTimerOnly;
+static LONGLONG g_SharedLastMissEdge, g_SharedMissStart;
+static LONG g_SharedMissCount;
+
+static VOID DispResetSharedTimingLocked(VOID)
+{
+    g_SharedLastMissEdge = g_SharedMissStart = 0;
+    g_SharedMissCount = 0;
+    InterlockedExchange(&g_SharedTimerOnly, 0);
+}
+
 static KEVENT                   g_BrightKick;
 static KEVENT                   g_BrightStop;
 static PKTHREAD                 g_BrightThread = NULL;
@@ -740,7 +753,7 @@ static BOOLEAN DispHwVsyncIsr(PKINTERRUPT Interrupt, PVOID Context)
     }
     InterlockedIncrement(&g_MdssIsrCount);
     st = DispAckTop0();
-    if ((st & DPU_TOP0_INTF1_VSYNC_BIT) != 0u && g_HwVsyncArmed &&
+    if ((st & DPU_TOP0_INTF1_VSYNC_BIT) != 0u && g_HwVsyncArmed && !g_SharedTimerOnly &&
         g_DispStarted && g_VsyncEnabled && !g_DisplayBlank) {
         InterlockedIncrement(&g_HwVsyncIrqCount);
         InterlockedExchange64(&g_HwVsyncLastQpc, KeQueryPerformanceCounter(NULL).QuadPart);
@@ -2778,7 +2791,8 @@ VOID DispLogMpoState(VOID)
 static BOOLEAN DispHwVsyncHealthy(VOID)
 {
     LONGLONG last = InterlockedCompareExchange64(&g_HwVsyncLastQpc, 0, 0);
-    return (BOOLEAN)(last != 0 && KeQueryPerformanceCounter(NULL).QuadPart - last < g_HwVsyncStaleTicks);
+    return (BOOLEAN)(!g_SharedTimerOnly && last != 0 &&
+                     KeQueryPerformanceCounter(NULL).QuadPart - last < g_HwVsyncStaleTicks);
 }
 
 /* A passive MPO commit is not serialized by the Dxgk interrupt lock.
@@ -3319,6 +3333,35 @@ static VOID MpoFlushTimerCb(PEX_TIMER Timer, PVOID Ctx)
     }
 }
 
+/* A shared MDSS interrupt can be observed only when the next GPU interrupt
+ * arrives. A late edge after each watchdog then repeatedly delays the next
+ * notification by 20 ms. Count distinct expired edges, never timer ticks
+ * during a single outage. Keep a healthy shared ISR and all direct IRQs. */
+static VOID DispCheckSharedCadenceLocked(VOID)
+{
+    LONGLONG edge, sampleQpc;
+    if (!g_DispStarted || !g_VsyncEnabled || !g_MdssIrqShared ||
+        g_MdssIrqConnected || g_SharedTimerOnly || !g_HwVsyncArmed || g_DisplayBlank) return;
+
+    edge = InterlockedCompareExchange64(&g_HwVsyncLastQpc, 0, 0);
+    if (!edge || edge == g_SharedLastMissEdge) return;
+    sampleQpc = KeQueryPerformanceCounter(NULL).QuadPart;
+    if (sampleQpc - edge < g_HwVsyncStaleTicks || !g_MdpVa || !g_DispCcVa ||
+        !IsG116GateOpenQuiet(g_DispCcVa) ||
+        !(MmioR32(g_MdpVa, DPU_TOP0_INTR_EN) & DPU_TOP0_INTF1_VSYNC_BIT)) return;
+    g_SharedLastMissEdge = edge;
+    if (!g_SharedMissCount || sampleQpc - g_SharedMissStart > 25LL * g_HwVsyncStaleTicks) {
+        g_SharedMissStart = sampleQpc;
+        g_SharedMissCount = 0;
+    }
+    if (++g_SharedMissCount < 3) return;
+
+    /* Use the same TOP0 disarm path as panel blanking. If the clock
+     * disappears during disarm, allow the next tick to retry the IRQ. */
+    InterlockedExchange(&g_SharedTimerOnly, 1);
+    if (!DispSetIntfVsyncIrqMask(FALSE)) DispResetSharedTimingLocked();
+}
+
 /* g_VsyncLock protects the timer pointer and all changes to the IRQ mask. */
 static VOID DispArmVsyncLocked(BOOLEAN InitialSnap)
 {
@@ -3326,7 +3369,7 @@ static VOID DispArmVsyncLocked(BOOLEAN InitialSnap)
     LONGLONG delay100ns;
 
     /* A wake notification can precede DISP_CC becoming accessible. */
-    if ((g_MdssIrqConnected || g_MdssIrqShared) && !g_DisplayBlank) {
+    if ((g_MdssIrqConnected || g_MdssIrqShared) && !g_DisplayBlank && !g_SharedTimerOnly) {
         if (!g_HwVsyncArmed) {
             (void)DispSetIntfVsyncIrqMask(TRUE);
         } else if (!DispHwVsyncHealthy() && g_MdpVa && g_DispCcVa &&
@@ -3355,6 +3398,13 @@ static VOID VsyncTimerCb(PEX_TIMER Timer, PVOID Ctx)
         return;
     }
     if (!DispHwVsyncHealthy()) {
+        /* Account for the timeout before waking submitters can cause a
+         * new shared IRQ. Never hold g_VsyncLock across Dxgk callbacks. */
+        if (g_MdssIrqShared && !g_SharedTimerOnly && g_HwVsyncArmed) {
+            KeAcquireSpinLock(&g_VsyncLock, &irql);
+            DispCheckSharedCadenceLocked();
+            KeReleaseSpinLock(&g_VsyncLock, irql);
+        }
         DispCompleteVsync(FALSE);
     }
     KeAcquireSpinLock(&g_VsyncLock, &irql);
@@ -3636,6 +3686,7 @@ NTSTATUS DispStart(PDXGKRNL_INTERFACE Dxgk)
     g_MdssIrqDeclared = 0;
     g_MdssIrqConnected = 0;
     g_MdssIrqShared = 0;
+    DispResetSharedTimingLocked();
     g_HwVsyncLogged = 0;
     g_MdssIrqObj = NULL;
     g_HwVsyncArmed = FALSE;
@@ -7153,6 +7204,7 @@ static VOID DispEnterLowPower(VOID)
     InterlockedExchange(&g_VsyncEnabled, 0);
     InterlockedExchange(&g_DpVsyncEnabled, 0);
     (void)DispSetIntfVsyncIrqMask(FALSE);
+    DispResetSharedTimingLocked();
     if (g_VsyncTimer != NULL) {
         (VOID)ExCancelTimer(g_VsyncTimer, NULL);
     }
@@ -9698,7 +9750,7 @@ static VOID DispMpoCommitPlanLocked(
         }
         ULONG udrCnt = DispReadTop0UdrStatus();
         ULONG scEn = (Plan->pipe_count > 0u && Plan->pipes[0].scaler_en) ? 1u : 0u;
-        LogPrint("disp: MPO3 HW commit #%lu stages=%u pipes=%u sc=%lu ubwc=0x%x(tot=%lu err=%u) iflip=%u(tot=%lu) reconfig=%u multiTot=%lu fetch=0x%x flush=0x%x top0Udr=0x%lx sw=%ld(sk=%ld to=%ld wrTo=%ld) bf=%ld(fc=%ld ll=%ld lf=%ld) hwVsync=%ld swWd=%ld hwOk=%ld mdssIsr=%ld mdssCon=%ld mdssSh=%ld hwSent=%ld swBlank=%ld maskFix=%ld\n",
+        LogPrint("disp: MPO3 HW commit #%lu stages=%u pipes=%u sc=%lu ubwc=0x%x(tot=%lu err=%u) iflip=%u(tot=%lu) reconfig=%u multiTot=%lu fetch=0x%x flush=0x%x top0Udr=0x%lx sw=%ld(sk=%ld to=%ld wrTo=%ld) bf=%ld(fc=%ld ll=%ld lf=%ld) hwVsync=%ld swWd=%ld hwOk=%ld mdssIsr=%ld mdssCon=%ld mdssSh=%ld hwSent=%ld swBlank=%ld maskFix=%ld timerOnly=%ld\n",
                  g_MpoHwCommitCount, Plan->stage_count, Plan->pipe_count, scEn,
                  Plan->ubwc_pipe_mask, g_UbwcFlipCount, g_UbwcErrState.total,
                  cRes.fast_iflip, g_MpoFastIflipCount, cRes.full_reconfig,
@@ -9716,7 +9768,7 @@ static VOID DispMpoCommitPlanLocked(
                  InterlockedCompareExchange(&g_MdssIsrCount, 0, 0),
                  InterlockedCompareExchange(&g_MdssIrqConnected, 0, 0),
                  InterlockedCompareExchange(&g_MdssIrqShared, 0, 0),
-                 g_HwVsyncDelivered, g_VsyncSwBlank, g_HwVsyncMaskRepairs);
+                 g_HwVsyncDelivered, g_VsyncSwBlank, g_HwVsyncMaskRepairs, g_SharedTimerOnly);
     }
 }
 
