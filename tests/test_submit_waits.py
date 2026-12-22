@@ -22,6 +22,9 @@ def main():
     src += section(msm, "/* Private notification events:", "static KSPIN_LOCK g_ScanoutWaitLock;")
     src += "static LIST_ENTRY g_ScanoutWaitList;\n"
     src += section(msm, "typedef enum { ScanAll,", "static KDPC g_ScanoutWakeDpc;")
+    src += LEGACY
+    src += section(msm, "static BOOLEAN MsmConsumerBusyLocked(", "static EXT_CALLBACK MsmScanoutWake;")
+    src += section(msm, "static __u32 MsmSampleScanout(", "NTSTATUS MsmEscape(")
     src += section(msm, "typedef struct _SUBMIT_DEPS", "static NTSTATUS SubmitWaitInputs")
     src += section(msm, "typedef struct {\n    LIST_ENTRY Link;\n    KEVENT Wake;\n} COMPOSE_YIELDER;",
                    "static NTSTATUS Submit(struct")
@@ -61,6 +64,8 @@ typedef struct link { struct link *Flink, *Blink; } LIST_ENTRY, *PLIST_ENTRY;
 typedef struct { ULONG tail[4]; } A740_AS;
 typedef struct { LIST_ENTRY Link; A740_AS *As; } A740_BO_VMA;
 typedef struct { ULONG LastFence, LastRing, DisplaySeen, IsUbwcScanout, ScanId;
+                 ULONG SubmitPins, ConsumerFence, LastWriteFence, LastWriteEpoch;
+                 LONG PresentedDwmSubmitSeq, Refs, Mdl, Madv;
                  LIST_ENTRY SharedLink, Vmas; } A740_BO;
 typedef struct {int unused;} A740_RING_WAIT;
 typedef struct {ULONGLONG Scanout, Peer, ComposeDelay, Hw, Space, CrossLock, BoLock;
@@ -86,7 +91,8 @@ enum {FALSE, TRUE, A740_NR_RINGS=4, PASSIVE_LEVEL=0, STATUS_RETRY=1,
 #define ExSetTimer(t,d,x,p) (watchdog=-(d))
 #define KeWaitForSingleObject(e,a,b,c,d) wait_object(e,(d)->QuadPart)
 #define HwAsLastRingFence(p,r) ((p)->tail[r])
-#define HwWedged() 0
+static int wedged, sampling;
+#define HwWedged() wedged
 #define HwReady() 1
 #define OwnerIsCritical(o) 1
 #define SubmitLock(l,t) assert(!(*(l))++)
@@ -118,8 +124,13 @@ static A740_SCAN_SLOT g_PanelScan[4], g_DpScan;
 #define MmioR32(p,o) (now<releaseAt ? 1u : 0u)
 static void sleep_event(int *event, LONGLONG due);
 static int wait_object(int *event, LONGLONG due) {
+    if (event==&g_BoLock) {
+        assert(!due && !g_BoLock);
+        g_BoLock=1;
+        return 0;
+    }
     if (event!=&g_ScanLock) { sleep_event(event,due); return 0; }
-    assert(!g_BoLock && !g_CrossRingSubmitLock && !g_ScanLock);
+    assert(g_BoLock==sampling && !g_CrossRingSubmitLock && !g_ScanLock);
     if (due) {
         assert(due==-1000000 && g_RotationUntil);
         misses=0;
@@ -156,10 +167,30 @@ static int wait_fence(ULONG f);
 #define HwWaitFenceEx(f,t,w) wait_fence(f)
 """
 
+LEGACY = r"""
+enum { BO_MAX=3 };
+static A740_BO frames[BO_MAX];
+static ULONGLONG g_DwmFlipSnapshot;
+static int ends, drain, stall;
+#define HwRecoveryEpoch() 7u
+static A740_BO *BoGet(ULONG handle) { assert(g_BoLock); return &frames[handle]; }
+static void MsmWaitScanoutChange(void *ctx, __u64 slice) {
+    assert(!g_BoLock && !g_ScanLock && slice);
+    ((MSM_SCANOUT_WAIT *)ctx)->Registered=TRUE;
+    now+=slice;
+    if (drain) retired++;
+}
+static void MsmEndScanoutWait(MSM_SCANOUT_WAIT *w) {
+    assert(!g_BoLock && !g_ScanLock);
+    if (w->Registered) ++ends;
+}
+"""
+
 DEVICE = r"""
 static void sleep_event(int *event, LONGLONG due) {
     assert(!g_BoLock && !g_CrossRingSubmitLock && due<0);
     if (event==&g_DwmComposeEvent) {
+        if (stall) { now+=-due; return; }
         // More submits arrive between every primary flip and wake.
         assert(g_DwmSubmitSeq<=11050);
         g_DwmLastFlipSubmitSeq=g_DwmSubmitSeq++;
@@ -230,6 +261,62 @@ static void test_consumer_wakes(void) {
     assert(pinned.Wake && consumer.Wake && physical.Wake);
     init(&g_ScanoutWaitList);
 }
+static void test_legacy_acquire(void) {
+    sampling=stall=1;
+    g_DwmLastFlipQpc=now=100;
+    g_DwmLastFlipSubmitSeq=42;
+    g_DwmSubmitSeq=45;
+    g_DwmLastRing0Fence=99;
+    retired=21;
+    A740_BO *a=&frames[1], *b=&frames[2];
+    *a=(A740_BO){.ScanId=1,.Refs=2,.Mdl=1,.ConsumerFence=21,.LastWriteFence=20,.LastWriteEpoch=7};
+    *b=*a;
+    b->ScanId=2;
+    b->ConsumerFence=22;
+    assert(MsmHasDwmHandoff(a) && MsmHasDwmHandoff(b));
+    // Same global flip for both images. Only the second needs a fence.
+    assert(MsmWaitLegacyCompose(1,TRUE,FALSE,42,25)==42 && now==100 && retired==21);
+    drain=1;
+    assert(MsmWaitLegacyCompose(2,TRUE,FALSE,42,25)==42 && now==10100 && retired==22 && ends==1);
+    drain=0;
+    a->LastWriteFence=23;
+    assert(!MsmHasDwmHandoff(a));
+    a->LastWriteFence=20;
+    a->LastWriteEpoch=6;
+    assert(!MsmHasDwmHandoff(a));
+    a->PresentedDwmSubmitSeq=-1;
+    g_DwmFlipSnapshot=(1ULL<<32)|22;
+    assert(MsmHasDwmHandoff(a));
+    assert(MsmWaitLegacyCompose(1,TRUE,FALSE,42,25)==42 && !a->PresentedDwmSubmitSeq && now==10100);
+    // Never skip the old guard on uncertain ownership. The two waits
+    // share 80 ms even if the image never becomes available.
+    for (int i=0; i<7; i++) {
+        ULONGLONG start=now;
+        g_DwmLastFlipQpc=now;
+        g_DwmLastRing0Fence=++retired+1;
+        a->SubmitPins=i==0;
+        a->PresentedDwmSubmitSeq=i==1 ? 1 : 0;
+        a->DisplaySeen=i==2;
+        g_PanelScan[0].active=i==2;
+        a->Mdl=i!=3;
+        wedged=i==4;
+        a->ConsumerFence=i==5 ? 1000 : 22;
+        assert(MsmWaitLegacyCompose(1,i!=6,i==6,42,25)==42);
+        assert(now-start==800000 && retired==g_DwmLastRing0Fence);
+    }
+    assert(ends==6);
+    ULONGLONG t0=now;
+    g_DwmLastFlipQpc=now;
+    assert(MsmWaitLegacyCompose(1,FALSE,TRUE,42,25)==42 && now==t0);
+    drain=1;
+    g_DwmLastRing0Fence=retired+1;
+    assert(MsmWaitLegacyCompose(1,FALSE,TRUE,42,25)==42 && now==t0+10000 && ends==7);
+    assert(retired==g_DwmLastRing0Fence);
+    a->DisplaySeen=1;
+    g_DwmLastFlipQpc=now;
+    assert(MsmWaitLegacyCompose(1,FALSE,TRUE,42,25)==42 && now==t0+810000 && ends==7);
+    puts("PASS: unmarked window reuse, ring-0 snapshot and return to physical guard");
+}
 int main(void) {
     test_consumer_wakes();
     init(&g_SharedBos); init(&g_ComposeYielders);
@@ -284,7 +371,7 @@ int main(void) {
     g_DwmLastFlipSubmitSeq=11047;
     g_DwmSubmitSeq=11050;
     g_DwmLastRing0Fence=31;
-    assert(MsmWaitDwmComposeIdle(11047,25)==11050 && retired==31);
+    assert(MsmWaitDwmComposeIdle(11047,25,0)==11050 && retired==31);
     // A panel disable needs a cleared mask even with healthy VSYNC.
     // Neither the pending queue nor another display head may be skipped.
     BOOLEAN vs=0;
@@ -339,6 +426,11 @@ int main(void) {
     assert(DispScanoutBusy(&bo,&vs));
     g_ScanPending=0; g_PanelScan[0].active=bo.ScanId;
     assert(submit(&dwm,0,&t,pins,1,&entry)==STATUS_IO_TIMEOUT && recoveries==1);
+    g_RotationUntil=misses=0;
+    g_PanelScan[0]=(A740_SCAN_SLOT){0};
+    g_PanelScan[1]=(A740_SCAN_SLOT){0};
+    g_DpScan=(A740_SCAN_SLOT){0};
+    test_legacy_acquire();
     puts("PASS: DPU ownership, retry, timeout, peer revalidation, DWM progress and yield");
 }
 """
