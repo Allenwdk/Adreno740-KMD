@@ -112,5 +112,5 @@ ServiceBinary=%12%\Adreno740.sys
 [Strings]
 Provider="Sheng"
 Mfg="Qualcomm"
-Desc="Adreno 740"
+Desc="Qualcomm(R) Adreno(TM) 740"
 Disk="Adreno 740 Driver Disk"
