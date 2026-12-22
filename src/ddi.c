@@ -1175,7 +1175,7 @@ static VOID AllocMapAperture(A740_ALLOCATION *Al, PMDL Mdl, ULONG MdlOffset, SIZ
     Al->ApBytes = Pages * PAGE_SIZE;
 }
 
-static VOID AllocRelease(A740_ALLOCATION *Al)
+VOID AllocRelease(A740_ALLOCATION *Al)
 {
     if (Al == NULL || InterlockedDecrement(&Al->Refs) != 0) {
         return;
@@ -2746,7 +2746,7 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
     NTSTATUS st;
 
     LogOpen();
-    LogPrint("==== Adreno 740 WDDM 2.7 KMD v2.19.22.0 (MPO3 scanout release) ====\n");
+    LogPrint("==== Adreno 740 WDDM 2.7 KMD v2.19.23.0 (rotation hold + shared VSYNC fallback) ====\n");
     LogFlush();
     MsmInit();
 
