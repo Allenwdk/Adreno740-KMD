@@ -204,6 +204,7 @@ typedef struct _A740_ADAPTER {
     PDEVICE_OBJECT    Pdo;
     DXGKRNL_INTERFACE Dxgk;
     BOOLEAN           Started;
+    ULONGLONG         VramReservationBase;
     ULONG             LastSubmittedFence[A740_NUM_NODES];
     ULONG             LastCompletedFence[A740_NUM_NODES];
 } A740_ADAPTER;
