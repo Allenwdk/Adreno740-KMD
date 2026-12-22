@@ -1334,6 +1334,9 @@ SIZE_T MsmShrinkPurge(SIZE_T TargetBytes)
                 !cand->VidMmBacked &&
                 cand->Mdl != NULL &&
                 cand->Refs == 1 &&
+                /* After GEM_CLOSE the sole reference can belong to a
+                 * scanout allocation awaiting a physical CTL latch. */
+                (!cand->DisplaySeen || !IsListEmpty(&cand->Owners)) &&
                 cand->SubmitPins == 0u &&
                 IsListEmpty(&cand->Maps)) {
                 ULONG candFence = BoMaxInFlightFenceLocked(cand);

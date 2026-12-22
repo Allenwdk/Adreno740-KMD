@@ -243,6 +243,8 @@ static volatile LONG64          g_RotationUntil = 0; /* interrupt time, 100 ns *
 enum { ROTATION_PRESENT, ROTATION_WAITING, ROTATION_MODE_CHANGE };
 static volatile LONG            g_RotationInput = ROTATION_PRESENT;
 static volatile LONG            g_RotationAckSeq = 0;
+static volatile LONG            g_EmptyGraceUsed = 0; /* reset on a physical replacement */
+static LONG                     g_RotationEvents = 0;
 static PEX_TIMER                g_RotationTimer = NULL;
 static A740_ALLOCATION         *g_PanelRetired = NULL; /* g_ScanLock */
 static ULONG                    g_LastDirectPitch = 0u;
@@ -1348,9 +1350,23 @@ static BOOLEAN DispPanelLiveLocked(VOID)
                      (g_LastDirectPa != 0ULL || g_ScanCount != 0u));
 }
 
-static VOID DispEndRotationHold(VOID)
+/* One record per event type per transition. HW is the last actual
+ * commit number: suppressing an empty snapshot never increments it. */
+enum { ROT_LOG_START=1, ROT_LOG_EMPTY=2, ROT_LOG_BLACK=4, ROT_LOG_MODE=8,
+       ROT_LOG_PIN=16, ROT_LOG_DETACH=32, ROT_LOG_FREE=64, ROT_LOG_END=128,
+       ROT_LOG_WRITE=256, ROT_LOG_STAGE=512 };
+static VOID DispRotationLog(LONG Event, const char *Reason, ULONGLONG Id)
 {
-    InterlockedExchange64(&g_RotationUntil, 0);
+    if (!(InterlockedOr(&g_RotationEvents, Event) & Event))
+        LogPrint("disp: rotation %s rot=%ld input=%ld seq=%ld ack=%ld hw=#%lu id=%llu blank=%ld\n",
+                 Reason, g_ActiveRotation, g_RotationInput, g_MpoLayerSeq, g_RotationAckSeq,
+                 g_MpoHwCommitCount, Id, g_DisplayBlank);
+}
+
+static VOID DispEndRotationHold(const char *Reason)
+{
+    if (InterlockedExchange64(&g_RotationUntil, 0))
+        DispRotationLog(ROT_LOG_END, Reason, 0);
     InterlockedExchange(&g_RotationAckSeq, 0);
 }
 
@@ -1361,8 +1377,26 @@ static BOOLEAN DispRotationHolding(VOID)
     LONG64 until = InterlockedCompareExchange64(&g_RotationUntil, 0, 0);
     if (!until) return FALSE;
     if (KeQueryInterruptTime() < (ULONGLONG)until) return TRUE;
-    DispEndRotationHold();
+    DispEndRotationHold("release-expired");
     return FALSE;
+}
+
+/* Under g_ScanLock and g_DirectFlipBusy. Visibility can toggle during
+ * CommitVidPn. Only power and topology changes actually remove the panel. */
+static BOOLEAN DispStartRotationHoldLocked(BOOLEAN Empty)
+{
+    if (!g_DispStarted || !g_RotationTimer || g_Tgt0PathOff || (g_CursorPoweredOff & 1) ||
+        DispIsLowPower() || g_Tgt0SrcId < 0 || !DispPanelLiveLocked()) return FALSE;
+    InterlockedExchange(&g_RotationEvents, 0);
+    InterlockedExchange(&g_RotationInput, Empty ? ROTATION_PRESENT : ROTATION_WAITING);
+    InterlockedExchange(&g_RotationAckSeq, 0);
+    /* #530 preceded the next empty update by 14 refreshes at 144 Hz.
+     * Allow one 125 ms grace per live frame, upgraded on a real modeset. */
+    g_EmptyGraceUsed = TRUE;
+    InterlockedExchange64(&g_RotationUntil, (LONG64)KeQueryInterruptTime() +
+                          (Empty ? 1250000LL : 5000000LL));
+    DispRotationLog(ROT_LOG_START, Empty ? "start-empty" : "start", g_PanelScan[0].active);
+    return TRUE;
 }
 
 static VOID DispLockDpFlipPassive(VOID)
@@ -1418,6 +1452,7 @@ static BOOLEAN DispPanelOwnsLocked(ULONGLONG Id)
 static VOID DispArmPrimary(A740_ALLOCATION *Al, ULONG Before, ULONG Written)
 {
     A740_BO *Bo = Al ? Al->Bo : NULL;
+    if (Al && Written) g_EmptyGraceUsed = FALSE;
     DispNoteConsumer(Bo);
     if (Bo && Bo->IsCompositorBo && Written && !g_MpoActive) MsmNotifyCompositorFlip();
     for (ULONG l = 0; l < DPU9_MPO_MAX_PLANES; ++l)
@@ -3766,7 +3801,8 @@ NTSTATUS DispStart(PDXGKRNL_INTERFACE Dxgk)
     RtlZeroMemory(&g_DpScan, sizeof(g_DpScan));
     g_ScanPending = 0;
 
-    DispEndRotationHold();
+    DispEndRotationHold("release-reset");
+    g_EmptyGraceUsed = FALSE;
     InterlockedExchange(&g_Tgt0PathOff, 0);
     g_RotationTimer = ExAllocateTimer(DispRotationWake, NULL, EX_TIMER_HIGH_RESOLUTION);
     g_VsyncTimer = ExAllocateTimer(VsyncTimerCb, NULL, EX_TIMER_HIGH_RESOLUTION);
@@ -4063,7 +4099,7 @@ VOID DispStop(VOID)
     }
 
     KeWaitForSingleObject(&g_ScanLock, Executive, KernelMode, FALSE, NULL);
-    DispEndRotationHold();
+    DispEndRotationHold("release-stop");
     (void)ExDeleteTimer(g_RotationTimer, TRUE, TRUE, NULL);
     g_RotationTimer = NULL;
     DispDpPipelineDisable();
@@ -4141,6 +4177,7 @@ static BOOLEAN DispDetachPanelLocked(ULONGLONG Id)
             ULONG mask = DispMpoRestoreSinglePlaneLocked((ULONG)g_PostInfo.PhysicAddress.QuadPart,
                                                         g_PostInfo.Pitch, D3DDDIFMT_X8R8G8B8);
             DispArmPrimary(NULL, before, mask);
+            DispRotationLog(ROT_LOG_DETACH, "detach", Id);
             InterlockedExchange(&g_MpoLastCommittedSeq, 0);
             g_LastDirectPa = 0ULL;
             g_LastDirectPitch = g_PostInfo.Pitch;
@@ -4160,17 +4197,83 @@ static A740_ALLOCATION *DispCollectRetiredLocked(VOID)
     while (*link) {
         A740_ALLOCATION *al = *link;
         DispLockPanelFlipPassive();
-        BOOLEAN busy = DispDetachPanelLocked(DispPanelScanId(al));
+        ULONGLONG id = DispPanelScanId(al);
+        BOOLEAN busy = DispRotationHolding() && al->Bo && !al->Bo->VidMmBacked
+                     ? DispPanelOwnsLocked(id) : DispDetachPanelLocked(id);
         InterlockedExchange(&g_DirectFlipBusy, 0);
         if (busy) {
             link = &al->PanelRetireNext;
         } else {
+            DispRotationLog(ROT_LOG_FREE, "retired-latched", id);
             *link = al->PanelRetireNext;
             al->PanelRetireNext = done;
             done = al;
         }
     }
     return done;
+}
+
+/* Under g_ScanLock. Move a stable single-plane desktop off a destroyed
+ * linear BO. A compositor RW list can also include the held UBWC front
+ * itself: only then replicate its opaque storage (flags and data together).
+ * Preserve both pipes, pitch, crop and format. Only DPU9 decodes the tiles.
+ * Never allocate or copy under the direct flip guard. An armed replacement
+ * always wins. The old ScanId stays busy until the staging flush clears. */
+static VOID DispStageRotationFront(A740_BO *Bo, BOOLEAN ForWrite)
+{
+    A740_MPO_FRAME_PLAN plan;
+    A740_MPO_HW_IO io;
+    A740_MPO_COMMIT_RESULT res;
+    if (!Bo || !Bo->Mdl || Bo->VidMmBacked || !BoIsWc(Bo) || !Bo->Size ||
+        Bo->Size > 2 * g_FbBytes || Bo->Size > MmGetMdlByteCount(Bo->Mdl)) return;
+    ULONGLONG base = Bo->MdssIova;
+    if (!base && Bo->Contiguous)
+        base = (ULONGLONG)MmGetMdlPfnArray(Bo->Mdl)[0] << PAGE_SHIFT;
+    if (!base || !g_MdpVa || !g_DispCcVa || !IsG116GateOpenQuiet(g_DispCcVa)) return;
+
+    DispLockPanelFlipPassive();
+    BOOLEAN front = DispPanelOwnsLocked(Bo->ScanId) && g_PanelScan[0].active == Bo->ScanId;
+    for (ULONG l = 0; l < DPU9_MPO_MAX_PLANES; ++l)
+        if (g_PanelScan[l].mask) front = FALSE;
+    plan = g_ActiveMpoPlan;
+    InterlockedExchange(&g_DirectFlipBusy, 0);
+    if (!front || !plan.valid || plan.stage_count != 1 || plan.layer_visible_mask != 1 ||
+        !plan.pipe_count || (!ForWrite && plan.ubwc_pipe_mask)) return;
+    for (ULONG p = 0; p < plan.pipe_count; ++p) {
+        A740_MPO_HW_PIPE *pipe = &plan.pipes[p];
+        if (pipe->is_yuv || pipe->src0_addr < base || pipe->src0_addr - base >= Bo->Size) return;
+        if (pipe->is_ubwc && (pipe->src2_addr < base || pipe->src0_addr <= pipe->src2_addr)) return;
+    }
+    PVOID src = MsmBoMapKernelVa(Bo);
+    if (!src || !DispCpuStageEnsure(Bo->Size > g_FbBytes ? Bo->Size : g_FbBytes)) return;
+    RtlCopyMemory(g_CpuStageVa, src, Bo->Size);
+    KeMemoryBarrier();
+    for (ULONG p = 0; p < plan.pipe_count; ++p) {
+        A740_MPO_HW_PIPE *pipe = &plan.pipes[p];
+        pipe->src0_addr = g_CpuStageIova + (ULONG)(pipe->src0_addr - base);
+        if (pipe->is_ubwc) pipe->src2_addr = g_CpuStageIova + (ULONG)(pipe->src2_addr - base);
+    }
+    plan.needs_reprogram = 0;
+    DispLockPanelFlipPassive();
+    if (g_DispStarted && g_RotationUntil && !g_Tgt0PathOff && !DispIsLowPower() &&
+        IsG116GateOpenQuiet(g_DispCcVa) && g_PanelScan[0].active == Bo->ScanId &&
+        !g_PanelScan[0].mask) {
+        DispMpoApplyResetLocked();
+        ULONG before = MmioR32(g_MdpVa, g_ActiveCtlOff + DPU_CTL_FLUSH);
+        if (!(before & a740_mpo_compute_write_flush_mask(&plan, &g_ActiveMpoPlan))) {
+            DispMpoMakeHwIo(&io);
+            a740_mpo_commit_plan_ex(&io, &plan, &g_ActiveMpoPlan, g_OrigLm0Op, g_OrigLm1Op,
+                                    &res, g_CursorReserved && g_CursorTarget[0].Mask);
+            DispArmPrimary(NULL, before, res.flush_written);
+            g_ActiveMpoPlan = plan;
+            g_LastDirectPa = plan.pipes[0].src0_addr;
+            g_LastDirectPitch = plan.pipes[0].ystride0;
+            g_ShadowDirty = TRUE;
+            InterlockedExchange(&g_MpoLastCommittedSeq, 0);
+            DispRotationLog(ROT_LOG_STAGE, ForWrite ? "hold-writer-staged" : "hold-linear-staged", Bo->ScanId);
+        }
+    }
+    InterlockedExchange(&g_DirectFlipBusy, 0);
 }
 
 VOID DispAllocDestroyed(A740_ALLOCATION *Al)
@@ -4189,7 +4292,6 @@ VOID DispAllocDestroyed(A740_ALLOCATION *Al)
     DispLockPanelFlipPassive();
     BOOLEAN panelHit = DispPanelOwnsLocked(id);
     BOOLEAN holding = (BOOLEAN)(g_RotationUntil != 0);
-    if (panelHit) DispEndRotationHold();
     for (ULONG l = 0u; l < DPU9_MPO_MAX_PLANES; l++) {
         if (Al->Bo != NULL) {
             if (InterlockedCompareExchangePointer((PVOID volatile *)&g_MpoActiveScanBo[l], NULL, Al->Bo) == Al->Bo)
@@ -4221,20 +4323,31 @@ VOID DispAllocDestroyed(A740_ALLOCATION *Al)
     }
     BOOLEAN primaryHit = (BOOLEAN)(InterlockedCompareExchangePointer(
         (PVOID volatile *)&g_FlipAlloc, NULL, Al) == Al);
+    /* An empty update may already be published when destruction beats
+     * the worker to the mutex. Never defer VidMm or aperture ownership. */
+    if (panelHit && Al->Bo && !Al->Bo->VidMmBacked && !holding && !g_EmptyGraceUsed &&
+        g_MpoActive && !mpoHasRemaining && !g_FlipAlloc)
+        holding = DispStartRotationHoldLocked(TRUE);
+    if (panelHit && holding && (!Al->Bo || Al->Bo->VidMmBacked)) {
+        DispEndRotationHold("release-external");
+        holding = FALSE;
+    }
     InterlockedExchange(&g_DirectFlipBusy, 0);
 
     /* A discarded, never-scanned black primary must not dislodge the held
      * desktop. Conversely a removed plane can outlive ALL software pointers. */
     if (panelHit) {
+        if (holding && !DispAllocHasUbwcHint(Al)) DispStageRotationFront(Al->Bo, FALSE);
         if (mpoHit && mpoHasRemaining && g_MpoActive && g_DispStarted && !holding)
             (void)DispCommitMpoSnapshotPassive(NULL);
         DispLockPanelFlipPassive();
-        BOOLEAN busy = DispDetachPanelLocked(id);
+        BOOLEAN busy = holding ? DispPanelOwnsLocked(id) : DispDetachPanelLocked(id);
         InterlockedExchange(&g_DirectFlipBusy, 0);
         if (busy) {
             /* TgDestroyAllocation drops its reference on return. Keep
              * the backing and IOVA pinned until the replacement latches. */
             InterlockedIncrement(&Al->Refs);
+            if (holding) DispRotationLog(ROT_LOG_PIN, "hold-destroy", id);
             Al->PanelRetireNext = g_PanelRetired;
             g_PanelRetired = Al;
             DispSchedulePanelRetry();
@@ -4276,21 +4389,20 @@ VOID DispAllocDestroyed(A740_ALLOCATION *Al)
 /* V2 takes a nonblocking snapshot, including the software queue before
  * the thread has programmed a flush. A contended lock is not release proof.
  * g_ScanLock protects allocation lifetimes and covers CPU/clone copies. */
-BOOLEAN DispScanoutBusy(const A740_BO *Bo, PBOOLEAN VsyncWake)
+static BOOLEAN DispScanoutBusyLocked(const A740_BO *Bo, PBOOLEAN VsyncWake)
 {
-    LARGE_INTEGER zero = {0};
-    BOOLEAN busy = TRUE;
     *VsyncWake = FALSE;
-    if (!g_DispStarted || !Bo->DisplaySeen) return FALSE;
-    if (KeWaitForSingleObject(&g_ScanLock, Executive, KernelMode, FALSE, &zero) != STATUS_SUCCESS)
-        return TRUE;
-    if (!g_DispStarted || InterlockedCompareExchange(&g_DirectFlipBusy, 1, 0)) goto done;
+    if (!g_DispStarted || InterlockedCompareExchange(&g_DirectFlipBusy, 1, 0)) return TRUE;
+    BOOLEAN busy = TRUE;
     if (InterlockedCompareExchange(&g_DpDirectFlipBusy, 1, 0)) goto panel;
 
     LONG seq = InterlockedCompareExchange(&g_MpoLayerSeq, 0, 0);
     BOOLEAN canRead = g_MdpVa && g_DispCcVa && IsG116GateOpenQuiet(g_DispCcVa);
     ULONG flush = canRead ? MmioR32(g_MdpVa, g_ActiveCtlOff + DPU_CTL_FLUSH) : ~0u;
-    BOOLEAN queued = g_ScanPending && !g_DisplayBlank && g_Tgt0SrcId >= 0;
+    /* A mode binding or timer kick cannot consume this primary. Keep
+     * checking physical ownership on BOTH heads even in that case. */
+    BOOLEAN deferred = g_RotationUntil && g_RotationInput != ROTATION_PRESENT;
+    BOOLEAN queued = !deferred && g_ScanPending && !g_DisplayBlank && g_Tgt0SrcId >= 0;
     A740_ALLOCATION *al = g_FlipAlloc;
     busy = (BOOLEAN)((seq & 1) || (queued && al && al->Bo == Bo));
     for (ULONG l = 0; l < DPU9_MPO_MAX_PLANES; ++l) {
@@ -4315,7 +4427,17 @@ BOOLEAN DispScanoutBusy(const A740_BO *Bo, PBOOLEAN VsyncWake)
     InterlockedExchange(&g_DpDirectFlipBusy, 0);
 panel:
     InterlockedExchange(&g_DirectFlipBusy, 0);
-done:
+    return busy;
+}
+
+BOOLEAN DispScanoutBusy(const A740_BO *Bo, PBOOLEAN VsyncWake)
+{
+    LARGE_INTEGER zero = {0};
+    *VsyncWake = FALSE;
+    if (!g_DispStarted || !Bo->DisplaySeen) return FALSE;
+    if (KeWaitForSingleObject(&g_ScanLock, Executive, KernelMode, FALSE, &zero) != STATUS_SUCCESS)
+        return TRUE;
+    BOOLEAN busy = DispScanoutBusyLocked(Bo, VsyncWake);
     KeReleaseMutex(&g_ScanLock, FALSE);
     return busy;
 }
@@ -4348,6 +4470,11 @@ static VOID DispLogScanoutTimeout(const A740_BO *Bo)
             InterlockedExchange(&g_DirectFlipBusy, 0);
         }
         KeReleaseMutex(&g_ScanLock, FALSE);
+    }
+    if (locked < 2) {
+        LogPrint("disp: write timeout id=%llu locks=%ld ownership=unknown rotation=%u input=%ld queue=%ld seq=%ld\n",
+                 Bo->ScanId, locked, g_RotationUntil != 0, g_RotationInput, g_ScanPending, g_MpoLayerSeq);
+        return;
     }
     LogPrint("disp: write timeout id=%llu locks=%ld active=%lx pending=%lx superseded=%lx mask=%lx flush=%lx queue=%ld seq=%ld/%ld dp=%ld blank=%ld hwOk=%u\n",
              Bo->ScanId, locked, active, pending, superseded, mask, flush, g_ScanPending,
@@ -4556,7 +4683,25 @@ VOID DispWaitBoNotScanning(A740_BO *Bo, ULONG TimeoutMs, BOOLEAN AllowNoFlipSkip
 
 BOOLEAN DispWaitBoNotScanningForWrite(A740_BO *Bo)
 {
+    BOOLEAN rotating = (BOOLEAN)(g_RotationUntil != 0);
     if (DispWaitScanoutRelease(Bo, 25u, FALSE, TRUE)) return TRUE;
+    if (Bo && (rotating || g_RotationUntil) && g_DispStarted && KeGetCurrentIrql() == PASSIVE_LEVEL) {
+        /* A failed try-lock says nothing about DMA ownership. Join the
+         * mutex wait queue once, outside both submit locks, then recheck
+         * the live slots including any staging flush. */
+        LARGE_INTEGER cap;
+        cap.QuadPart = -1000000LL;
+        if (KeWaitForSingleObject(&g_ScanLock, Executive, KernelMode, FALSE, &cap) == STATUS_SUCCESS) {
+            BOOLEAN vsync;
+            BOOLEAN busy = DispScanoutBusyLocked(Bo, &vsync);
+            if (busy && g_DispStarted && g_RotationUntil) DispStageRotationFront(Bo, TRUE);
+            KeReleaseMutex(&g_ScanLock, FALSE);
+            if (!busy || DispWaitScanoutRelease(Bo, 25u, FALSE, TRUE)) {
+                DispRotationLog(ROT_LOG_WRITE, "write-recovered", Bo->ScanId);
+                return TRUE;
+            }
+        }
+    }
     LONG n = InterlockedIncrement(&g_MpoWriteTimeouts);
     if (Bo && g_DispStarted && (n <= 16 || !(n % 64)) && KeGetCurrentIrql() == PASSIVE_LEVEL)
         DispLogScanoutTimeout(Bo);
@@ -5829,18 +5974,26 @@ static BOOLEAN DispHoldMpoSnapshot(const A740_MPO_LAYER_STATE *Layers, LONG Seq,
             return FALSE;
     }
     DispAckHeldSnapshot(Layers, Seq);
+    DispRotationLog(Visible ? ROT_LOG_BLACK : ROT_LOG_EMPTY, Visible ? "hold-black" : "hold-empty", 0);
     return TRUE;
+}
+
+static BOOLEAN DispHoldEmptyMpo(const A740_MPO_LAYER_STATE *Layers, LONG Seq)
+{
+    if (!g_RotationUntil && !g_EmptyGraceUsed) {
+        DispLockPanelFlipPassive();
+        if (g_MpoActive && g_MpoLayerSeq == Seq && !g_DisplayBlank)
+            (void)DispStartRotationHoldLocked(TRUE);
+        InterlockedExchange(&g_DirectFlipBusy, 0);
+        DispSchedulePanelRetry();
+    }
+    return DispHoldMpoSnapshot(Layers, Seq, 0);
 }
 
 static BOOLEAN DispHoldPrimary(A740_ALLOCATION *Al)
 {
     if (!DispRotationHolding()) return FALSE;
-    if (g_RotationInput == ROTATION_MODE_CHANGE) {
-        DispLockPanelFlipPassive();
-        BOOLEAN rebind = DispPanelOwnsLocked(DispPanelScanId(Al));
-        InterlockedExchange(&g_DirectFlipBusy, 0);
-        if (rebind) return TRUE;
-    }
+    if (g_RotationInput != ROTATION_PRESENT) return TRUE;
     return !DispAllocHasUbwcHint(Al) && DispIsSampledBlack(Al);
 }
 
@@ -5877,7 +6030,7 @@ static VOID DispRunScanout(BOOLEAN IsDpTarget)
             if (g_PanelRetired && !retired) retired = DispCollectRetiredLocked();
             if (DispRotationHolding()) {
                 DispLockPanelFlipPassive();
-                if (!DispPanelLiveLocked()) DispEndRotationHold();
+                if (!DispPanelLiveLocked()) DispEndRotationHold("release-inactive");
                 InterlockedExchange(&g_DirectFlipBusy, 0);
             }
             DispSchedulePanelRetry();
@@ -5923,6 +6076,12 @@ VOID DispScanoutWork(VOID)
     if (g_DispStarted) DispRunScanout(FALSE);
 }
 
+static VOID DispPanelReplaced(VOID)
+{
+    g_EmptyGraceUsed = FALSE;
+    if (g_RotationUntil) DispEndRotationHold("release-replacement");
+}
+
 static ULONG DispPanelScanoutLocked(VOID)
 {
     A740_ALLOCATION *al;
@@ -5940,7 +6099,11 @@ static ULONG DispPanelScanoutLocked(VOID)
         return 0u;
     }
 
-    if (DispRotationHolding() && g_RotationInput == ROTATION_WAITING) {
+    /* A mode-change address binds storage, even when it is a fresh BO.
+     * DWM may still need to write it. Do not map, sample or fence-wait it. */
+    if (DispRotationHolding() && g_RotationInput != ROTATION_PRESENT) {
+        if (g_RotationInput == ROTATION_MODE_CHANGE)
+            DispRotationLog(ROT_LOG_MODE, "hold-mode", 0);
         DispAcknowledgePanelFlip();
         return 0u;
     }
@@ -6006,7 +6169,7 @@ static ULONG DispPanelScanoutLocked(VOID)
             ULONG frameBefore = 0u, ctlFlushBefore = 0u, ubwcFlush = 0u;
             if (DispTrySinglePlaneUbwcScanout(al, al->Desc.width, al->Desc.height, TRUE,
                                               &addrChanged, &frameBefore, &ctlFlushBefore, &ubwcFlush)) {
-                if (g_RotationUntil) DispEndRotationHold();
+                DispPanelReplaced();
                 DispRecordCommittedFlip(addr, pendingId, addrChanged, frameBefore, ctlFlushBefore, g_IntfTimingValid);
                 DispMpoSyncTouchedLayers(addrChanged, frameBefore, ctlFlushBefore,
                                          ubwcFlush ? ubwcFlush : g_ActiveFlushMask, g_IntfTimingValid);
@@ -6018,7 +6181,6 @@ static ULONG DispPanelScanoutLocked(VOID)
             DispAcknowledgePanelFlip();
             return 0u;
         }
-        if (g_RotationUntil) DispEndRotationHold();
         srcPitch = al->Desc.pitch ? al->Desc.pitch : g_PostInfo.Pitch;
         if (srcPitch >= 4u) {
             ULONG pitchW = srcPitch / 4u;
@@ -6033,6 +6195,7 @@ static ULONG DispPanelScanoutLocked(VOID)
             ULONG ctlFlushBefore = 0u;
             if (isNativeSize &&
                 DispTryZeroCopyDirectScanout(al, srcPitch, srcW, srcH, &addrChanged, &frameBefore, &ctlFlushBefore)) {
+                DispPanelReplaced();
                 DispRecordCommittedFlip(addr, pendingId, addrChanged, frameBefore, ctlFlushBefore, g_IntfTimingValid);
                 DispMpoSyncTouchedLayers(addrChanged, frameBefore, ctlFlushBefore, g_ActiveFlushMask, g_IntfTimingValid);
                 g_ScanCount++;
@@ -6041,6 +6204,7 @@ static ULONG DispPanelScanoutLocked(VOID)
             }
             if (!isNativeSize &&
                 DispTryQseed4ScaledScanout(al, srcPitch, srcW, srcH, TRUE, &addrChanged, &frameBefore, &ctlFlushBefore)) {
+                DispPanelReplaced();
                 DispRecordCommittedFlip(addr, pendingId, addrChanged, frameBefore, ctlFlushBefore, g_IntfTimingValid);
                 DispMpoSyncTouchedLayers(addrChanged, frameBefore, ctlFlushBefore, g_ActiveFlushMask, g_IntfTimingValid);
                 g_ScanCount++;
@@ -6191,6 +6355,7 @@ static ULONG DispPanelScanoutLocked(VOID)
                         if (g_LastDirectPa != 0ULL) {
                             DispRevertToSplashFbEx(FALSE, al);
                         }
+                        DispPanelReplaced();
                         DispRecordCommittedFlip(addr, pendingId, needRevert, revertFrame, revertCtlFlush, g_IntfTimingValid);
                         DispMpoSyncTouchedLayers(needRevert, revertFrame, revertCtlFlush, g_ActiveFlushMask, g_IntfTimingValid);
                         g_ScanCount++;
@@ -6226,6 +6391,7 @@ static ULONG DispPanelScanoutLocked(VOID)
                             KeMemoryBarrier();
                             DispRevertToSplashFbEx(FALSE, al);
                         }
+                        DispPanelReplaced();
                         DispRecordCommittedFlip(addr, pendingId, needRevert, revertFrame, revertCtlFlush, g_IntfTimingValid);
                         DispMpoSyncTouchedLayers(needRevert, revertFrame, revertCtlFlush, g_ActiveFlushMask, g_IntfTimingValid);
                         g_ScanCount++;
@@ -6264,7 +6430,8 @@ static ULONG DispPanelScanoutLocked(VOID)
                         if (canStage) {
                             /* Wait until prior VIG CTL_FLUSH latches so inactive buffer is 100% idle */
                             DispWaitPendingVigFlushPassive();
-                            if (g_LastDirectPa != (ULONGLONG)g_CpuStageIova) {
+                            /* A staged UBWC front starts after its flag plane. */
+                            if (g_LastDirectPa - (ULONGLONG)g_CpuStageIova >= g_CpuStageBytes) {
                                 writeToStage = TRUE;
                                 dstFb = (PUCHAR)g_CpuStageVa;
                             }
@@ -6329,6 +6496,7 @@ static ULONG DispPanelScanoutLocked(VOID)
                             DispRevertToSplashFbEx(FALSE, NULL);
                             hwFlipped = TRUE;
                         }
+                        DispPanelReplaced();
                         DispRecordCommittedFlip(addr, pendingId, hwFlipped, revertFrame, revertCtlFlush, g_IntfTimingValid);
                         DispMpoSyncTouchedLayers(hwFlipped, revertFrame, revertCtlFlush, g_ActiveFlushMask, g_IntfTimingValid);
                         g_ScanCount++;
@@ -7501,7 +7669,7 @@ static NTSTATUS DispConsoleDisplayCb(LPCGUID SettingGuid, PVOID Value, ULONG Val
     }
     ULONG st = *(const ULONG *)Value;
     if (st == 0u) {
-        DispEndRotationHold();
+        DispEndRotationHold("release-console-off");
         DispInvalidateQseed();
         LogPrint("disp: ConsoleDisplay OFF -> entering low power\n");
         DispEnterLowPower();
@@ -7524,7 +7692,7 @@ NTSTATUS DispSetPowerState(ULONG Uid, DEVICE_POWER_STATE Ps)
     else InterlockedOr(&g_CursorPoweredOff, targets);
     if (Uid == 0u || Uid == DISPLAY_ADAPTER_HW_ID) {
         if (Ps != PowerDeviceD0) {
-            DispEndRotationHold();
+            DispEndRotationHold("release-power");
             (void)DispSetPanelBlank(1);
             DispCursorSuspend(1);
             DispInvalidateQseed();
@@ -7811,7 +7979,7 @@ static NTSTATUS DispApplyGammaRamp(const D3DKMDT_GAMMA_RAMP *Ramp, BOOLEAN Kick)
 }
 
 /* Both DDIs may announce the same change, or an intermediate identity.
- * Arm before publishing the new rotation. A cursor/gamma/visibility kick
+ * Serialize publication with flips. A cursor/gamma/visibility kick
  * alone must not reinterpret the previous desktop as a rotated frame. */
 static LONG DispChangeRotation(ULONG Rotation)
 {
@@ -7821,15 +7989,8 @@ static LONG DispChangeRotation(ULONG Rotation)
     prev = g_ActiveRotation;
     if ((ULONG)prev != Rotation) {
         DispLockPanelFlipPassive();
-        if (g_DispStarted && !g_Tgt0PathOff && !(g_CursorPoweredOff & 1) &&
-            g_Tgt0SrcId >= 0 && DispPanelLiveLocked()) {
-            InterlockedExchange(&g_RotationInput, ROTATION_WAITING);
-            InterlockedExchange(&g_RotationAckSeq, 0);
-            InterlockedExchange64(&g_RotationUntil, (LONG64)KeQueryInterruptTime() + 5000000LL);
-        } else {
-            DispEndRotationHold();
-        }
         InterlockedExchange(&g_ActiveRotation, (LONG)Rotation);
+        if (!DispStartRotationHoldLocked(FALSE)) DispEndRotationHold("release-inactive");
         InterlockedExchange(&g_DirectFlipBusy, 0);
         g_ShadowDirty = TRUE;
         DispSchedulePanelRetry();
@@ -8273,7 +8434,7 @@ NTSTATUS DispCommitVidPn(PDXGKRNL_INTERFACE Dxgk, const DXGKARG_COMMITVIDPN *A)
                              srcW, srcH);
     InterlockedIncrement(&g_CursorModeset);
     InterlockedExchange(&g_Tgt0PathOff, (!hasTgt0 || A->Flags.PathPoweredOff) ? 1 : 0);
-    if (g_Tgt0PathOff) DispEndRotationHold();
+    if (g_Tgt0PathOff) DispEndRotationHold("release-path-off");
     if (hasTgt0 && a740_rot_is_pinned(tgt0Rot)) {
         LONG prevRot = DispChangeRotation(tgt0Rot);
         if ((UINT)prevRot != tgt0Rot) {
@@ -8316,7 +8477,8 @@ NTSTATUS DispCommitVidPn(PDXGKRNL_INTERFACE Dxgk, const DXGKARG_COMMITVIDPN *A)
             if (!g_RotationUntil && KeGetCurrentIrql() == PASSIVE_LEVEL &&
                 g_ScanLockInit && g_FbVa != NULL && g_FbBytes > 0u) {
                 KeWaitForSingleObject(&g_ScanLock, Executive, KernelMode, FALSE, NULL);
-                if (g_CpuStageIova != 0u && g_CpuStageVa != NULL && g_LastDirectPa == (ULONGLONG)g_CpuStageIova) {
+                if (g_CpuStageIova != 0u && g_CpuStageVa != NULL && g_LastDirectPa == (ULONGLONG)g_CpuStageIova &&
+                    g_LastDirectPitch == g_PostInfo.Pitch) {
                     DispWaitPendingVigFlushPassive();
                     RtlCopyMemory(g_FbVa, g_CpuStageVa, g_FbBytes);
                     KeMemoryBarrier();
@@ -9998,6 +10160,7 @@ static VOID DispMpoCommitPlanLocked(
     }
 
     if (cRes.full_reconfig) DispLogQseedReconfig(Plan);
+    if (Plan->pipe_count) g_EmptyGraceUsed = FALSE;
     g_MpoHwCommitCount++;
     if (Plan->ubwc_pipe_mask != 0u) {
         g_UbwcFlipCount++;
@@ -10550,8 +10713,7 @@ static BOOLEAN DispCommitMpoSnapshotPassive(ULONG *OutWaitFence)
         inCnt++;
     }
     if (inCnt == 0u) {
-        /* Only a live panel arms a hold. Teardown must always unstage. */
-        if (OutWaitFence && DispHoldMpoSnapshot(snap, snapSeq, 0)) return TRUE;
+        if (OutWaitFence && DispHoldEmptyMpo(snap, snapSeq)) return TRUE;
         /* Disable must actually remove SSPP fetches. Use the same flush
          * conflict checks, physical slots and disable PresentIds as a
          * transition from N to N-1 layers. */
@@ -10676,7 +10838,7 @@ static BOOLEAN DispCommitMpoSnapshotPassive(ULONG *OutWaitFence)
     }
     BOOLEAN firstHwCommit = (BOOLEAN)(g_MpoHwCommitCount == 0u && g_DirectFlipCount == 0u);
     DispMpoCommitPlanLocked(&plan, snap, TRUE);
-    if (g_RotationUntil) DispEndRotationHold();
+    if (inCnt) DispPanelReplaced();
     InterlockedExchange(&g_MpoLastCommittedSeq, snapSeq);
     InterlockedExchange(&g_DirectFlipBusy, 0);
     if (InterlockedCompareExchange(&g_MpoLayerSeq, 0, 0) != snapSeq) {
