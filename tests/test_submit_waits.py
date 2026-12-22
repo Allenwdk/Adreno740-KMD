@@ -16,7 +16,7 @@ def section(src, start, end):
 def main():
     msm = (ROOT / "src/msm.c").read_text()
     disp = (ROOT / "src/disp.c").read_text()
-    src = STUBS + section(disp, "BOOLEAN DispScanoutBusy(", "/* Best-effort snapshot")
+    src = STUBS + section(disp, "static BOOLEAN DispScanoutBusyLocked(", "/* Best-effort snapshot")
     src += WRITER + section(disp, "static BOOLEAN DispWaitScanoutRelease(", "BOOLEAN DispIsOwnerAsidScanning(")
     src += section(msm, "static ULONG MsmWaitDwmComposeIdle(", "VOID MsmResetLastOwner(")
     src += section(msm, "/* Private notification events:", "static KSPIN_LOCK g_ScanoutWaitLock;")
@@ -107,6 +107,10 @@ typedef struct { A740_BO *Bo; } A740_ALLOCATION;
 static A740_ALLOCATION *g_FlipAlloc, *g_DpFlipAlloc;
 static struct { A740_ALLOCATION *Alloc; int Enabled; } g_MpoLayers[4];
 static int g_MdpVa=1, g_DispCcVa=1, g_ScanLock, g_DirectFlipBusy, g_DpDirectFlipBusy;
+enum {ROTATION_PRESENT, ROTATION_WAITING, ROTATION_MODE_CHANGE};
+static int g_RotationUntil, g_RotationInput, recoveries;
+#define DispStageRotationFront(b,w) (assert(g_ScanLock && (b)), ++recoveries)
+#define DispRotationLog(...) ((void)0)
 static int g_ScanPending, g_DisplayBlank, g_Tgt0SrcId, g_MpoActive, g_MpoLayerSeq;
 static int g_VsyncEnabled=1, g_DpActive, g_DpVisible, g_DpScanPending, g_DpVsyncEnabled=1;
 static A740_SCAN_SLOT g_PanelScan[4], g_DpScan;
@@ -115,7 +119,11 @@ static A740_SCAN_SLOT g_PanelScan[4], g_DpScan;
 static void sleep_event(int *event, LONGLONG due);
 static int wait_object(int *event, LONGLONG due) {
     if (event!=&g_ScanLock) { sleep_event(event,due); return 0; }
-    assert(!due && !g_BoLock && !g_CrossRingSubmitLock && !g_ScanLock);
+    assert(!g_BoLock && !g_CrossRingSubmitLock && !g_ScanLock);
+    if (due) {
+        assert(due==-1000000 && g_RotationUntil);
+        misses=0;
+    }
     if (++probes<=misses) return 1;
     g_ScanLock=1;
     return 0;
@@ -316,6 +324,21 @@ int main(void) {
     a740_scan_arm(&g_PanelScan[1],0,0,1);
     releaseAt=now+80000;
     assert(!submit(&other,2,&t,images,2,entries) && queued==1 && now==releaseAt);
+    // WIN-SHENG: a mode binding is not queued scanout. Force 25 ms
+    // of try-lock failures before a bounded passive acquisition succeeds.
+    g_DpActive=g_MpoActive=0;
+    g_RotationUntil=1;
+    g_RotationInput=ROTATION_MODE_CHANGE;
+    g_FlipAlloc=&al;
+    g_ScanPending=1;
+    probes=0; misses=10000;
+    assert(!submit(&dwm,0,&t,pins,1,&entry) && recoveries==0);
+    assert(!g_ScanLock && !g_DirectFlipBusy && !g_DpDirectFlipBusy);
+    // A real present, or a physical owner even during mode change, still blocks.
+    g_RotationInput=ROTATION_PRESENT;
+    assert(DispScanoutBusy(&bo,&vs));
+    g_ScanPending=0; g_PanelScan[0].active=bo.ScanId;
+    assert(submit(&dwm,0,&t,pins,1,&entry)==STATUS_IO_TIMEOUT && recoveries==1);
     puts("PASS: DPU ownership, retry, timeout, peer revalidation, DWM progress and yield");
 }
 """
