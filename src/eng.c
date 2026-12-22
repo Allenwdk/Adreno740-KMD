@@ -236,10 +236,7 @@ static VOID Blt(const A740_CMD *C)
         return;
     }
     if (C->Src->Bo != NULL) {
-        ULONG waitFence = MsmPresentFence(C->Src);
-        if (waitFence != 0u && !HwIsFenceDonePublic(waitFence)) {
-            (void)HwWaitFenceEx(waitFence, 250u, FALSE);
-        }
+        if (!MsmWaitPresentReady(C->Src, 250u)) return;
     }
     s = View(C->Src, C->SrcSeg, C->SrcAddr, &ms);
     d = View(C->Dst, C->DstSeg, C->DstAddr, &md);

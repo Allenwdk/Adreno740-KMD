@@ -4,6 +4,8 @@ import os
 from pathlib import Path
 import subprocess
 import tempfile
+import shutil
+import time
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -12,14 +14,37 @@ def main():
     msm = (ROOT / "src/msm.c").read_text()
     pin = msm[msm.index("static VOID BoDropSubmitPinLocked("):]
     src = STUBS + pin[:pin.index("/* Wait (with g_BoLock HELD)")]
-    src += msm[msm.index("static ULONG VidMmUnmapVmas("):] + TESTS
-    with tempfile.TemporaryDirectory() as tmp:
+    src += msm[msm.index("static ULONG VidMmUnmapVmas("):]
+    # Exercise the actual lock helpers, SET_IOVA(0) path and common epilogue.
+    # Omit the unrelated IOCTL cases and the nonzero reservation path.
+    src += IOVA_STUBS
+    src += msm[msm.index("static VOID BoLockVidMmVmasLocked("):msm.index("static BOOLEAN BoDetachAsVmaLocked(")]
+    gem = msm[msm.index("static NTSTATUS GemInfo("):msm.index("static NTSTATUS Mmap(")]
+    src += gem[:gem.index("    case MSM_INFO_GET_OFFSET:")]
+    src += gem[gem.index("    case MSM_INFO_SET_IOVA:"):gem.index("        if (bo->VidMmEvicting)")]
+    src += "        (void)vaEnd; (void)s_SetIovaLogs; abort();\n    }\n"
+    src += gem[gem.rindex("    default:"):] + TESTS
+    tmp = tempfile.mkdtemp(prefix="a740-vidmm-")
+    try:
         exe = Path(tmp) / "vidmm"
-        subprocess.run([os.environ.get("CC", "clang"), "-std=c11", "-O1", "-g",
-                        "-Wall", "-Wextra", "-Werror", "-fsanitize=address,undefined",
-                        "-fno-omit-frame-pointer", "-x", "c", "-", "-o", exe],
+        command = [os.environ.get("CC", "clang"), "-std=c11", "-O1", "-g",
+                   "-Wall", "-Wextra", "-Werror",
+                   "-Wno-unused-variable", "-Wno-unused-parameter", "-Wno-unused-function"]
+        if os.environ.get("VIDMM_SANITIZE", "1") != "0":
+            command += ["-fsanitize=address,undefined", "-fno-omit-frame-pointer"]
+        command += ["-x", "c", "-", "-o", exe]
+        subprocess.run(command,
                        input=src, text=True, check=True)
         subprocess.run([exe], check=True, timeout=20)
+    finally:
+        for _ in range(10):
+            try:
+                shutil.rmtree(tmp)
+                break
+            except PermissionError:
+                time.sleep(0.25)
+        else:
+            shutil.rmtree(tmp, ignore_errors=True)
 
 
 STUBS = r"""
@@ -69,6 +94,9 @@ typedef struct {
     LIST_ENTRY Vmas;
     ULONG Flags, Handle, OwnerAsid, VidMmCommits, SubmitPins;
     int VidMmLock, VidMmBacked, VidMmResident, VidMmEvicting;
+    int Refs, Evicted, Softpinned;
+    AS *PrimaryAs;
+    ULONGLONG Iova;
     KEVENT *VidMmDrain;
     PMDL Mdl;
     void *KernelVa, *VidMmBackingAlloc;
@@ -112,15 +140,17 @@ static void wait_object(void *p) {
 }
 #define BoIsWc(b) 0
 #define A740Time100ns() 17
-static ULONG BoMaxInFlightFenceLocked(A740_BO *b) {
+typedef struct { ULONG fence; } BO_FENCES;
+static void CollectBoFencesLocked(BO_FENCES *set, A740_BO *b) {
     assert(g_BoLock && !b->SubmitPins && !b->VidMmDrain);
-    return pending;
+    set->fence = pending;
 }
-static int HwIsFenceDonePublic(ULONG f) { return f != (ULONG)pending; }
-static void HwWaitFence(ULONG f, ULONG ms) {
-    assert(f == 77 && ms == 2000 && !g_BoLock && bo.Mdl);
+static ULONG PendingFence(const BO_FENCES *set) { return set->fence; }
+static BOOLEAN DrainFences(const BO_FENCES *set) {
+    assert(set->fence == 77 && pending == 77 && !g_BoLock && bo.VidMmLock && bo.Mdl);
     pending = 0;
     waits++;
+    return TRUE;
 }
 static int HwAsMapMdl(AS *as, ULONGLONG va, PMDL m, SIZE_T sz, int ro, int coherent) {
     assert(bo.VidMmLock && !g_BoLock && !bo.VidMmResident && !as->mapped);
@@ -143,8 +173,62 @@ static void MmUnmapLockedPages(void *va, PMDL m) {
 }
 """
 
+IOVA_STUBS = r"""
+typedef int NTSTATUS;
+typedef AS A740_AS;
+enum { STATUS_SUCCESS, STATUS_INVALID_HANDLE, STATUS_INVALID_PARAMETER, STATUS_DEVICE_HARDWARE_ERROR,
+       STATUS_NOT_SUPPORTED, MSM_INFO_GET_IOVA, MSM_INFO_SET_IOVA };
+struct drm_msm_gem_info { int info, handle; ULONGLONG value; };
+static A740_BO_VMA mapping;
+static int mapped, busy, released, freed;
+static A740_BO *BoGet(int h) { assert(h == 1 && g_BoLock); return &bo; }
+#define OwnerAsEnsure(owner) ((AS *)(owner))
+#define OwnerAsPeek(owner) ((AS *)(owner))
+#define HwUserVaEnd() 0
+#define LogFlush() abort()
+#define BoFreeLocked(b,force) abort()
+#define BoWaitEvictNotBusyLocked(b) 1
+#define BoWaitInFlightLocked(b,as) (!busy)
+#define BoFindVmaLocked(b,as) (mapped ? &mapping : NULL)
+#define RemoveEntryList(link) do { assert(mapped); mapped=0; } while (0)
+#define BoUpdateSharedListLocked(b) ((void)0)
+#define MsmClearBoWriteFences(b) ((void)0)
+#define HwAsUnmap(as,va,sz) assert(g_BoLock && bo->VidMmLock == bo->VidMmBacked && (va) && (sz))
+#define HwAsVaFree(as,va,sz) ((void)0)
+static void HwAsRelease(AS *as) {
+    assert(!g_BoLock && !bo.VidMmLock && as==mapping.As);
+    ++released;
+}
+#define ExFreePoolWithTag(v,tag) do { assert((v)==&mapping && released==1); ++freed; } while (0)
+"""
+
 TESTS = r"""
+static void clear_iova(void) {
+    AS as = {0};
+    struct drm_msm_gem_info cmd = {MSM_INFO_SET_IOVA, 1, 0};
+    mapping.As = &as;
+    mapping.Iova = PAGE_SIZE;
+    for (int vid = 0; vid <= 1; ++vid) {
+        for (int existing = 0; existing <= 1; ++existing) {
+            for (busy = 0; busy <= 1; ++busy) {
+                mapped = existing;
+                released = freed = 0;
+                bo = (A740_BO){.Refs=1, .Size=PAGE_SIZE, .VidMmBacked=vid, .Evicted=!vid,
+                               .PrimaryAs=&as, .Iova=PAGE_SIZE, .Softpinned=1};
+                assert(GemInfo(&cmd, &as) == (busy ? STATUS_DEVICE_HARDWARE_ERROR : STATUS_SUCCESS));
+                assert(!g_BoLock && !bo.VidMmLock && bo.Refs == 1);
+                assert(mapped == (existing && busy));
+                assert(released == (existing && !busy) && freed == released);
+                if (released) assert(!bo.PrimaryAs && !bo.Iova && !bo.Softpinned);
+            }
+        }
+    }
+    bo = (A740_BO){0};
+    puts("PASS: SET_IOVA(0) balances paging mutex and BO reference on success and fence failure");
+}
+
 int main(void) {
+    clear_iova();
     enum { pages = 512, count = 35 };
     AS spaces[count] = {0};
     A740_BO_VMA v[count] = {0};

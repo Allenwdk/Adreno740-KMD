@@ -175,6 +175,10 @@ static USHORT g_ActiveAsid = 0u;
 static ULONG g_FaultCount = 0;
 static volatile LONG g_SuspendCount = 0;
 static A740_FAULT_INFO g_LastFaultInfo;
+/* The IRQ and CB0 FSR are both write-to-clear. Keep a confirmed translation
+ * fault until the rings have been rebuilt, independently of the dump reader. */
+static volatile LONG g_TranslationFault;
+static struct { ULONGLONG Ttbr0; ULONG Pid, Fence; } g_Submitter[A740_ASID_TABLE_SIZE];
 static ULONG g_RingWptr[A740_NR_RINGS];
 static BOOLEAN g_RingRestoreWptr[A740_NR_RINGS];
 static ULONG g_RingSubmittedFence[A740_NR_RINGS];
@@ -2083,6 +2087,9 @@ static BOOLEAN ProgramA740AndStartCpLocked(PUCHAR fwBuf)
         g_MemptrsVa[MEMPTRS_RING(r) + MEMPTRS_OFF_TTBR0_LO + 1u] = (ULONG)(initDefTtbr0 >> 32);
         g_MemptrsVa[MEMPTRS_RING(r) + MEMPTRS_OFF_TTBR0_LO + 2u] = 0u;
     }
+    InterlockedExchange(&g_TranslationFault, 0);
+    InterlockedExchange((volatile LONG *)&g_PendingErrStatus, 0);
+    RtlZeroMemory(g_Submitter, sizeof(g_Submitter));
     InterlockedIncrement(&g_QueueGeneration);
     RtlZeroMemory(g_FenceRingTab, sizeof(g_FenceRingTab));
     g_CurRing = 0u;
@@ -3863,7 +3870,7 @@ static VOID HwPreemptIrqDirql(VOID)
         } else {
             InterlockedExchange(&g_PreemptState, A740_PREEMPT_FAULTED);
             InterlockedIncrement(&g_PreemptFaults);
-            g_PendingErrStatus |= A740_RBBM_INT_CP_SW;
+            InterlockedOr((volatile LONG *)&g_PendingErrStatus, A740_RBBM_INT_CP_SW);
             HwPreemptKeepaliveDirql(FALSE);
             return;
         }
@@ -3980,7 +3987,7 @@ BOOLEAN HwIsr(PBOOLEAN QueueDpc)
             }
             if (status & A740_RBBM_INT_ERROR_BITS) {
                 g_LastRbbmFault = status;
-                g_PendingErrStatus |= (status & A740_RBBM_INT_ERROR_BITS);
+                InterlockedOr((volatile LONG *)&g_PendingErrStatus, (LONG)(status & A740_RBBM_INT_ERROR_BITS));
                 InterlockedIncrement(&g_ErrIrqCount);
                 if (QueueDpc != NULL) *QueueDpc = TRUE;
             }
@@ -4641,6 +4648,16 @@ static VOID HwDumpFaultStateLocked(PCSTR Reason, ULONG ErrStatus)
                        (fsr & (1u << 4)) ? "EXTERNAL"    : "NONE";
     const char *dir  = (fsynr0 & (1u << 4)) ? "WRITE" : "READ";
 
+    if (A740TranslationFault(effErr, fsr)) {
+        InterlockedExchange(&g_TranslationFault, 1);
+        MsmLogFaultVma(hwTtbr0Pa, faultAddr);
+    }
+    if (hwAsid != 0u && hwAsid < A740_ASID_TABLE_SIZE && hwTtbr0Pa &&
+        g_Submitter[hwAsid].Ttbr0 == hwTtbr0Pa) {
+        LogPrint("hw: fault address space asid=%u lastSubmitPid=%u lastSubmitFence=%u userVA=%u\n",
+                 (ULONG)hwAsid, g_Submitter[hwAsid].Pid, g_Submitter[hwAsid].Fence,
+                 (ULONG)(faultAddr >= A740_VA_USER_START && faultAddr < HwUserVaEnd()));
+    }
     g_LastFaultInfo.Count = g_FaultCount;
     g_LastFaultInfo.Fsr = fsr;
     g_LastFaultInfo.Far = faultAddr;
@@ -4817,14 +4834,40 @@ static BOOLEAN HwKeepaliveVote(BOOLEAN On)
     return FALSE;
 }
 
-BOOLEAN HwRecover(VOID)
+static BOOLEAN HwRecoverInternal(BOOLEAN TranslationOnly, ULONG Fence, ULONG TimeoutMs)
 {
     BOOLEAN ok;
     KeWaitForSingleObject(&g_HwLock, Executive, KernelMode, FALSE, NULL);
+    /* Another waiter may already have reset the GPU. Never reset its fresh rings. */
+    if ((TranslationOnly && (!g_TranslationFault || !g_HwReady)) ||
+        (Fence && (!g_HwReady || HwIsFenceDone(Fence)))) {
+        ok = g_HwReady;
+        KeReleaseMutex(&g_HwLock, FALSE);
+        return ok;
+    }
+    if (TranslationOnly) ++g_FaultCount;
+    if (Fence) {
+        g_HwWedged = TRUE;
+        g_FaultCount++;
+        if (g_HwReady && g_Kgsl != NULL && g_Smmu != NULL && HwKeepaliveVote(TRUE)) {
+            ULONG cpIntSnap = KgslR32(0x0823u);
+            InterlockedExchange(&g_LastTimeoutCpInt, (LONG)cpIntSnap);
+            LogPrint("hw: WAIT_FENCE(%u) TIMEOUT (%ums)! done=%u rptr=%x wptr=%x status=%x int=%x cpint=%x sc5=%x sc6=%x sc7=%x ib1=%x:%x rem=%x fsr=%x far=%x:%x fenceCtrl=%x\n",
+                     Fence, TimeoutMs, HwCompletedFence(),
+                     KgslR32(0x0806u), KgslR32(0x0807u), KgslR32(0x0210u), KgslR32(0x0201u),
+                     cpIntSnap, KgslR32(0x0888u), KgslR32(0x0889u), KgslR32(0x088Au),
+                     KgslR32(0x0929u), KgslR32(0x0928u), KgslR32(0x092Au),
+                     R32(g_Smmu, CB0_OFF + 0x58u),
+                     R32(g_Smmu, CB0_OFF + 0x64u), R32(g_Smmu, CB0_OFF + 0x60u),
+                     g_Gmu ? GmuDwR32(0x23B10u) : 0u);
+            (void)HwKeepaliveVote(FALSE);
+        }
+    }
     LogPrint("hw: attempting full GPU reset/recovery (mainline a6xx_recover)...\n");
     if (g_HwReady && HwKeepaliveVote(TRUE)) {
         ULONG errSnap = InterlockedExchange((volatile LONG *)&g_PendingErrStatus, 0);
-        HwDumpFaultStateLocked("recover", errSnap);
+        /* A second dump would overwrite the original fault with FSR=0x400. */
+        if (!g_TranslationFault) HwDumpFaultStateLocked("recover", errSnap);
         (void)HwKeepaliveVote(FALSE);
     }
     /* Preserve user per-process TTBR0 page tables + g_DefaultAs across reset (mainline a6xx_recover) */
@@ -4837,6 +4880,17 @@ BOOLEAN HwRecover(VOID)
     }
     LogFlush();
     return ok;
+}
+
+BOOLEAN HwRecover(VOID)
+{
+    return HwRecoverInternal(FALSE, 0u, 0u);
+}
+
+VOID HwRecoverTranslationFault(VOID)
+{
+    if (g_TranslationFault && KeGetCurrentIrql() == PASSIVE_LEVEL)
+        (void)HwRecoverInternal(TRUE, 0u, 0u);
 }
 
 ULONGLONG HwTimestamp(VOID)
@@ -5018,6 +5072,7 @@ BOOLEAN HwWaitFenceEx(ULONG Fence, ULONG TimeoutMs, BOOLEAN WedgeOnTimeout)
                     ULONG rbbmInt0     = KgslR32(0x0201u);
                     ULONG cpInt        = KgslR32(0x0823u);
                     (void)HwKeepaliveVote(FALSE);
+                    rbbmInt0 |= A740HangcheckErrors(g_PendingErrStatus, g_TranslationFault);
                     if (A740HangcheckShouldExtend(prevDoneFence, curDone,
                                                   prevRptr, curRptr,
                                                   prevIb1Base, curIb1,
@@ -5083,24 +5138,15 @@ BOOLEAN HwWaitFenceEx(ULONG Fence, ULONG TimeoutMs, BOOLEAN WedgeOnTimeout)
         return TRUE;
     }
     if (WedgeOnTimeout) {
-        g_HwWedged = TRUE;
-        g_FaultCount++;
-        if (g_HwReady && g_Kgsl != NULL && g_Smmu != NULL && HwKeepaliveVote(TRUE)) {
-            ULONG cpIntSnap = KgslR32(0x0823u);
-            InterlockedExchange(&g_LastTimeoutCpInt, (LONG)cpIntSnap);
-            LogPrint("hw: WAIT_FENCE(%u) TIMEOUT (%ums)! done=%u rptr=%x wptr=%x status=%x int=%x cpint=%x sc5=%x sc6=%x sc7=%x ib1=%x:%x rem=%x fsr=%x far=%x:%x fenceCtrl=%x\n",
-                     Fence, TimeoutMs, HwCompletedFence(),
-                     KgslR32(0x0806u), KgslR32(0x0807u), KgslR32(0x0210u), KgslR32(0x0201u),
-                     cpIntSnap, KgslR32(0x0888u), KgslR32(0x0889u), KgslR32(0x088Au),
-                     KgslR32(0x0929u), KgslR32(0x0928u), KgslR32(0x092Au),
-                     R32(g_Smmu, CB0_OFF + 0x58u),
-                     R32(g_Smmu, CB0_OFF + 0x64u), R32(g_Smmu, CB0_OFF + 0x60u),
-                     g_Gmu ? GmuDwR32(0x23B10u) : 0u);
-            (void)HwKeepaliveVote(FALSE);
+        if (g_TranslationFault) {
+            HwRecoverTranslationFault();
+            return FALSE;
         }
-        if (KeGetCurrentIrql() == PASSIVE_LEVEL) {
-            (void)HwRecover();
+        if (KeGetCurrentIrql() != PASSIVE_LEVEL) {
+            g_HwWedged = TRUE;
+            return FALSE;
         }
+        (void)HwRecoverInternal(FALSE, Fence, TimeoutMs);
     }
     return FALSE;
 }
@@ -5782,11 +5828,19 @@ NTSTATUS HwSubmitPrioEx(ULONG Prio, A740_AS *As, const ULONGLONG *IbIova, const 
 
     /* Capture any asynchronous RBBM error IRQ into adreno740_crash.log cleanly at PASSIVE_LEVEL */
     ULONG errSt = InterlockedExchange((volatile LONG *)&g_PendingErrStatus, 0);
-    if (errSt != 0u) {
+    if (errSt != 0u && !g_TranslationFault) {
         if (HwKeepaliveVote(TRUE)) {
             HwDumpFaultStateLocked("rbbm_err_irq", errSt);
             (void)HwKeepaliveVote(FALSE);
+        } else {
+            InterlockedOr((volatile LONG *)&g_PendingErrStatus, (LONG)errSt);
         }
+    }
+    if (g_TranslationFault) {
+        /* Caller drops the cross-ring lock before recovering. No fence is
+         * allocated and no old command buffer is replayed after restart. */
+        KeReleaseMutex(&g_HwLock, FALSE);
+        return STATUS_DEVICE_HARDWARE_ERROR;
     }
 
     /* Mainline a7xx_submit() + a6xx_set_pagetable(): emit real CP_SMMU_TABLE_UPDATE (0x53)
@@ -5877,6 +5931,9 @@ NTSTATUS HwSubmitPrioEx(ULONG Prio, A740_AS *As, const ULONGLONG *IbIova, const 
         targetAs->LastRingFence[ring] = seq;
         targetAs->LastSubmitFence = seq;
         if (targetAs->Asid < A740_ASID_TABLE_SIZE) {
+            g_Submitter[targetAs->Asid].Ttbr0 = targetAs->L1Pa;
+            g_Submitter[targetAs->Asid].Pid = (ULONG)(ULONG_PTR)PsGetCurrentProcessId();
+            g_Submitter[targetAs->Asid].Fence = seq;
             InterlockedExchange(&g_AsidLastFence[targetAs->Asid], (LONG)seq);
         }
     }
@@ -6041,6 +6098,7 @@ NTSTATUS HwSubmitPrio(ULONG Prio, const ULONGLONG *IbIova, const ULONG *IbDwords
     A740_RING_WAIT space = {0};
     for (;;) {
         NTSTATUS st = HwSubmitPrioEx(Prio, g_DefaultAs, IbIova, IbDwords, NULL, Count, Fence, 0u, &space, NULL);
+        if (st == STATUS_DEVICE_HARDWARE_ERROR) HwRecoverTranslationFault();
         if (st != STATUS_RETRY) return st;
         SleepMs(1u);
     }

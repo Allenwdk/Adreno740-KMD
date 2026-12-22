@@ -277,6 +277,7 @@ VOID      HwStop(VOID);
 BOOLEAN   HwReady(VOID);
 BOOLEAN   HwWedged(VOID);
 BOOLEAN   HwRecover(VOID);
+VOID      HwRecoverTranslationFault(VOID);
 ULONG     HwFaultCount(VOID);
 ULONG     HwSuspendCount(VOID);
 VOID      HwGetLastFaultInfo(A740_FAULT_INFO *Out);
@@ -397,7 +398,8 @@ VOID     MsmRemapAllBos(VOID);
 A740_BO *MsmBoAcquire(ULONG Name);
 VOID     MsmBoRelease(A740_BO *Bo);
 PVOID    MsmBoMapKernelVa(A740_BO *Bo);
-ULONG    MsmPresentFence(A740_ALLOCATION *Al);
+ULONG    MsmScanoutFence(A740_ALLOCATION *Al, BOOLEAN *Unpublished);
+BOOLEAN  MsmWaitPresentReady(A740_ALLOCATION *Al, ULONG TimeoutMs);
 BOOLEAN  MsmTryPresentReady(A740_ALLOCATION *Al);
 VOID     MsmMarkRedirected(A740_BO *Bo);
 SIZE_T   MsmShrinkPurge(SIZE_T TargetBytes);
@@ -405,6 +407,7 @@ SIZE_T   MsmShrinkEvict(SIZE_T TargetBytes, ULONGLONG MinIdle100ns);
 VOID     MsmNotifyShrinkWake(VOID);
 BOOLEAN  DispIsLowPower(VOID);
 VOID     MsmGetMemoryStats(PULONG OutBoCount, PULONGLONG OutBoBytes, PULONGLONG OutDontNeedBytes);
+VOID     MsmLogFaultVma(ULONGLONG Ttbr0Pa, ULONGLONG Iova);
 ULONG    MsmReadIovaDwords(ULONGLONG Ttbr0Pa, ULONGLONG Iova, PULONG OutDwords, ULONG MaxDwords);
 
 /* ddi.c */
