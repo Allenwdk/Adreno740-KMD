@@ -1075,7 +1075,7 @@ static VOID AllocMapAperture(A740_ALLOCATION *Al, PMDL Mdl, ULONG MdlOffset, SIZ
     Al->ApBytes = Pages * PAGE_SIZE;
 }
 
-static VOID AllocRelease(A740_ALLOCATION *Al)
+VOID AllocRelease(A740_ALLOCATION *Al)
 {
     if (Al == NULL || InterlockedDecrement(&Al->Refs) != 0) {
         return;

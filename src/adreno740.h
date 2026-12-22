@@ -173,6 +173,7 @@ typedef struct _A740_ALLOCATION {
     PMDL                  PtMdl;
     PVOID                 PtVa;
     SIZE_T                PtMappedPages;
+    struct _A740_ALLOCATION *PanelRetireNext; /* deferred DPU latch, g_ScanLock */
 } A740_ALLOCATION;
 
 typedef struct _A740_PROCESS {
@@ -408,6 +409,7 @@ ULONG    MsmReadIovaDwords(ULONGLONG Ttbr0Pa, ULONGLONG Iova, PULONG OutDwords, 
 
 /* ddi.c */
 PUCHAR AllocPixels(A740_ALLOCATION *Al);
+VOID   AllocRelease(A740_ALLOCATION *Al);
 PVOID  GartMapVa(ULONGLONG Addr, SIZE_T Bytes, PMDL *Mdl);
 VOID   GartUnmapVa(PVOID Va, PMDL Mdl);
 
