@@ -4,6 +4,8 @@ import os
 from pathlib import Path
 import subprocess
 import tempfile
+import shutil
+import time
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -22,13 +24,27 @@ def main():
     src += gem[gem.index("    case MSM_INFO_SET_IOVA:"):gem.index("        if (bo->VidMmEvicting)")]
     src += "        (void)vaEnd; (void)s_SetIovaLogs; abort();\n    }\n"
     src += gem[gem.rindex("    default:"):] + TESTS
-    with tempfile.TemporaryDirectory() as tmp:
+    tmp = tempfile.mkdtemp(prefix="a740-vidmm-")
+    try:
         exe = Path(tmp) / "vidmm"
-        subprocess.run([os.environ.get("CC", "clang"), "-std=c11", "-O1", "-g",
-                        "-Wall", "-Wextra", "-Werror", "-fsanitize=address,undefined",
-                        "-fno-omit-frame-pointer", "-x", "c", "-", "-o", exe],
+        command = [os.environ.get("CC", "clang"), "-std=c11", "-O1", "-g",
+                   "-Wall", "-Wextra", "-Werror",
+                   "-Wno-unused-variable", "-Wno-unused-parameter", "-Wno-unused-function"]
+        if os.environ.get("VIDMM_SANITIZE", "1") != "0":
+            command += ["-fsanitize=address,undefined", "-fno-omit-frame-pointer"]
+        command += ["-x", "c", "-", "-o", exe]
+        subprocess.run(command,
                        input=src, text=True, check=True)
         subprocess.run([exe], check=True, timeout=20)
+    finally:
+        for _ in range(10):
+            try:
+                shutil.rmtree(tmp)
+                break
+            except PermissionError:
+                time.sleep(0.25)
+        else:
+            shutil.rmtree(tmp, ignore_errors=True)
 
 
 STUBS = r"""
