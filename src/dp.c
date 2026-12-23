@@ -238,7 +238,12 @@ int a740_dp_timing_fits_hw(const A740_DP_TIMING *t, uint8_t link_rate_code, uint
         return 0;
     }
 #ifdef ADRENO_TARGET_UKE
-    if (t->h_active > DPU9_MAX_MIXER_WIDTH || t->v_active > 2160U) {
+    /*
+     * Allow wide modes up to the non-UKE 4096 ceiling instead of the 2560
+     * DPU9 mixer width. The SM7675 DP path uses the wide-bus pipeline; keep
+     * the 2160 height, 675 MHz pixel clock and link-bandwidth gates.
+     */
+    if (t->h_active > 4096U || t->v_active > 2160U) {
         return 0;
     }
 #else

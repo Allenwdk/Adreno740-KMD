@@ -1170,11 +1170,7 @@ static void test_dp_high_hz_edid_cap(void)
 
     cnt = a740_dp_build_supported_modes(edid, sizeof(edid), DP_LINK_RATE_HBR3, 4U, modes, A740_DP_MAX_MODES);
     assert(cnt >= 5U);
-#ifdef ADRENO_TARGET_UKE
-    assert(modes[0].h_active <= DPU9_MAX_MIXER_WIDTH);
-#else
     assert(modes[0].h_active == 3840U && modes[0].v_active == 2160U && modes[0].refresh_hz == 60U);
-#endif
     {
         int has1440p144 = 0, has1080p144 = 0;
         for (i = 0U; i < cnt; i++) {
@@ -1222,26 +1218,6 @@ static void test_dp_high_hz_edid_cap(void)
             kHkc4kEdid, sizeof(kHkc4kEdid), st.active_link_rate, st.active_lanes,
             st.supported_modes, A740_DP_MAX_MODES);
         assert(st.supported_mode_count >= 5U);
-#ifdef ADRENO_TARGET_UKE
-        assert(st.supported_modes[0].h_active == 2560U && st.supported_modes[0].v_active == 1440U);
-        (void)has4k;
-        {
-            const A740_DP_TIMING *t1080 = NULL;
-            for (i = 0U; i < st.supported_mode_count; i++) {
-                if (st.supported_modes[i].h_active == 2560U && st.supported_modes[i].v_active == 1440U) has1440 = 1;
-                if (st.supported_modes[i].h_active == 1920U && st.supported_modes[i].v_active == 1080U) {
-                    has1080 = 1;
-                    t1080 = &st.supported_modes[i];
-                }
-            }
-            assert(has1440 && has1080 && t1080 != NULL);
-            assert(a740_dp_ctrl_on_stream(&io, &st, t1080) == 0);
-            assert(st.active_timing.h_active == 1920U && st.active_timing.v_active == 1080U);
-            assert(st.supported_modes[0].h_active == 2560U && st.supported_modes[0].v_active == 1440U);
-            assert(a740_dp_ctrl_on_stream(&io, &st, &st.supported_modes[0]) == 0);
-            assert(st.active_timing.h_active == 2560U && st.active_timing.v_active == 1440U);
-        }
-#else
         assert(st.supported_modes[0].h_active == 3840U && st.supported_modes[0].v_active == 2160U);
 
         /* Stream 1080p first, then verify supported_modes[0] is STILL 3840x2160 and switching back to 4K succeeds! */
@@ -1264,7 +1240,6 @@ static void test_dp_high_hz_edid_cap(void)
             assert(a740_dp_ctrl_on_stream(&io, &st, &st.supported_modes[0]) == 0);
             assert(st.active_timing.h_active == 3840U && st.active_timing.v_active == 2160U);
         }
-#endif
     }
 
     printf("[PASS] Test 7: Dual-Mode 1080p320 / 4K160 EDID 675 MHz cap & multi-Hz mode enumeration\n");
@@ -1309,11 +1284,7 @@ static void test_hdmi_2lane_modes_and_fallback_phy(void)
             if (modes[i].h_active == 1280U && modes[i].v_active == 720U) has720p = 1;
         }
         assert(has1440p120 && has1080p144 && has900p && has720p);
-#ifndef ADRENO_TARGET_UKE
         assert(has4k60);
-#else
-        assert(!has4k60);
-#endif
     }
 
     /* 2. 2-lane HBR2 (360 MHz) exposes 4K30 (SM8550 only) + 1440p60 + 1080p144/120/60 + 900p + 720p */
@@ -1330,11 +1301,7 @@ static void test_hdmi_2lane_modes_and_fallback_phy(void)
             if (modes[i].h_active == 1280U && modes[i].v_active == 720U) has720p = 1;
         }
         assert(has1440p60 && has1080p144 && has900p && has720p);
-#ifndef ADRENO_TARGET_UKE
         assert(has4k30);
-#else
-        assert(!has4k30);
-#endif
     }
 
     /* 3. Verify HBR3 -> HBR2 fallback preserves DP_COM_PHY_MODE_CTRL (never clobbered to USB3-only!) */
