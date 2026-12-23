@@ -13,6 +13,7 @@
 #include "a740_smc_policy.h"
 #ifdef ADRENO_TARGET_UKE
 #include "disp_vblank.h"
+#include "a740_contig_pool.h"
 #endif
 
 /* Physical MMIO & carveout bases */
@@ -8425,10 +8426,103 @@ VOID TgFreePhysicalMdl(PMDL Mdl, PVOID KernelVa)
     ExFreePool(Mdl);
 }
 
+#ifdef ADRENO_TARGET_UKE
+static KSPIN_LOCK       g_ContigPoolLock;
+static LONG             g_ContigPoolState = 0; /* 0 = uninit, 1 = busy, 2 = ready */
+static A740_CONTIG_POOL g_ContigPool;
+
+VOID TgContigPoolInit(VOID)
+{
+    PHYSICAL_ADDRESS lo, hi, bound;
+    ULONG i;
+
+    if (InterlockedCompareExchange(&g_ContigPoolState, 1, 0) != 0) {
+        return;
+    }
+    KeInitializeSpinLock(&g_ContigPoolLock);
+    a740_contig_pool_reset(&g_ContigPool);
+
+    lo.QuadPart    = (LONGLONG)A740_CONTIG_POOL_PA_MIN;
+    hi.QuadPart    = (LONGLONG)(A740_CONTIG_POOL_PA_LIMIT - 1ULL);
+    bound.QuadPart = 0;
+
+    for (i = 0u; i < A740_CONTIG_POOL_MAX_SLOTS; ++i) {
+        PVOID kva = MmAllocateContiguousMemorySpecifyCache(
+            (SIZE_T)A740_CONTIG_POOL_SLOT_BYTES, lo, hi, bound, MmWriteCombined);
+        if (kva == NULL) {
+            break;
+        }
+        PHYSICAL_ADDRESS pa = MmGetPhysicalAddress(kva);
+        if (!a740_contig_pool_add_slot(&g_ContigPool, kva,
+                                       (uint64_t)pa.QuadPart,
+                                       A740_CONTIG_POOL_SLOT_BYTES)) {
+            MmFreeContiguousMemorySpecifyCache(kva, (SIZE_T)A740_CONTIG_POOL_SLOT_BYTES, MmWriteCombined);
+            break;
+        }
+    }
+
+    InterlockedExchange(&g_ContigPoolState, 2);
+    LogPrint("hw: uke contig scanout pool ready: %u/%u slots x %u MB (<4G WC, %u MB reserved)\n",
+             g_ContigPool.slot_count,
+             A740_CONTIG_POOL_MAX_SLOTS,
+             (ULONG)(A740_CONTIG_POOL_SLOT_BYTES / (1024ULL * 1024ULL)),
+             (ULONG)((ULONGLONG)g_ContigPool.slot_count *
+                     (A740_CONTIG_POOL_SLOT_BYTES / (1024ULL * 1024ULL))));
+}
+
+VOID TgContigPoolCleanup(VOID)
+{
+    KIRQL irql;
+    A740_CONTIG_POOL snapshot;
+    ULONG i;
+
+    if (InterlockedCompareExchange(&g_ContigPoolState, 1, 2) != 2) {
+        return;
+    }
+    KeAcquireSpinLock(&g_ContigPoolLock, &irql);
+    snapshot = g_ContigPool;
+    a740_contig_pool_reset(&g_ContigPool);
+    KeReleaseSpinLock(&g_ContigPoolLock, irql);
+
+    for (i = 0u; i < snapshot.slot_count; ++i) {
+        if (snapshot.slots[i].base_va != NULL) {
+            MmFreeContiguousMemorySpecifyCache(snapshot.slots[i].base_va,
+                                                (SIZE_T)snapshot.slots[i].bytes,
+                                                MmWriteCombined);
+        }
+    }
+    InterlockedExchange(&g_ContigPoolState, 0);
+}
+
+BOOLEAN TgContigPoolHasFreeSlot(VOID)
+{
+    KIRQL irql;
+    BOOLEAN hasFree;
+
+    if (InterlockedCompareExchange(&g_ContigPoolState, 2, 2) != 2) {
+        return FALSE;
+    }
+    KeAcquireSpinLock(&g_ContigPoolLock, &irql);
+    hasFree = (BOOLEAN)(a740_contig_pool_has_free_slot(&g_ContigPool) != 0);
+    KeReleaseSpinLock(&g_ContigPoolLock, irql);
+    return hasFree;
+}
+#else
+VOID TgContigPoolInit(VOID)
+{
+    /* No static contiguous pool needed when MDSS SMMU Stage-1 scatter IOVA is active (0 bytes overhead!) */
+}
+
 VOID TgContigPoolCleanup(VOID)
 {
     /* No static contiguous pool needed when MDSS SMMU Stage-1 scatter IOVA is active (0 bytes overhead!) */
 }
+
+BOOLEAN TgContigPoolHasFreeSlot(VOID)
+{
+    return TRUE;
+}
+#endif
 
 PMDL TgAllocContiguousMdl(SIZE_T Size, PVOID *KernelVa)
 {
@@ -8436,17 +8530,43 @@ PMDL TgAllocContiguousMdl(SIZE_T Size, PVOID *KernelVa)
     PVOID kva = NULL;
     PMDL mdl;
     PPFN_NUMBER pfns;
+#ifdef ADRENO_TARGET_UKE
+    BOOLEAN fromPool = FALSE;
+#endif
 
     if (Size == 0 || (Size & (PAGE_SIZE - 1u)) != 0 || Size > (64ULL * 1024ULL * 1024ULL)) {
         return NULL;
     }
-    lo.QuadPart = 0x80000000LL;
-    hi.QuadPart = 0xFFFFFFFFLL;
-    bound.QuadPart = 0;
-    kva = MmAllocateContiguousMemorySpecifyCache(Size, lo, hi, bound, MmWriteCombined);
-    if (kva == NULL) return NULL;
+#ifdef ADRENO_TARGET_UKE
+    if (InterlockedCompareExchange(&g_ContigPoolState, 2, 2) == 2 &&
+        a740_contig_pool_size_eligible((uint64_t)Size)) {
+        KIRQL irql;
+        KeAcquireSpinLock(&g_ContigPoolLock, &irql);
+        kva = a740_contig_pool_acquire(&g_ContigPool, (uint64_t)Size);
+        KeReleaseSpinLock(&g_ContigPoolLock, irql);
+        if (kva != NULL) {
+            fromPool = TRUE;
+        }
+    }
+#endif
+    if (kva == NULL) {
+        lo.QuadPart = 0x80000000LL;
+        hi.QuadPart = 0xFFFFFFFFLL;
+        bound.QuadPart = 0;
+        kva = MmAllocateContiguousMemorySpecifyCache(Size, lo, hi, bound, MmWriteCombined);
+        if (kva == NULL) return NULL;
+    }
     mdl = IoAllocateMdl(kva, (ULONG)Size, FALSE, FALSE, NULL);
     if (mdl == NULL) {
+#ifdef ADRENO_TARGET_UKE
+        if (fromPool) {
+            KIRQL irql;
+            KeAcquireSpinLock(&g_ContigPoolLock, &irql);
+            (void)a740_contig_pool_release(&g_ContigPool, kva);
+            KeReleaseSpinLock(&g_ContigPoolLock, irql);
+            return NULL;
+        }
+#endif
         MmFreeContiguousMemorySpecifyCache(kva, Size, MmWriteCombined);
         return NULL;
     }
@@ -8454,6 +8574,15 @@ PMDL TgAllocContiguousMdl(SIZE_T Size, PVOID *KernelVa)
     pfns = MmGetMdlPfnArray(mdl);
     if (pfns == NULL || (((ULONGLONG)pfns[0] << PAGE_SHIFT) + Size) > 0x100000000ULL) {
         IoFreeMdl(mdl);
+#ifdef ADRENO_TARGET_UKE
+        if (fromPool) {
+            KIRQL irql;
+            KeAcquireSpinLock(&g_ContigPoolLock, &irql);
+            (void)a740_contig_pool_release(&g_ContigPool, kva);
+            KeReleaseSpinLock(&g_ContigPoolLock, irql);
+            return NULL;
+        }
+#endif
         MmFreeContiguousMemorySpecifyCache(kva, Size, MmWriteCombined);
         return NULL;
     }
@@ -8466,6 +8595,18 @@ VOID TgFreeContiguousMdl(PMDL Mdl, PVOID KernelVa, SIZE_T Size)
 {
     if (Mdl != NULL) IoFreeMdl(Mdl);
     if (KernelVa != NULL) {
+#ifdef ADRENO_TARGET_UKE
+        if (InterlockedCompareExchange(&g_ContigPoolState, 2, 2) == 2) {
+            KIRQL irql;
+            int returned;
+            KeAcquireSpinLock(&g_ContigPoolLock, &irql);
+            returned = a740_contig_pool_release(&g_ContigPool, KernelVa);
+            KeReleaseSpinLock(&g_ContigPoolLock, irql);
+            if (returned != 0) {
+                return;
+            }
+        }
+#endif
         MmFreeContiguousMemorySpecifyCache(KernelVa, Size, MmWriteCombined);
     }
 }

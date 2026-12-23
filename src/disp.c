@@ -852,7 +852,9 @@ VOID DispGetUbwcInfo(struct topazgpu_dpu_ubwc_info *Out)
         BOOLEAN t0Eligible = (BOOLEAN)(t0Active &&
                                        InterlockedCompareExchange(&g_ActiveRotation, 0, 0) == (LONG)D3DKMDT_VPPR_IDENTITY);
         BOOLEAN t1Eligible = (BOOLEAN)(InterlockedCompareExchange(&g_DpActive, 0, 0) != 0);
+        BOOLEAN scanoutBackingOk = (BOOLEAN)(DispMdssSmmuStage1Active() || TgContigPoolHasFreeSlot());
         Out->scanout_eligible = (DispUbwcReady() &&
+                                 scanoutBackingOk &&
                                  !g_LutActive &&
                                  !DispIsTarget0CloneMode() &&
                                  (t0Eligible || t1Eligible))
@@ -1769,8 +1771,9 @@ static BOOLEAN DispSetupMdssSmmuBypass(VOID)
         }
     }
 
-    /* Check & log ABL's existing MDSS CB first: if M=0 identity bypass is already active cleanly
-     * (verified on uke bank 2: CBAR type=1, SCTLR=0xe0), reuse it directly without touching APPS_SMMU! */
+    /* Log ABL's existing MDSS CB state, then allocate a clean unused CB for
+     * AArch64 Stage-1 scatter IOVA translation (aligned with sheng), leaving
+     * ABL's SMR/CB untouched so DispRestoreMdssSmmu() restores S2CR cleanly. */
     if (g_MdssSmmuSlotCnt > 0u) {
         ULONG ablCb = g_MdssSmmuOrigS2cr[0] & 0xFFu;
         ULONG ablOff = cbBase + ablCb * pgSize;
@@ -1784,14 +1787,6 @@ static BOOLEAN DispSetupMdssSmmuBypass(VOID)
                      ablSctlr,
                      MmioR32(g_AppsSmmuVa, ablOff + 0x04u),
                      ablFsr);
-            if ((ablSctlr & 1u) == 0u && (ablFsr & ~0x400u) == 0u) {
-                g_MdssSmmuCbOff = ablOff;
-                g_MdssSmmuSlotCnt = 0u; /* Do not disturb ABL's SMR/S2CR on stop */
-                g_MdssSmmuActive = TRUE;
-                LogPrint("disp: MDSS SMMU reusing existing M=0 identity bypass ABL CB%u (sctlr=0x%x fsr=0x%x)\n",
-                         ablCb, ablSctlr, ablFsr);
-                return TRUE;
-            }
         }
     }
 
@@ -1928,8 +1923,18 @@ static BOOLEAN DispSetupMdssSmmuBypass(VOID)
                      cbIdx, cbFsr, farHi, farLo);
             /* Immediately switch CB[cbIdx] to proven M=0 identity bypass */
             MmioW32(g_AppsSmmuVa, g_MdssSmmuCbOff + 0x00u, 0x0A5F00E0u);
+            MmioW32(g_AppsSmmuVa, g_MdssSmmuCbOff + 0x10u, 0x00000060u);  /* TCR2 = TBI1|TBI0 */
+            MmioW32(g_AppsSmmuVa, g_MdssSmmuCbOff + 0x20u, 0u);
+            MmioW32(g_AppsSmmuVa, g_MdssSmmuCbOff + 0x24u, 0u);
+            MmioW32(g_AppsSmmuVa, g_MdssSmmuCbOff + 0x28u, 0u);
+            MmioW32(g_AppsSmmuVa, g_MdssSmmuCbOff + 0x2Cu, 0u);
+            MmioW32(g_AppsSmmuVa, g_MdssSmmuCbOff + 0x30u, 0x80A000A0u);  /* TCR = 4K walks disabled */
+            MmioW32(g_AppsSmmuVa, g_MdssSmmuCbOff + 0x34u, 0u);
+            MmioW32(g_AppsSmmuVa, g_MdssSmmuCbOff + 0x38u, 0u);
+            MmioW32(g_AppsSmmuVa, g_MdssSmmuCbOff + 0x3Cu, 0u);
             MmioW32(g_AppsSmmuVa, g_MdssSmmuCbOff + 0x58u, 0xFFFFFFFFu);
             DispMdssCbTlbiAllLocked();
+            KeMemoryBarrier();
             DispMdssFreePageTables();
             wantStage1 = FALSE;
             cbFsr = MmioR32(g_AppsSmmuVa, g_MdssSmmuCbOff + 0x58u);

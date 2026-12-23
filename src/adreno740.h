@@ -463,7 +463,9 @@ static __inline BOOLEAN BoIsWc(const A740_BO *Bo)
 PMDL      TgAllocPhysicalMdl(SIZE_T Size, MEMORY_CACHING_TYPE CacheType);
 PMDL      TgAllocScatteredWcMdl(SIZE_T Size);
 VOID      TgFreePhysicalMdl(PMDL Mdl, PVOID KernelVa);
+VOID      TgContigPoolInit(VOID);
 VOID      TgContigPoolCleanup(VOID);
+BOOLEAN   TgContigPoolHasFreeSlot(VOID);
 PMDL      TgAllocContiguousMdl(SIZE_T Size, PVOID *KernelVa);
 VOID      TgFreeContiguousMdl(PMDL Mdl, PVOID KernelVa, SIZE_T Size);
 PMDL      TgAllocPages(SIZE_T Size, ULONG Flags, PULONGLONG Iova, PVOID *KernelVa);

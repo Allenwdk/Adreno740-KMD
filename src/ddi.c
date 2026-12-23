@@ -377,6 +377,11 @@ static NTSTATUS TgStartDevice(const PVOID Ctx, PDXGK_START_INFO StartInfo, PDXGK
     } else {
         *NumSources = 2;
         *NumChildren = 2;
+        if (!DispMdssSmmuStage1Active()) {
+            TgContigPoolInit();
+        } else {
+            LogPrint("hw: uke contig scanout pool skipped (MDSS SMMU Stage-1 active)\n");
+        }
     }
     a->PowerCount = A740_NUM_NODES + *NumChildren;
     a->Started = TRUE;
