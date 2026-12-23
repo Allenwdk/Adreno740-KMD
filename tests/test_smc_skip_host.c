@@ -52,6 +52,36 @@ static void TestApertureResults(void)
 #endif
 }
 
+static void TestWaitqPolicy(void)
+{
+    uint64_t sleepArgs[8] = {2, 1, 0x456, 0, 9, 9, 9, 9};
+    assert(A740PasPending(sleepArgs[0]));
+    assert(!A740PasWakeAck(sleepArgs, 0));
+    assert(A740PasWakeMatches(1, 0, 1, A740_SCM_WAITQ_WAKE_ONE));
+    assert(A740PasWakeMatches(1, 0, 1, A740_SCM_WAITQ_WAKE_ALL));
+    assert(!A740PasWakeMatches(1, 0, 2, A740_SCM_WAITQ_WAKE_ONE));
+    assert(!A740PasWakeMatches(1, 1, 1, A740_SCM_WAITQ_WAKE_ONE));
+    assert(!A740PasWakeMatches(1, 0, 1, 0));
+    assert(!A740PasWakeMatches(1, 0, 1, 3));
+
+    assert(!A740PasWakePollFatal(1, 0, 0));
+    assert(!A740PasWakePollFatal(1, 0, 1));
+    assert(!A740PasWakePollFatal(1, (uint64_t)(int64_t)-1, 0));
+    assert(!A740PasWakePollFatal(1, UINT32_MAX, 0));
+    assert(!A740PasWakePollFatal(1, (uint64_t)(int64_t)-12, 0));
+    assert(A740PasWakePollFatal(1, 0, 2));
+    assert(A740PasWakePollFatal(1, (uint64_t)(int64_t)-4, 0));
+
+    assert(!A740PasSleepResume(sleepArgs, A740_SCM_MAX_CONTINUATIONS));
+    assert(A740PasSleepResume(sleepArgs, 0));
+    assert(sleepArgs[0] == A740_SCM_WAITQ_RESUME);
+    assert(sleepArgs[1] == 1 && sleepArgs[2] == 0x456);
+    for (unsigned i = 3; i < 8; ++i) assert(!sleepArgs[i]);
+
+    sleepArgs[0] = 3;
+    assert(!A740PasSleepResume(sleepArgs, 0));
+}
+
 int main(void)
 {
     uint64_t args[8] = {2, 1, 0x731, 1, 1, 1, 1, 1};
@@ -62,8 +92,9 @@ int main(void)
     assert(A740PasWakeAck(args, 0) && args[0] == 0x42002401u);
     assert(args[1] == 1 && args[2] == 0x731);
     for (unsigned i = 3; i < 8; ++i) assert(!args[i]);
+    TestWaitqPolicy();
     TestExplicitSkips();
     TestApertureResults();
-    puts("PASS: target-specific SCM skips and CP aperture status handling");
+    puts("PASS: target-specific SCM skips, WAITQ sleep/wake policy, and CP aperture status handling");
     return 0;
 }

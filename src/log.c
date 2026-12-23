@@ -13,6 +13,7 @@
 
 static HANDLE         g_File = NULL;
 static ULONGLONG      g_LogBytes = 0;
+static ULONGLONG      g_NextRotateRetryTime = 0;
 static KSPIN_LOCK     g_RingLock;
 enum { LogOff, LogBuffering, LogWritable };
 static volatile LONG  g_LogState = LogOff;
@@ -55,12 +56,41 @@ static ULONG LogRingDrainChunk(PUCHAR Dst, ULONG Cap)
     return take;
 }
 
+static BOOLEAN LogOpenFileDeferred(VOID);
+
+static BOOLEAN LogRotateAndReopen(VOID)
+{
+    ULONGLONG now = KeQueryInterruptTime();
+
+    if (g_NextRotateRetryTime != 0ULL && now < g_NextRotateRetryTime) {
+        return FALSE;
+    }
+    if (g_File != NULL) {
+        IO_STATUS_BLOCK iosb;
+        (void)ZwFlushBuffersFile(g_File, &iosb);
+        ZwClose(g_File);
+        g_File = NULL;
+    }
+    if (LogOpenFileDeferred() && g_LogBytes < A740_LOG_MAX_BYTES) {
+        g_NextRotateRetryTime = 0ULL;
+        return TRUE;
+    }
+    g_NextRotateRetryTime = now + 600000000ULL; /* 60 s cooldown on rename/open failure */
+    return FALSE;
+}
+
 static BOOLEAN LogWriteFileBytes(const UCHAR *Buf, ULONG Len)
 {
     IO_STATUS_BLOCK iosb;
     LARGE_INTEGER off;
 
-    if (g_File == NULL || Len == 0u || g_LogBytes >= A740_LOG_MAX_BYTES) {
+    if (Len == 0u) {
+        return FALSE;
+    }
+    if (g_File == NULL || g_LogBytes >= A740_LOG_MAX_BYTES || g_LogBytes + Len > A740_LOG_MAX_BYTES) {
+        (void)LogRotateAndReopen();
+    }
+    if (g_File == NULL || g_LogBytes >= A740_LOG_MAX_BYTES) {
         return FALSE;
     }
     if (g_LogBytes + Len > A740_LOG_MAX_BYTES) {
@@ -164,6 +194,8 @@ static BOOLEAN LogOpenFileDeferred(VOID)
             ZwClose(g_File);
             g_File = NULL;
         }
+    } else {
+        g_LogBytes = 0;
     }
 
     return g_File != NULL;
@@ -221,8 +253,10 @@ static VOID LogWriterThread(PVOID Ctx)
         }
         LONGLONG remaining = A740LogFlushRemaining(deadline, (LONGLONG)KeQueryInterruptTime());
         if (explicitFlush || remaining == 0 || (stopping && deadline != 0)) {
-            IO_STATUS_BLOCK iosb;
-            (void)ZwFlushBuffersFile(g_File, &iosb);
+            if (g_File != NULL) {
+                IO_STATUS_BLOCK iosb;
+                (void)ZwFlushBuffersFile(g_File, &iosb);
+            }
             deadline = 0;
             remaining = -1;
         }
@@ -255,6 +289,7 @@ VOID LogOpen(VOID)
     KeInitializeEvent(&g_LogFlushEvent, SynchronizationEvent, FALSE);
     KeInitializeEvent(&g_LogStopEvent, NotificationEvent, FALSE);
     g_LogBytes = 0;
+    g_NextRotateRetryTime = 0ULL;
     g_RingHead = 0;
     g_RingTail = 0;
     g_LogDropped = 0;

@@ -173,17 +173,25 @@ static inline int A740RingFull(A740_RING_WAIT *w, uint64_t now100ns,
 #define A740_DCVS_DOWNSCALE_HOLD_TICKS      12u
 #define A740_DCVS_ACTIVE_FLOOR_MS           200u
 #ifdef ADRENO_TARGET_UKE
-#define A740_DCVS_ACTIVE_FLOOR_OPP          2u /* 500 MHz */
+#define A740_DCVS_ACTIVE_FLOOR_OPP          0u /* 255 MHz: expose full 9-OPP table */
 #else
 #define A740_DCVS_ACTIVE_FLOOR_OPP          4u /* 475 MHz */
 #endif
+#ifdef ADRENO_TARGET_UKE
+/* Match SM7675 uke.dtb gpuss-0..3 tj_cfg (95C passive, 5C hyst; reset-mon 115C).
+ * Keep a 105C hot safety fallback since Windows has no skin/battery thermal-engine. */
+#define A740_GPU_TRIP0_MC                   95000
+#define A740_GPU_TRIP1_MC                   105000
+#define A740_GPU_TRIP_HYST_MC               5000
+#else
 #define A740_GPU_TRIP0_MC                   85000
 #define A740_GPU_TRIP1_MC                   90000
 #define A740_GPU_TRIP_HYST_MC               2000
+#endif
 #define A740_GPU_TREND_DEADBAND_MC          1000
 #ifdef ADRENO_TARGET_UKE
-#define A740_GPU_TRIP0_MAX_COOL             6u   /* Hold >= 500 MHz (OPP2) floor below 90C hot trip (9 OPPs: 0..8) */
-#define A740_GPU_MAX_COOL_STATE             8u   /* Full 255 MHz (OPP0) safety floor at >= 90C hot trip */
+#define A740_GPU_TRIP0_MAX_COOL             6u   /* Hold >= 500 MHz (OPP2) floor below 105C hot trip (9 OPPs: 0..8) */
+#define A740_GPU_MAX_COOL_STATE             8u   /* Full 255 MHz (OPP0) safety floor at >= 105C hot trip */
 #else
 #define A740_GPU_TRIP0_MAX_COOL             4u   /* Hold >= 401 MHz floor below 90C hot trip */
 #define A740_GPU_MAX_COOL_STATE             7u   /* Full 220 MHz safety floor at >= 90C hot trip */
@@ -192,11 +200,20 @@ static inline int A740RingFull(A740_RING_WAIT *w, uint64_t now100ns,
 #define A740_DFSO_UPTHRESHOLD               28ULL
 #define A740_DFSO_DOWNDIFFERENTIAL          10ULL
 #ifdef ADRENO_TARGET_UKE
-#define A740_DCVS_WAKE_BOOST_OPP_IDX        A740_DCVS_ACTIVE_FLOOR_OPP /* OPP2 = 500 MHz */
+#define A740_DCVS_WAKE_BOOST_OPP_IDX        1u   /* OPP1 = 353 MHz light first-frame cushion */
+#define A740_DCVS_WAKE_BOOST_MS             50u  /* 50 ms short wake cushion */
 #else
 #define A740_DCVS_WAKE_BOOST_OPP_IDX        4u   /* OPP4 = 475 MHz floor */
-#endif
 #define A740_DCVS_WAKE_BOOST_MS             120u /* 120 ms interactive gesture boost */
+#endif
+
+/* Adreno-TZ style proportional GPU governor tuning (UKE Adreno 732) */
+#define A740_TZ_GOV_LOW_PCT                 45u  /* Downscale deadband floor (keeps >=45% heavy games at max) */
+#define A740_TZ_GOV_TARGET_PCT              55u  /* Proportional target utilization */
+#define A740_TZ_GOV_HIGH_PCT                65u  /* Upscale deadband ceiling (1-tick immediate jump) */
+#define A740_TZ_GOV_PANIC_PCT               80u  /* Heavy load fast-path straight to max allowed OPP */
+#define A740_TZ_GOV_DOWN_HOLD_TICKS         4u   /* 4 * 20 ms = 80 ms sustained low load before stepping down */
+#define A740_TZ_GOV_MAX_DOWN_STEP           2u   /* Cap single downscale step to avoid sudden cliff drops */
 
 /* Exact Linux mainline drivers/gpu/drm/msm hangcheck & cross-ring sync constants */
 #define A740_HANGCHECK_DEFAULT_PERIOD_MS    500u  /* DRM_MSM_HANGCHECK_DEFAULT_PERIOD */
@@ -489,3 +506,23 @@ int  A740GpuThermalStep(A740_GPU_THERMAL_STATE *st, int32_t peak_mc,
 uint32_t A740DcvsApplyDownscaleHold(uint32_t current, uint32_t requested,
                                     uint32_t ceiling, uint64_t since_submit_ms,
                                     uint32_t *down_streak);
+
+/* Adreno-TZ style proportional GPU governor (pure C, host-testable).
+ * Uses XO busy% directly against [A740_TZ_GOV_LOW_PCT, A740_TZ_GOV_HIGH_PCT]
+ * deadband with 1-tick upscale, panic jump at >=80%, and 4-tick held downscale
+ * capped to A740_TZ_GOV_MAX_DOWN_STEP steps per transition. */
+typedef struct _A740_GPU_GOV_STATE {
+    uint32_t ema_busy_pct;
+    uint32_t down_streak;
+    uint8_t  init;
+    uint8_t  reserved[3];
+} A740_GPU_GOV_STATE;
+
+void     A740GpuGovReset(A740_GPU_GOV_STATE *st);
+uint32_t A740GpuGovStep(A740_GPU_GOV_STATE *st,
+                        const uint64_t *opp_hz,
+                        uint32_t opp_count,
+                        uint32_t cur_opp,
+                        uint32_t max_allowed_opp,
+                        uint32_t busy_pct,
+                        uint32_t boost_min_opp);

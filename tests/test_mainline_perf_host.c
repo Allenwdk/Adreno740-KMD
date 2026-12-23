@@ -39,12 +39,14 @@ static void test_dcvs_wake_boost_policy(void) {
     assert(A740_DFSO_UPTHRESHOLD == 28ULL);
     assert(A740_DFSO_DOWNDIFFERENTIAL == 10ULL);
 #ifdef ADRENO_TARGET_UKE
-    assert(A740_DCVS_WAKE_BOOST_OPP_IDX == 2u);
+    assert(A740_DCVS_ACTIVE_FLOOR_OPP == 0u);
+    assert(A740_DCVS_WAKE_BOOST_OPP_IDX == 1u);
+    assert(A740_DCVS_WAKE_BOOST_MS == 50u);
 #else
     assert(A740_DCVS_WAKE_BOOST_OPP_IDX == 4u);
-#endif
     assert(A740_DCVS_WAKE_BOOST_OPP_IDX == A740_DCVS_ACTIVE_FLOOR_OPP);
     assert(A740_DCVS_WAKE_BOOST_MS == 120u);
+#endif
     assert(A740_ASID_TABLE_SIZE == 1280u);
 
     /* Deep idle (gpu_inactive=1) always boosts regardless of OPP or gap */
@@ -53,19 +55,31 @@ static void test_dcvs_wake_boost_policy(void) {
     assert(A740DcvsShouldWakeBoost(1, 5u, 0ULL, A740_DEVFREQ_POLL_MS) == 1);
     assert(A740DcvsShouldWakeBoost(1, 9u, 0ULL, A740_DEVFREQ_POLL_MS) == 1);
 
+#ifdef ADRENO_TARGET_UKE
+    /* UKE cushions only deep-idle (gpu_inactive=1) wakes to avoid 255 <-> 353 MHz ping-pong. */
+    assert(A740DcvsShouldWakeBoost(0, 0u, 20ULL, A740_DEVFREQ_POLL_MS) == 0);
+    assert(A740DcvsShouldWakeBoost(0, 0u, 50ULL, A740_DEVFREQ_POLL_MS) == 0);
+    assert(A740DcvsShouldWakeBoost(0, 1u, 120ULL, A740_DEVFREQ_POLL_MS) == 0);
+    assert(A740DcvsShouldWakeBoost(0, A740_DCVS_WAKE_BOOST_OPP_IDX - 1u, 25ULL, A740_DEVFREQ_POLL_MS) == 0);
+#else
     /* Active GPU at low OPP (< A740_DCVS_WAKE_BOOST_OPP_IDX) after idle gap >= poll_ms (20 ms):
      * e.g., desktop blinking cursor prevented 600ms deep-idle, then user drags Mica window -> BOOST! */
     assert(A740DcvsShouldWakeBoost(0, 0u, 20ULL, A740_DEVFREQ_POLL_MS) == 1);
     assert(A740DcvsShouldWakeBoost(0, 0u, 50ULL, A740_DEVFREQ_POLL_MS) == 1);
+#if A740_DCVS_WAKE_BOOST_OPP_IDX > 1u
     assert(A740DcvsShouldWakeBoost(0, 1u, 120ULL, A740_DEVFREQ_POLL_MS) == 1);
+#else
+    assert(A740DcvsShouldWakeBoost(0, 1u, 120ULL, A740_DEVFREQ_POLL_MS) == 0);
+#endif
     assert(A740DcvsShouldWakeBoost(0, A740_DCVS_WAKE_BOOST_OPP_IDX - 1u, 25ULL, A740_DEVFREQ_POLL_MS) == 1);
+#endif
 
     /* Continuous 120 Hz frames (8 ms gap < 20 ms poll_ms) at low OPP -> NO spurious wake-boost */
     assert(A740DcvsShouldWakeBoost(0, 0u, 8ULL, A740_DEVFREQ_POLL_MS) == 0);
     assert(A740DcvsShouldWakeBoost(0, A740_DCVS_WAKE_BOOST_OPP_IDX - 1u, 19ULL, A740_DEVFREQ_POLL_MS) == 0);
 
-    /* A sparse submit at the active floor must not restart the boost window. */
-    assert(A740DcvsShouldWakeBoost(0, A740_DCVS_ACTIVE_FLOOR_OPP, 50ULL, A740_DEVFREQ_POLL_MS) == 0);
+    /* A sparse submit at the wake-boost floor must not restart the boost window. */
+    assert(A740DcvsShouldWakeBoost(0, A740_DCVS_WAKE_BOOST_OPP_IDX, 50ULL, A740_DEVFREQ_POLL_MS) == 0);
     assert(A740DcvsShouldWakeBoost(0, A740_DCVS_WAKE_BOOST_OPP_IDX, 200ULL, A740_DEVFREQ_POLL_MS) == 0);
     assert(A740DcvsShouldWakeBoost(0, 9u, 200ULL, A740_DEVFREQ_POLL_MS) == 0);
 
@@ -850,11 +864,80 @@ static void test_bin_markers(void)
     puts("[PASS] test_bin_markers");
 }
 
+static void test_adreno_tz_governor(void) {
+    static const uint64_t kUkeHz[9] = {
+        255000000ULL, 353000000ULL, 500000000ULL, 633000000ULL, 684000000ULL,
+        736000000ULL, 835000000ULL, 900000000ULL, 950000000ULL
+    };
+    A740_GPU_GOV_STATE st;
+    uint32_t opp;
+
+    A740GpuGovReset(&st);
+
+    /* Heavy 3A game at 950 MHz with 50% busy stays locked in deadband [45%, 65%]. */
+    opp = 8u;
+    for (int i = 0; i < 20; i++) {
+        opp = A740GpuGovStep(&st, kUkeHz, 9u, opp, 8u, 50u, 0u);
+        assert(opp == 8u);
+    }
+
+    /* Single brief dip (30%) amid 60% game load must NOT downscale. */
+    opp = A740GpuGovStep(&st, kUkeHz, 9u, 8u, 8u, 60u, 0u);
+    assert(opp == 8u);
+    opp = A740GpuGovStep(&st, kUkeHz, 9u, 8u, 8u, 30u, 0u);
+    assert(opp == 8u);
+    opp = A740GpuGovStep(&st, kUkeHz, 9u, 8u, 8u, 60u, 0u);
+    assert(opp == 8u);
+
+    /* Medium load scales proportionally to an intermediate OPP (500 * 72 / 55 = 654 MHz -> OPP4 684 MHz). */
+    A740GpuGovReset(&st);
+    opp = A740GpuGovStep(&st, kUkeHz, 9u, 2u, 8u, 72u, 0u);
+    assert(opp == 4u);
+
+    /* Panic fast-path (>= 80%) jumps straight to maxAllowedOpp in 1 tick. */
+    A740GpuGovReset(&st);
+    opp = A740GpuGovStep(&st, kUkeHz, 9u, 0u, 8u, 85u, 0u);
+    assert(opp == 8u);
+
+    /* Sustained idle walks smoothly down all the way to OPP0 (255 MHz) within ~320 ms. */
+    A740GpuGovReset(&st);
+    opp = 8u;
+    int steps_to_min = 0;
+    for (int i = 0; i < 40 && opp > 0u; i++) {
+        opp = A740GpuGovStep(&st, kUkeHz, 9u, opp, 8u, 5u, 0u);
+        steps_to_min = i + 1;
+    }
+    assert(opp == 0u);
+    assert(steps_to_min <= 20);
+
+    /* From OPP2 (500 MHz) at constant 180 MHz work: busy=36% drops onto OPP1 (353 MHz),
+     * where busy becomes 180/353 = 51% (deadband [45%, 65%]) and stays cleanly on OPP1! */
+    A740GpuGovReset(&st);
+    opp = 2u;
+    for (int i = 0; i < 12; i++) {
+        uint32_t real_busy = (uint32_t)((180000000ULL * 100ULL) / kUkeHz[opp]);
+        opp = A740GpuGovStep(&st, kUkeHz, 9u, opp, 8u, real_busy, 0u);
+    }
+    assert(opp == 1u);
+
+    /* Thermal ceiling and wake boost clamp properly (thermal always wins). */
+    A740GpuGovReset(&st);
+    opp = A740GpuGovStep(&st, kUkeHz, 9u, 0u, 5u, 95u, 0u);
+    assert(opp == 5u);
+    opp = A740GpuGovStep(&st, kUkeHz, 9u, 0u, 0u, 95u, 1u);
+    assert(opp == 0u);
+    opp = A740GpuGovStep(&st, kUkeHz, 9u, 0u, 8u, 5u, 1u);
+    assert(opp == 1u);
+
+    printf("[PASS] test_adreno_tz_governor\n");
+}
+
 int main(void) {
     test_bin_markers();
     test_reserved_preempt_asid();
     test_preempt_progress_and_bv_crossing();
     test_dcvs_wake_boost_policy();
+    test_adreno_tz_governor();
     test_map_hash_bucket_distribution();
     test_bo_own_and_map_hash_lifecycle();
     test_submit_phase2b_coalesce_edge_cases();
@@ -865,6 +948,6 @@ int main(void) {
     test_preempt_entry_progress_guard();
     test_mainline_hangcheck_progress_policy();
     test_mem_stats_escape_validation();
-    printf("ALL 14 mainline_perf + LLCC + GMU BW/ACD + SSPP + PREEMPT + HANGCHECK + MEM_STATS HOST SUITES PASSED!\n");
+    printf("ALL 15 mainline_perf + ADRENO_TZ + LLCC + GMU BW/ACD + SSPP + PREEMPT + HANGCHECK + MEM_STATS HOST SUITES PASSED!\n");
     return 0;
 }

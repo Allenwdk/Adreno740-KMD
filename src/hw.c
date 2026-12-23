@@ -245,6 +245,10 @@ static BOOLEAN g_Cb0Active = FALSE;
 static BOOLEAN g_Cb2Active = FALSE;
 static BOOLEAN g_OobHeld = FALSE;
 static A740_ZAP_STATE g_ZapState = A740_ZAP_OFF;
+#ifdef ADRENO_TARGET_UKE
+static BOOLEAN g_GpuInitPending = FALSE;
+static BOOLEAN g_GpuInitPendingLogged = FALSE;
+#endif
 static BOOLEAN g_CpHalted = FALSE;
 static BOOLEAN g_Cb0SafeFree = TRUE;
 static BOOLEAN g_SplitPagetables = TRUE;
@@ -738,7 +742,7 @@ static VOID A732LeavePas(A732_PAS_LOCK *lock)
 }
 #endif
 
-/* SCM call with EBUSY/interrupted retry */
+/* SCM call with EBUSY/interrupted/waitq retry */
 static BOOLEAN ScmCall64(ULONGLONG fid, ULONGLONG arginfo,
                          ULONGLONG a0, ULONGLONG a1, ULONGLONG a2, ULONGLONG a3,
                          PULONGLONG r0Out, PULONGLONG r1Out)
@@ -746,7 +750,7 @@ static BOOLEAN ScmCall64(ULONGLONG fid, ULONGLONG arginfo,
     ULONGLONG regs[8];
     ULONG busy = 0;
 #ifdef ADRENO_TARGET_UKE
-    ULONG wakeAcks = 0;
+    ULONG continuations = 0;
 #endif
 
     regs[0] = fid; regs[1] = arginfo; regs[2] = a0; regs[3] = a1;
@@ -760,9 +764,54 @@ static BOOLEAN ScmCall64(ULONGLONG fid, ULONGLONG arginfo,
             continue;
         }
 #ifdef ADRENO_TARGET_UKE
-        if (A740PasWakeAck(regs, wakeAcks)) {
-            ++wakeAcks;
-            LogPrint("hw: SCM %llx WAITQ_WAKE acknowledged\n", fid);
+        if (regs[0] == 2ULL) {
+            ULONGLONG queue = regs[1];
+            ULONGLONG call = regs[2];
+            BOOLEAN woke = FALSE;
+            ULONGLONG wq[8] = {0};
+            ULONG poll = 0;
+            if (continuations >= A740_SCM_MAX_CONTINUATIONS) {
+                LogPrint("hw: SCM %llx WAITQ_SLEEP limit reached q=%llx call=%llx\n", fid, queue, call);
+                if (r0Out) *r0Out = regs[0];
+                if (r1Out) *r1Out = regs[1];
+                return FALSE;
+            }
+            for (poll = 0; poll <= 1000u; poll++) {
+                RtlZeroMemory(wq, sizeof(wq));
+                wq[0] = A740_SCM_WAITQ_GET_CONTEXT;
+                A740SmcCall(wq);
+                if (A740PasWakeMatches(queue, wq[0], wq[1], wq[2])) {
+                    woke = TRUE;
+                    break;
+                }
+                if (A740PasWakePollFatal(queue, wq[0], wq[1])) {
+                    break;
+                }
+                if (poll < 1000u) {
+                    SleepMs(1u);
+                }
+            }
+            if (!woke || !A740PasSleepResume(regs, continuations)) {
+                LogPrint("hw: SCM %llx WAITQ_SLEEP unresolved q=%llx call=%llx polls=%u wq=(%llx,%llx,%llx)\n",
+                         fid, queue, call, poll, wq[0], wq[1], wq[2]);
+                if (r0Out) *r0Out = regs[0];
+                if (r1Out) *r1Out = regs[1];
+                return FALSE;
+            }
+            ++continuations;
+            LogPrint("hw: SCM %llx WAITQ_SLEEP resumed q=%llx call=%llx flags=%llx polls=%u\n",
+                     fid, queue, call, wq[2], poll);
+            fid = regs[0];
+            arginfo = regs[1];
+            a0 = regs[2];
+            a1 = a2 = a3 = 0;
+            continue;
+        }
+        if (A740PasWakeAck(regs, continuations)) {
+            ULONGLONG queue = regs[1];
+            ULONGLONG call = regs[2];
+            ++continuations;
+            LogPrint("hw: SCM %llx WAITQ_WAKE acknowledged q=%llx call=%llx\n", fid, queue, call);
             fid = regs[0];
             arginfo = regs[1];
             a0 = regs[2];
@@ -778,9 +827,9 @@ static BOOLEAN ScmCall64(ULONGLONG fid, ULONGLONG arginfo,
             continue;
         }
 #ifdef ADRENO_TARGET_UKE
-        if (wakeAcks && (LONGLONG)regs[0] == -12) {
-            /* ACK never completed. The secure transaction is still pending. */
-            LogPrint("hw: WAITQ_ACK busy limit reached\n");
+        if (continuations && (LONGLONG)regs[0] == -12) {
+            /* WAITQ continuation never completed. The secure transaction is still pending. */
+            LogPrint("hw: WAITQ continuation busy limit reached (fid=%llx)\n", fid);
             if (r0Out) *r0Out = regs[0];
             if (r1Out) *r1Out = regs[1];
             return FALSE;
@@ -2616,6 +2665,12 @@ static BOOLEAN BootPowerAndGmuLocked(PUCHAR fwBuf)
 #ifdef ADRENO_TARGET_UKE
     if (A740ScmShouldSkip(A740_SCM_GPU_INIT_REGS_FID, g_SmcSkipFid1, g_SmcSkipFid2)) {
         LogPrint("hw: GPU_INIT_REGS (0x42002801) explicitly skipped by service configuration\n");
+    } else if (g_GpuInitPending) {
+        if (!g_GpuInitPendingLogged) {
+            g_GpuInitPendingLogged = TRUE;
+            LogPrint("hw: GPU_INIT_REGS (0x42002801) still pending in TZ, refusing replay until reboot\n");
+        }
+        return FALSE;
     } else {
         ULONGLONG r0 = ~0ULL, r1 = 0ULL;
         A732_PAS_LOCK gpuInit;
@@ -2624,8 +2679,12 @@ static BOOLEAN BootPowerAndGmuLocked(PUCHAR fwBuf)
                                       UKE_QCOM_SCM_GPU_ALWAYS_EN_REQ | UKE_QCOM_SCM_GPU_BCL_EN_REQ,
                                       0ULL, 0ULL, 0ULL, &r0, &r1);
         A732LeavePas(&gpuInit);
-        LogPrint("hw: QCOM_SCM_SVC_GPU_INIT_REGS(3) r0=%llx r1=%llx\n", r0, r1);
-        if (!completed || r0 != 0ULL) return FALSE;
+        LogPrint("hw: QCOM_SCM_SVC_GPU_INIT_REGS(3) completed=%u r0=%llx r1=%llx\n", completed, r0, r1);
+        if (!completed || A740PasPending(r0)) {
+            g_GpuInitPending = TRUE;
+            return FALSE;
+        }
+        if (r0 != 0ULL) return FALSE;
     }
 #endif
 
@@ -4232,6 +4291,15 @@ static BOOLEAN HwStartAttemptLocked(VOID)
     ULONGLONG ecatsPa = 0ULL;
 
     if (g_HwReady) return TRUE;
+#ifdef ADRENO_TARGET_UKE
+    if (g_GpuInitPending) {
+        if (!g_GpuInitPendingLogged) {
+            g_GpuInitPendingLogged = TRUE;
+            LogPrint("hw: GPU_INIT_REGS (0x42002801) still pending in TZ, refusing replay until reboot\n");
+        }
+        return FALSE;
+    }
+#endif
     /* Never overwrite a pool retained after a failed DMA shutdown. */
     if ((!g_Cb0SafeFree || g_Gmu || g_GmuPoolVa || g_ZapState != A740_ZAP_OFF) &&
         !NT_SUCCESS(HwStopLockedEx(TRUE))) return FALSE;
@@ -6942,7 +7010,9 @@ static const ULONGLONG g_Sm8550GpuOppHz[8]  = {
 #endif
 
 static volatile LONG          g_DcvsOppIdx = (LONG)(A740_ACTIVE_OPP_COUNT - 1u); /* initial_freq = gpu->fast_rate */
+#ifndef ADRENO_TARGET_UKE
 static ULONG                  g_IdleSavedOppIdx = 0u;
+#endif
 static volatile LONG          g_GpuInactive = 0;
 static ULONGLONG              g_DcvsLastBusy = 0;
 static LONGLONG               g_DcvsLastQpc = 0;
@@ -6951,11 +7021,24 @@ static ULONGLONG              g_BoostMinHz = 0;
 static LONGLONG               g_BoostEndQpc = 0;
 static ULONG                  g_DcvsVotes = 0;
 static ULONG                  g_DcvsThermalVotes;
+#ifndef ADRENO_TARGET_UKE
 static uint32_t               g_DcvsDownStreak;
+#endif
 static volatile LONG64        g_DcvsLastAcceptedQpc;
 static ULONG                  g_IdleDrops = 0;
 static ULONG                  g_GpuCoolState = 0; /* aggregated cooling state (0..7) */
 static A740_GPU_THERMAL_STATE g_GpuThermState;
+#ifdef ADRENO_TARGET_UKE
+static A740_GPU_GOV_STATE     g_GpuGovState;
+#endif
+static __inline VOID HwDcvsResetStreakLocked(VOID)
+{
+#ifdef ADRENO_TARGET_UKE
+    g_GpuGovState.down_streak = 0u;
+#else
+    g_DcvsDownStreak = 0u;
+#endif
+}
 
 static VOID HwDcvsResetStateLocked(VOID)
 {
@@ -6967,10 +7050,12 @@ static VOID HwDcvsResetStateLocked(VOID)
 #else
     InterlockedExchange(&g_DcvsOppIdx, (LONG)(A740_ACTIVE_OPP_COUNT - 1u));
 #endif
+#ifndef ADRENO_TARGET_UKE
     g_IdleSavedOppIdx = 0u;
+#endif
     InterlockedExchange(&g_GpuInactive, 0);
     InterlockedExchange(&g_DcvsWakeBoostPending, 0);
-    g_DcvsDownStreak = 0u;
+    HwDcvsResetStreakLocked();
     g_DcvsThermalVotes = 0u;
     InterlockedExchange64(&g_DcvsLastAcceptedQpc, 0);
     g_DcvsLastBusy = HwReadGpuBusyCycles();
@@ -6980,6 +7065,9 @@ static VOID HwDcvsResetStateLocked(VOID)
     g_BoostEndQpc = 0;
     g_GpuCoolState = 0;
     A740GpuThermalReset(&g_GpuThermState);
+#ifdef ADRENO_TARGET_UKE
+    A740GpuGovReset(&g_GpuGovState);
+#endif
 }
 
 static BOOLEAN HwDcvsSendVoteLocked(ULONG GpuLvl, ULONG BwLvl, ULONGLONG FreqHz, PCSTR Label)
@@ -7080,6 +7168,14 @@ static VOID HwDcvsApplyWakeBoostLocked(VOID)
     ULONG maxAllowedOpp = (g_GpuCoolState < maxOpp) ? (maxOpp - g_GpuCoolState) : 0u;
     LONG wasInactive = InterlockedExchange(&g_GpuInactive, 0);
     ULONG curOpp = (ULONG)InterlockedCompareExchange(&g_DcvsOppIdx, 0, 0);
+#ifdef ADRENO_TARGET_UKE
+    /* Light Adreno-TZ wake cushion: hold OPP1 (353 MHz) for 50 ms on idle wake,
+     * letting the 20 ms XO-busy proportional governor scale immediately if heavy. */
+    if (wasInactive) {
+        A740GpuGovReset(&g_GpuGovState);
+    }
+    g_BoostMinHz = g_Sm8550GpuOppHz[A740_DCVS_WAKE_BOOST_OPP_IDX];
+#else
     ULONG baseIdx = wasInactive ? g_IdleSavedOppIdx : curOpp;
     if (baseIdx > maxAllowedOpp) {
         baseIdx = maxAllowedOpp;
@@ -7087,11 +7183,12 @@ static VOID HwDcvsApplyWakeBoostLocked(VOID)
     /* Mainline msm_devfreq_boost(gpu, 2) tuned for 120 Hz UI */
     g_BoostMinHz = A740DcvsWakeBoostMinHz(g_Sm8550GpuOppHz[baseIdx],
                                           g_Sm8550GpuOppHz[A740_DCVS_WAKE_BOOST_OPP_IDX]);
+#endif
     if (freq.QuadPart > 0) {
         g_BoostEndQpc = now.QuadPart + ((freq.QuadPart * (LONGLONG)A740_DCVS_WAKE_BOOST_MS) / 1000LL);
     }
     ULONG targetIdx = HwFreqToOppIdx(g_BoostMinHz, maxAllowedOpp);
-    g_DcvsDownStreak = 0u;
+    HwDcvsResetStreakLocked();
     if (wasInactive || targetIdx > curOpp) {
         if (HwDcvsSendVoteLocked(g_Sm8550GpuOppLvl[targetIdx], g_Sm8550GpuBwLvl[targetIdx],
                                  g_Sm8550GpuOppHz[targetIdx], "DCVS_WAKE")) {
@@ -7143,7 +7240,7 @@ static BOOLEAN HwDcvsTickLocked(VOID)
 
     passiveActive = HwUpdateGpuThermalLocked(&peakMc);
     if (g_Sched.active_fstate != 0u) {
-        g_DcvsDownStreak = 0u;
+        HwDcvsResetStreakLocked();
         return passiveActive;
     }
 
@@ -7162,8 +7259,10 @@ static BOOLEAN HwDcvsTickLocked(VOID)
         if (lastSubQpc > 0 && now.QuadPart > lastSubQpc) {
             ULONGLONG idleUs = ((ULONGLONG)(now.QuadPart - lastSubQpc) * 1000000ULL) / (ULONGLONG)freq.QuadPart;
             if (A740DcvsIdleDue(HwDcvsHasWork(), idleUs, A740_INACTIVE_PERIOD_MS)) {
+#ifndef ADRENO_TARGET_UKE
                 g_IdleSavedOppIdx = curOpp;
-                g_DcvsDownStreak = 0u;
+#endif
+                HwDcvsResetStreakLocked();
 #ifdef ADRENO_TARGET_UKE
                 if (HwDcvsSendVoteLocked(1u, 1u, 255000000ULL, "DCVS_IDLE")) {
 #else
@@ -7188,7 +7287,7 @@ static BOOLEAN HwDcvsTickLocked(VOID)
 
     /* Thermal policy takes precedence over the governor. */
     if (curOpp > maxAllowedOpp) {
-        g_DcvsDownStreak = 0u;
+        HwDcvsResetStreakLocked();
         if (HwDcvsSendVoteLocked(g_Sm8550GpuOppLvl[maxAllowedOpp], g_Sm8550GpuBwLvl[maxAllowedOpp],
                                  g_Sm8550GpuOppHz[maxAllowedOpp], "DCVS_THERM")) {
             InterlockedExchange(&g_DcvsOppIdx, (LONG)maxAllowedOpp);
@@ -7207,11 +7306,11 @@ static BOOLEAN HwDcvsTickLocked(VOID)
     ULONGLONG curBusy;
     if (!HwTryReadGpuBusyCycles(&curBusy)) {
         g_DcvsLastQpc = 0;
-        g_DcvsDownStreak = 0u;
+        HwDcvsResetStreakLocked();
         return passiveActive;
     }
     if (g_DcvsLastQpc == 0 || now.QuadPart <= g_DcvsLastQpc || curBusy < g_DcvsLastBusy) {
-        g_DcvsDownStreak = 0u;
+        HwDcvsResetStreakLocked();
         g_DcvsLastQpc = now.QuadPart;
         g_DcvsLastBusy = curBusy;
         return passiveActive;
@@ -7226,6 +7325,21 @@ static BOOLEAN HwDcvsTickLocked(VOID)
 
     ULONGLONG busyUs = (dBusy * 1000ULL) / 19200ULL; /* 19.2 MHz XO clock -> us */
     if (busyUs > elapsedUs) busyUs = elapsedUs;
+    ULONGLONG busyPct = (busyUs * 100ULL) / elapsedUs;
+    ULONG targetIdx;
+
+#ifdef ADRENO_TARGET_UKE
+    ULONG boostMinOpp = 0u;
+    if (g_BoostMinHz > 0ULL) {
+        if (now.QuadPart >= g_BoostEndQpc) {
+            g_BoostMinHz = 0ULL;
+        } else {
+            boostMinOpp = HwFreqToOppIdx(g_BoostMinHz, maxAllowedOpp);
+        }
+    }
+    targetIdx = A740GpuGovStep(&g_GpuGovState, g_Sm8550GpuOppHz, A740_ACTIVE_OPP_COUNT,
+                               curOpp, maxAllowedOpp, (uint32_t)busyPct, boostMinOpp);
+#else
     ULONGLONG curHz = g_Sm8550GpuOppHz[curOpp];
     ULONGLONG desiredHz;
 
@@ -7251,21 +7365,28 @@ static BOOLEAN HwDcvsTickLocked(VOID)
     ULONGLONG sinceSubmitMs = submitted == 0 ? A740_DCVS_ACTIVE_FLOOR_MS :
         now.QuadPart <= submitted ? 0ULL :
         ((ULONGLONG)(now.QuadPart - submitted) * 1000ULL) / (ULONGLONG)freq.QuadPart;
-    ULONG targetIdx = A740DcvsApplyDownscaleHold(curOpp, HwFreqToOppIdx(desiredHz, maxAllowedOpp),
-                                                maxAllowedOpp, sinceSubmitMs, &g_DcvsDownStreak);
+    targetIdx = A740DcvsApplyDownscaleHold(curOpp, HwFreqToOppIdx(desiredHz, maxAllowedOpp),
+                                           maxAllowedOpp, sinceSubmitMs, &g_DcvsDownStreak);
+#endif
     if (targetIdx != curOpp) {
         if (HwDcvsSendVoteLocked(g_Sm8550GpuOppLvl[targetIdx], g_Sm8550GpuBwLvl[targetIdx],
                                  g_Sm8550GpuOppHz[targetIdx], "DCVS_GOV")) {
             InterlockedExchange(&g_DcvsOppIdx, (LONG)targetIdx);
             g_DcvsVotes++;
             if (g_DcvsVotes <= 16u || (g_DcvsVotes % 64u) == 0u) {
-                ULONGLONG busyPct = (busyUs * 100ULL) / elapsedUs;
                 ULONG pllL = (g_Gpucc != NULL) ? R32(g_Gpucc, GPUCC_PLL0_BASE + PLL_OFF_L_VAL) : 0u;
                 ULONG pllA = (g_Gpucc != NULL) ? R32(g_Gpucc, GPUCC_PLL0_BASE + PLL_OFF_ALPHA_VAL) : 0u;
+#ifdef ADRENO_TARGET_UKE
+                LogPrint("hw: adreno-tz busy=%llu%% ema=%u%% Tgpu=%dC cool=%u -> opp=%u (%lluMHz bw=%u PLL0=%lluHz L=0x%x alpha=0x%x) votes=%u\n",
+                         busyPct, g_GpuGovState.ema_busy_pct, (int)(peakMc / 1000), g_GpuCoolState, targetIdx,
+                         g_Sm8550GpuOppHz[targetIdx] / 1000000ULL, g_Sm8550GpuBwLvl[targetIdx],
+                         HwPll0RateHz(pllL, pllA), pllL, pllA, g_DcvsVotes);
+#else
                 LogPrint("hw: devfreq simple_ondemand busy=%llu%% Tgpu=%dC cool=%u -> opp=%u (%lluMHz bw=%u PLL0=%lluHz L=0x%x alpha=0x%x) votes=%u\n",
                          busyPct, (int)(peakMc / 1000), g_GpuCoolState, targetIdx,
                          g_Sm8550GpuOppHz[targetIdx] / 1000000ULL, g_Sm8550GpuBwLvl[targetIdx],
                          HwPll0RateHz(pllL, pllA), pllL, pllA, g_DcvsVotes);
+#endif
             }
         }
     }
@@ -7289,7 +7410,7 @@ static VOID HwDcvsThread(PVOID Ctx)
                         InterlockedCompareExchange(&g_AdapterD3, 0, 0) == 0;
         BOOLEAN sampled = ready && (resetSample || now >= nextSample || g_DcvsWakeBoostPending != 0);
         if (sampled) {
-            if (resetSample) g_DcvsDownStreak = 0u;
+            if (resetSample) HwDcvsResetStreakLocked();
             if (resetSample && ready && !g_HwWedged &&
                 g_Sched.active_fstate == 0u) {
                 g_DcvsLastQpc = KeQueryPerformanceCounter(NULL).QuadPart;

@@ -331,7 +331,7 @@ void A740IfpcFStateToOpp(uint32_t fstate, uint32_t *out_gpu_lvl, uint32_t *out_b
     uint64_t hz = 950000000ULL;
 
     if (fstate == 1u) {
-        gl = 3u; bl = 3u; hz = 500000000ULL;
+        gl = 2u; bl = 2u; hz = 353000000ULL;
     } else if (fstate >= 2u) {
         gl = 1u; bl = 1u; hz = 255000000ULL;
     }
@@ -858,10 +858,18 @@ int A740DcvsShouldWakeBoost(int gpu_inactive, uint32_t cur_opp_idx,
     if (gpu_inactive != 0) {
         return 1;
     }
+#ifdef ADRENO_TARGET_UKE
+    /* Only cushion true DCVS_IDLE wakes; avoid 255 <-> 353 MHz ping-pong on sparse UI ticks. */
+    (void)cur_opp_idx;
+    (void)idle_gap_ms;
+    (void)poll_ms;
+    return 0;
+#else
     if (cur_opp_idx < A740_DCVS_WAKE_BOOST_OPP_IDX && poll_ms > 0u && idle_gap_ms >= (uint64_t)poll_ms) {
         return 1;
     }
     return 0;
+#endif
 }
 
 uint64_t A740DcvsWakeBoostMinHz(uint64_t base_opp_hz, uint64_t min_floor_hz)
@@ -1069,9 +1077,13 @@ uint32_t A740DcvsApplyDownscaleHold(uint32_t current, uint32_t requested,
                                     uint32_t ceiling, uint64_t since_submit_ms,
                                     uint32_t *down_streak)
 {
+#if A740_DCVS_ACTIVE_FLOOR_OPP > 0u
     if (since_submit_ms < A740_DCVS_ACTIVE_FLOOR_MS && requested < A740_DCVS_ACTIVE_FLOOR_OPP) {
         requested = A740_DCVS_ACTIVE_FLOOR_OPP;
     }
+#else
+    (void)since_submit_ms;
+#endif
     if (requested > ceiling) requested = ceiling;
     if (requested >= current || current > ceiling || down_streak == 0) {
         if (down_streak != 0) *down_streak = 0u;
@@ -1080,6 +1092,104 @@ uint32_t A740DcvsApplyDownscaleHold(uint32_t current, uint32_t requested,
     if (++*down_streak < A740_DCVS_DOWNSCALE_HOLD_TICKS) return current;
     *down_streak = 0u;
     return requested < current - 1u ? current - 1u : requested;
+}
+
+static uint32_t A740GovFreqToOpp(const uint64_t *opp_hz, uint32_t max_allowed_opp, uint64_t desired_hz)
+{
+    uint32_t idx = 0u;
+    for (uint32_t i = 0u; i <= max_allowed_opp; i++) {
+        idx = i;
+        if (opp_hz[i] >= desired_hz) {
+            break;
+        }
+    }
+    return idx;
+}
+
+void A740GpuGovReset(A740_GPU_GOV_STATE *st)
+{
+    if (!st) return;
+    st->ema_busy_pct = 0u;
+    st->down_streak = 0u;
+    st->init = 0u;
+    st->reserved[0] = 0u;
+    st->reserved[1] = 0u;
+    st->reserved[2] = 0u;
+}
+
+uint32_t A740GpuGovStep(A740_GPU_GOV_STATE *st,
+                        const uint64_t *opp_hz,
+                        uint32_t opp_count,
+                        uint32_t cur_opp,
+                        uint32_t max_allowed_opp,
+                        uint32_t busy_pct,
+                        uint32_t boost_min_opp)
+{
+    if (!st || !opp_hz || opp_count == 0u) {
+        return 0u;
+    }
+    uint32_t max_idx = opp_count - 1u;
+    if (max_allowed_opp > max_idx) {
+        max_allowed_opp = max_idx;
+    }
+    if (cur_opp > max_allowed_opp) {
+        cur_opp = max_allowed_opp;
+        st->down_streak = 0u;
+    }
+    if (busy_pct > 100u) {
+        busy_pct = 100u;
+    }
+    if (!st->init) {
+        st->ema_busy_pct = busy_pct;
+        st->init = 1u;
+    } else {
+        st->ema_busy_pct = (st->ema_busy_pct * 3u + busy_pct + 2u) / 4u;
+    }
+
+    uint32_t target = cur_opp;
+    uint64_t cur_hz = opp_hz[cur_opp];
+
+    if (busy_pct >= A740_TZ_GOV_PANIC_PCT) {
+        st->down_streak = 0u;
+        target = max_allowed_opp;
+    } else if (busy_pct > A740_TZ_GOV_HIGH_PCT) {
+        uint64_t desired_hz = (cur_hz * (uint64_t)busy_pct) / (uint64_t)A740_TZ_GOV_TARGET_PCT;
+        target = A740GovFreqToOpp(opp_hz, max_allowed_opp, desired_hz);
+        if (target <= cur_opp && cur_opp < max_allowed_opp) {
+            target = cur_opp + 1u;
+        }
+        st->down_streak = 0u;
+    } else if (busy_pct >= A740_TZ_GOV_LOW_PCT) {
+        /* Inside [45%, 65%] deadband: hold current OPP cleanly. */
+        st->down_streak = 0u;
+        target = cur_opp;
+    } else {
+        uint32_t eff_busy = (st->ema_busy_pct > busy_pct) ? st->ema_busy_pct : busy_pct;
+        if (eff_busy >= A740_TZ_GOV_LOW_PCT || cur_opp == 0u) {
+            st->down_streak = 0u;
+            target = cur_opp;
+        } else if (++st->down_streak >= A740_TZ_GOV_DOWN_HOLD_TICKS) {
+            uint64_t desired_hz = (cur_hz * (uint64_t)eff_busy) / (uint64_t)A740_TZ_GOV_TARGET_PCT;
+            uint32_t raw_target = A740GovFreqToOpp(opp_hz, max_allowed_opp, desired_hz);
+            uint32_t min_step = (cur_opp > A740_TZ_GOV_MAX_DOWN_STEP)
+                ? (cur_opp - A740_TZ_GOV_MAX_DOWN_STEP) : 0u;
+            st->down_streak = 0u;
+            if (raw_target >= cur_opp) {
+                target = cur_opp - 1u;
+            } else {
+                target = (raw_target < min_step) ? min_step : raw_target;
+            }
+        }
+    }
+
+    if (boost_min_opp > max_allowed_opp) {
+        boost_min_opp = max_allowed_opp;
+    }
+    if (target < boost_min_opp) {
+        target = boost_min_opp;
+        st->down_streak = 0u;
+    }
+    return target;
 }
 
 uint32_t A740DcvsComputeWaitMs(int hw_ready, int hw_wedged, uint32_t active_fstate,

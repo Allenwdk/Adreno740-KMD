@@ -23,9 +23,12 @@ static void test_dcvs_idle_and_wake(void)
     A740_GPU_THERMAL_STATE thermal;
     uint32_t cooling;
     A740GpuThermalReset(&thermal);
-    int hot = A740GpuThermalStep(&thermal, 91000, 1000, &cooling);
+    int hot = A740GpuThermalStep(&thermal, A740_GPU_TRIP1_MC + 1000, 1000, &cooling);
     assert(cooling > 0 && A740DcvsNeedsSample(1, 1, 1, 0, 0, hot));
-    hot = A740GpuThermalStep(&thermal, 80000, 1250, &cooling);
+    /* Inside hysteresis band (trip0 - hyst + 1C): trip0 stays active so no sawtooth. */
+    hot = A740GpuThermalStep(&thermal, A740_GPU_TRIP0_MC - A740_GPU_TRIP_HYST_MC + 1000, 1150, &cooling);
+    assert(hot && thermal.trip0_active);
+    hot = A740GpuThermalStep(&thermal, A740_GPU_TRIP0_MC - A740_GPU_TRIP_HYST_MC - 1000, 1250, &cooling);
     assert(cooling == 0 && !A740DcvsNeedsSample(1, 1, 1, 0, 0, hot));
 }
 
@@ -39,22 +42,30 @@ static void test_dcvs_downscale_and_hot_trip(void)
     assert(A740DcvsShouldWakeBoost(0, A740_DCVS_ACTIVE_FLOOR_OPP, 50ULL, A740_DEVFREQ_POLL_MS) == 0);
     assert(A740DcvsApplyDownscaleHold(7u, 8u, 3u, 50u, &streak) == 3u);
     assert(streak == 0u);
+#if A740_DCVS_ACTIVE_FLOOR_OPP > 0u
     assert(A740DcvsApplyDownscaleHold(0u, 0u, 1u, 199u, &streak) == 1u);
     assert(A740DcvsApplyDownscaleHold(0u, 0u, 1u, 200u, &streak) == 0u);
+#else
+    assert(A740DcvsApplyDownscaleHold(0u, 0u, 1u, 199u, &streak) == 0u);
+#endif
 
     A740_GPU_THERMAL_STATE thermal;
     uint32_t cooling;
     A740GpuThermalReset(&thermal);
-    assert(A740GpuThermalStep(&thermal, 85000, 1000, &cooling));
+    /* Below trip0 stays unthrottled (e.g. 90C on UKE 95C trip0). */
+    assert(!A740GpuThermalStep(&thermal, A740_GPU_TRIP0_MC - 1000, 900, &cooling));
+    assert(cooling == 0u);
+    A740GpuThermalReset(&thermal);
+    assert(A740GpuThermalStep(&thermal, A740_GPU_TRIP0_MC, 1000, &cooling));
     assert(cooling == 1u);
     uint32_t nextStep = 1000u + A740_THERMAL_PASSIVE_POLL_MS;
-    assert(A740GpuThermalStep(&thermal, 87000, nextStep - 1u, &cooling));
+    assert(A740GpuThermalStep(&thermal, A740_GPU_TRIP0_MC + 1500, nextStep - 1u, &cooling));
     assert(cooling == 1u);
-    assert(A740GpuThermalStep(&thermal, 87000, nextStep, &cooling));
+    assert(A740GpuThermalStep(&thermal, A740_GPU_TRIP0_MC + 1500, nextStep, &cooling));
     assert(cooling == 2u);
-    assert(A740GpuThermalStep(&thermal, 90000, nextStep + 1u, &cooling));
+    assert(A740GpuThermalStep(&thermal, A740_GPU_TRIP1_MC, nextStep + 1u, &cooling));
     assert(cooling == 3u);
-    assert(A740GpuThermalStep(&thermal, 90000, nextStep + 1u + A740_THERMAL_HOT_POLL_MS, &cooling));
+    assert(A740GpuThermalStep(&thermal, A740_GPU_TRIP1_MC, nextStep + 1u + A740_THERMAL_HOT_POLL_MS, &cooling));
     assert(cooling == 4u);
 }
 
