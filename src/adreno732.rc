@@ -13,11 +13,11 @@ BEGIN
         BEGIN
             VALUE "CompanyName",      "SharkyWoA\0"
             VALUE "FileDescription",  "Adreno 732 WDDM 2.7 Kernel-Mode Display & 3D Driver\0"
-            VALUE "FileVersion",      "2.19.9.3\0"
+            VALUE "FileVersion",      "2.19.9.10\0"
             VALUE "InternalName",     "Adreno732.sys\0"
             VALUE "OriginalFilename", "Adreno732.sys\0"
             VALUE "ProductName",      "Adreno 732 WDDM Driver\0"
-            VALUE "ProductVersion",   "2.19.9.3\0"
+            VALUE "ProductVersion",   "2.19.9.10\0"
         END
     END
     BLOCK "VarFileInfo"
