@@ -37,7 +37,7 @@
 
 struct topazgpu_dpu_ubwc_info {
     unsigned int ready;            /* 1 if MDSS UBWC 4.0 verified + Stage-1 SMMU active + no lockout */
-    unsigned int scanout_eligible; /* 1 if Target 0 mode is UBWC-eligible (IDENTITY, !LUT, !Clone) */
+    unsigned int scanout_eligible; /* 1 if an active target mode is UBWC-eligible (!LUT, !Clone, identity or pre-rotated) */
     unsigned int ubwc_dec_version; /* MDSS+0x0058 readback */
     unsigned int ubwc_static;      /* MDSS+0x0144 readback */
     unsigned int ubwc_ctrl2;       /* MDSS+0x0150 readback */
@@ -48,7 +48,7 @@ struct topazgpu_dpu_ubwc_info {
     unsigned int ubwc_errors;      /* Observed SSPP_UBWC_ERROR_STATUS count */
     unsigned int ubwc_locked_out;  /* 1 if UBWC locked out after fault threshold */
     unsigned int last_error_status;/* Last non-zero SSPP_UBWC_ERROR_STATUS */
-    unsigned int reserved[4];
+    unsigned int reserved[4];      /* reserved[0]: bit 8 = per-VidPnSourceId eligibility valid, bits [1:0] = source 0/1 */
 };
 
 #define TOPAZGPU_PANEL_SCALING_GET          0u
