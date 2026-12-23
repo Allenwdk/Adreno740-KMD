@@ -561,6 +561,15 @@ static volatile LONG            g_DpActiveScanOwnerAsid = 0;
 static volatile LONG            g_DpPendingScanOwnerAsid = 0;
 static ULONG                    g_DpScanCount = 0;
 static volatile LONG            g_DpDirectFlipBusy = 0;
+static volatile LONG            g_DpIfSkipNotReady = 0;
+static volatile LONG            g_DpIfSkipIova = 0;
+static volatile LONG            g_DpIfSkipFence = 0;
+static volatile LONG            g_DpIfSkipSize = 0;
+static volatile LONG            g_DpIfSkipUbwc = 0;
+static volatile LONG            g_DpIfSkipGate = 0;
+static volatile LONG            g_DpIfSkipBusy = 0;
+static volatile LONG            g_DpIfSkipClone = 0;
+static volatile LONG            g_DpIfSkipCtlFlush = 0;
 static A740_DP_TIMING           g_DpCommitTiming;
 static PMDL                     g_DpStagingMdl = NULL;
 static PVOID                    g_DpStagingVa = NULL;
@@ -6814,6 +6823,7 @@ static BOOLEAN DispDpEnsureCloneBack(UINT W, UINT H)
         }
     }
     if (mdl == NULL || va == NULL || pa == 0ULL) {
+        LogPrint("disp: DP clone back-buffer alloc %ux%u (%llu B) failed\n", W, H, (ULONGLONG)bytes);
         return FALSE;
     }
     RtlZeroMemory(va, bytes);
@@ -6964,6 +6974,8 @@ static BOOLEAN DispDpPipelineDisable(VOID)
         g_DpLastDirectPa = 0ULL;
         InterlockedExchangePointer((PVOID volatile *)&g_DpActiveScanBo, NULL);
         InterlockedExchangePointer((PVOID volatile *)&g_DpPendingScanBo, NULL);
+        InterlockedExchange(&g_DpActiveScanOwnerAsid, 0);
+        InterlockedExchange(&g_DpPendingScanOwnerAsid, 0);
         InterlockedExchange(&g_DpDirectFlipBusy, 0);
 #ifdef ADRENO_TARGET_UKE
         DispWaveRefresh();
@@ -7081,16 +7093,39 @@ static BOOLEAN DispDpPipelineEnable(const A740_DP_TIMING *Timing)
         return FALSE;
     }
 
+    g_DpCurUbwc = FALSE;
+    g_DpCurSrcFmt = DPU9_FMT_XRGB8888;
     g_DpCurUnpack = DPU9_UNPACK_BGRX;
+    g_DpCurPixPitch = g_DpStagingPitch;
+    g_DpCurFlagPitch = 0u;
     g_DpZeroCopyCount = 0u;
     g_DpLastScaledSrcW = 0u;
     g_DpLastScaledSrcH = 0u;
     g_DpScanCount = 0u;
+    InterlockedExchange(&g_DpIfSkipNotReady, 0);
+    InterlockedExchange(&g_DpIfSkipIova, 0);
+    InterlockedExchange(&g_DpIfSkipFence, 0);
+    InterlockedExchange(&g_DpIfSkipSize, 0);
+    InterlockedExchange(&g_DpIfSkipUbwc, 0);
+    InterlockedExchange(&g_DpIfSkipGate, 0);
+    InterlockedExchange(&g_DpIfSkipBusy, 0);
+    InterlockedExchange(&g_DpIfSkipClone, 0);
+    InterlockedExchange(&g_DpIfSkipCtlFlush, 0);
     InterlockedExchange(&g_DpActiveDualLm, 0);
     InterlockedExchange(&g_DpMpoActive, 0);
     InterlockedExchange(&g_DpMpoFlipCount, 0);
     InterlockedExchange64(&g_DpMpoPendingPresentId, 0);
     InterlockedExchange64(&g_DpMpoCommittedPresentId, 0);
+    InterlockedExchange64(&g_DpMpoLatchedPresentId, 0);
+    InterlockedExchange(&g_DpMpoFlushPendingSeq, 0);
+    InterlockedExchange(&g_DpMpoFlushFrameCount, 0);
+    InterlockedExchange(&g_DpMpoFlushNeedsHwCheck, 0);
+    InterlockedExchangePointer((PVOID volatile *)&g_DpActiveScanBo, NULL);
+    InterlockedExchangePointer((PVOID volatile *)&g_DpPendingScanBo, NULL);
+    InterlockedExchange(&g_DpActiveScanOwnerAsid, 0);
+    InterlockedExchange(&g_DpPendingScanOwnerAsid, 0);
+    g_DpCommittedAddr.QuadPart = 0;
+    g_DpLatchedAddr.QuadPart = 0;
     InterlockedExchange(&g_DpVisible, 1);
     InterlockedExchange(&g_DpActive, 1);
     {
@@ -7136,6 +7171,15 @@ static BOOLEAN DispDpPipelineEnable(const A740_DP_TIMING *Timing)
         g_DpLastScaledSrcW = 0u;
         g_DpLastScaledSrcH = 0u;
         g_DpScanCount = 0u;
+        InterlockedExchange(&g_DpIfSkipNotReady, 0);
+        InterlockedExchange(&g_DpIfSkipIova, 0);
+        InterlockedExchange(&g_DpIfSkipFence, 0);
+        InterlockedExchange(&g_DpIfSkipSize, 0);
+        InterlockedExchange(&g_DpIfSkipUbwc, 0);
+        InterlockedExchange(&g_DpIfSkipGate, 0);
+        InterlockedExchange(&g_DpIfSkipBusy, 0);
+        InterlockedExchange(&g_DpIfSkipClone, 0);
+        InterlockedExchange(&g_DpIfSkipCtlFlush, 0);
         InterlockedExchange(&g_DpActiveDualLm, dualLm ? 1 : 0);
         InterlockedExchange(&g_DpMpoActive, 0);
         InterlockedExchange(&g_DpMpoFlipCount, 0);
@@ -7187,16 +7231,22 @@ static BOOLEAN DispTryImmediateDpDirectFlip(A740_ALLOCATION *Al, PHYSICAL_ADDRES
         InterlockedCompareExchange(&g_DpActive, 0, 0) == 0 ||
         InterlockedCompareExchange(&g_DpVisible, 0, 0) == 0 ||
         Al == NULL || Al->Bo == NULL || Al->Bo->Mdl == NULL) {
+        InterlockedIncrement(&g_DpIfSkipNotReady);
         return FALSE;
     }
     ULONG dpBoIova = (ULONG)InterlockedCompareExchange((LONG volatile *)&Al->Bo->MdssIova, 0, 0);
     if (!Al->Bo->Contiguous && dpBoIova == 0u) {
+        InterlockedIncrement(&g_DpIfSkipIova);
         return FALSE; /* First flip maps MDSS Stage-1 IOVA at PASSIVE_LEVEL in DispDpScanoutWork */
     }
-    if (!MsmTryPresentReady(Al)) return FALSE;
+    if (!MsmTryPresentReady(Al)) {
+        InterlockedIncrement(&g_DpIfSkipFence);
+        return FALSE;
+    }
     dstW = g_DpCommitTiming.h_active;
     dstH = g_DpCommitTiming.v_active;
     if (dstW == 0u || dstH == 0u) {
+        InterlockedIncrement(&g_DpIfSkipNotReady);
         return FALSE;
     }
     ULONGLONG dpMdlBase = 0ULL;
@@ -7205,6 +7255,7 @@ static BOOLEAN DispTryImmediateDpDirectFlip(A740_ALLOCATION *Al, PHYSICAL_ADDRES
     } else {
         pfns = MmGetMdlPfnArray(Al->Bo->Mdl);
         if (pfns == NULL) {
+            InterlockedIncrement(&g_DpIfSkipIova);
             return FALSE;
         }
         dpMdlBase = ((ULONGLONG)pfns[0]) << PAGE_SHIFT;
@@ -7214,13 +7265,16 @@ static BOOLEAN DispTryImmediateDpDirectFlip(A740_ALLOCATION *Al, PHYSICAL_ADDRES
         if (g_LutActive || Al->Bo->SubmitPins > 0u ||
             !DispResolveAllocUbwc(Al, &ubwc) ||
             Al->Desc.width != dstW || Al->Desc.height != dstH) {
+            InterlockedIncrement(&g_DpIfSkipUbwc);
             return FALSE;
         }
         if ((ULONGLONG)Al->Desc.bo_offset + (ULONGLONG)ubwc.total_bytes > (ULONGLONG)Al->Bo->Size) {
+            InterlockedIncrement(&g_DpIfSkipUbwc);
             return FALSE;
         }
         basePa = dpMdlBase + (ULONGLONG)Al->Desc.bo_offset;
         if (basePa == 0ULL || basePa + (ULONGLONG)ubwc.total_bytes > 0x100000000ULL) {
+            InterlockedIncrement(&g_DpIfSkipIova);
             return FALSE;
         }
         srcW = dstW;
@@ -7230,6 +7284,7 @@ static BOOLEAN DispTryImmediateDpDirectFlip(A740_ALLOCATION *Al, PHYSICAL_ADDRES
     } else {
         srcPitch = Al->Desc.pitch ? Al->Desc.pitch : g_DpStagingPitch;
         if (srcPitch < 4u) {
+            InterlockedIncrement(&g_DpIfSkipSize);
             return FALSE;
         }
         pitchW = srcPitch / 4u;
@@ -7239,15 +7294,18 @@ static BOOLEAN DispTryImmediateDpDirectFlip(A740_ALLOCATION *Al, PHYSICAL_ADDRES
         if (pitchW < srcW) srcW = pitchW;
         if (sizeH < srcH) srcH = sizeH;
         if (srcW != dstW || srcH != dstH) {
+            InterlockedIncrement(&g_DpIfSkipSize);
             return FALSE; /* Scaled/Clone mode -> must use DispDpScanoutWork scaler */
         }
         if (!DispComputeDirectScanoutPa(dpMdlBase,
                                         (ULONGLONG)Al->Bo->Size, TRUE,
                                         Al->Desc.bo_offset, srcPitch, srcH, &basePa, NULL)) {
+            InterlockedIncrement(&g_DpIfSkipIova);
             return FALSE;
         }
     }
     if (!IsG116GateOpenQuiet(g_DispCcVa)) {
+        InterlockedIncrement(&g_DpIfSkipGate);
         return FALSE;
     }
     ULONG wantSrcFmt = a740_dpu9_src_format_for_d3d(Al->Desc.format, 0, isUbwc ? 1 : 0);
@@ -7255,11 +7313,14 @@ static BOOLEAN DispTryImmediateDpDirectFlip(A740_ALLOCATION *Al, PHYSICAL_ADDRES
                               : mdp_sspp_unpack_for_format(Al->Desc.format, DPU9_UNPACK_BGRX);
     /* Non-blocking atomic try-lock: safe at DIRQL */
     if (InterlockedCompareExchange(&g_DpDirectFlipBusy, 1, 0) != 0) {
+        InterlockedIncrement(&g_DpIfSkipBusy);
         return FALSE;
     }
     ULONG zcNum = 0u;
+    ULONG dpUbwcFaults = 0u;
     if (g_DpCloneFlipPending) {
         InterlockedExchange(&g_DpDirectFlipBusy, 0);
+        InterlockedIncrement(&g_DpIfSkipClone);
         return FALSE;
     }
     if (InterlockedCompareExchange(&g_DpActive, 0, 0) != 0) {
@@ -7276,6 +7337,7 @@ static BOOLEAN DispTryImmediateDpDirectFlip(A740_ALLOCATION *Al, PHYSICAL_ADDRES
         ULONG dpFlushMask = DispDpFlipMask();
         if (ctlFlushBefore == MAXULONG || (ctlFlushBefore & dpFlushMask) != 0u) {
             InterlockedExchange(&g_DpDirectFlipBusy, 0);
+            InterlockedIncrement(&g_DpIfSkipCtlFlush);
             return FALSE;
         }
         DispDpMakeMdpIo(&io);
@@ -7305,7 +7367,7 @@ static BOOLEAN DispTryImmediateDpDirectFlip(A740_ALLOCATION *Al, PHYSICAL_ADDRES
             g_DpLastDirectPa = basePa;
         }
         if (isUbwc) {
-            (void)a740_dpu9_dp_observe_ubwc_errors(&io, dualLm, &g_UbwcErrState);
+            dpUbwcFaults = a740_dpu9_dp_observe_ubwc_errors(&io, dualLm, &g_UbwcErrState);
         }
         DispDpRecordCommittedFlip(PrimaryAddr, PresentId, addrChanged, frameBefore, ctlFlushBefore, dpFlushMask, TRUE, Al->Bo, TRUE);
         g_DpScanCount++;
@@ -7313,9 +7375,26 @@ static BOOLEAN DispTryImmediateDpDirectFlip(A740_ALLOCATION *Al, PHYSICAL_ADDRES
         zcNum = g_DpZeroCopyCount;
     }
     InterlockedExchange(&g_DpDirectFlipBusy, 0);
+    if (dpUbwcFaults != 0u && KeGetCurrentIrql() == PASSIVE_LEVEL) {
+        LONG logged = InterlockedIncrement(&g_UbwcErrLastLogged);
+        if (logged <= 16 || g_UbwcErrState.locked_out != 0u) {
+            LogPrint("disp: DP UBWC_ERROR_STATUS fault! new=%u total=%u last=0x%08x lockedOut=%u\n",
+                     dpUbwcFaults, g_UbwcErrState.total, g_UbwcErrState.last_status,
+                     g_UbwcErrState.locked_out);
+        }
+    }
     if (KeGetCurrentIrql() == PASSIVE_LEVEL && (zcNum == 1u || (zcNum % 300u) == 0u)) {
-        LogPrint("disp: DP ZERO-COPY immediate flip #%u %s pa=0x%llx (%ux%u pitch=%u fmt=%u)\n",
-                 zcNum, isUbwc ? "UBWC" : "LIN", basePa, srcW, srcH, srcPitch, Al->Desc.format);
+        LogPrint("disp: DP ZERO-COPY immediate flip #%u %s pa=0x%llx (%ux%u pitch=%u fmt=%u) ifMiss=(rdy=%ld iova=%ld fence=%ld sz=%ld ubwc=%ld gate=%ld busy=%ld cln=%ld ctl=%ld)\n",
+                 zcNum, isUbwc ? "UBWC" : "LIN", basePa, srcW, srcH, srcPitch, Al->Desc.format,
+                 InterlockedCompareExchange(&g_DpIfSkipNotReady, 0, 0),
+                 InterlockedCompareExchange(&g_DpIfSkipIova, 0, 0),
+                 InterlockedCompareExchange(&g_DpIfSkipFence, 0, 0),
+                 InterlockedCompareExchange(&g_DpIfSkipSize, 0, 0),
+                 InterlockedCompareExchange(&g_DpIfSkipUbwc, 0, 0),
+                 InterlockedCompareExchange(&g_DpIfSkipGate, 0, 0),
+                 InterlockedCompareExchange(&g_DpIfSkipBusy, 0, 0),
+                 InterlockedCompareExchange(&g_DpIfSkipClone, 0, 0),
+                 InterlockedCompareExchange(&g_DpIfSkipCtlFlush, 0, 0));
     }
     return TRUE;
 }
@@ -7429,17 +7508,34 @@ static ULONG DispDpScanoutLocked(VOID)
                         g_DpLastDirectPa = basePa;
                         g_UbwcFlipCount++;
                     }
-                    (void)a740_dpu9_dp_observe_ubwc_errors(&io, dualLm, &g_UbwcErrState);
+                    ULONG dpFaults = a740_dpu9_dp_observe_ubwc_errors(&io, dualLm, &g_UbwcErrState);
                     DispDpRecordCommittedFlip(addr, (ULONGLONG)dpPendingId, addrChanged,
                                               frameBefore, ctlFlushBefore, dpFlushMask,
                                               (g_MdpVa != NULL) ? TRUE : FALSE, al->Bo, TRUE);
                     g_DpScanCount++;
                     g_DpZeroCopyCount++;
                     InterlockedExchange(&g_DpDirectFlipBusy, 0);
+                    if (dpFaults != 0u) {
+                        LONG logged = InterlockedIncrement(&g_UbwcErrLastLogged);
+                        if (logged <= 16 || g_UbwcErrState.locked_out != 0u) {
+                            LogPrint("disp: DP UBWC_ERROR_STATUS fault! new=%u total=%u last=0x%08x lockedOut=%u\n",
+                                     dpFaults, g_UbwcErrState.total, g_UbwcErrState.last_status,
+                                     g_UbwcErrState.locked_out);
+                        }
+                    }
                     if (g_DpZeroCopyCount <= 10u || (g_DpZeroCopyCount % 300u) == 0u) {
-                        LogPrint("disp: DP ZERO-COPY UBWC scanout #%u pa=0x%llx (%ux%u pixOff=%u pixPitch=%u flagPitch=%u fmt=%u)\n",
+                        LogPrint("disp: DP ZERO-COPY UBWC scanout #%u pa=0x%llx (%ux%u pixOff=%u pixPitch=%u flagPitch=%u fmt=%u) ifMiss=(rdy=%ld iova=%ld fence=%ld sz=%ld ubwc=%ld gate=%ld busy=%ld cln=%ld ctl=%ld)\n",
                                  g_DpZeroCopyCount, basePa, dstW, dstH,
-                                 ubwc.pixel_offset, ubwc.pixel_pitch, ubwc.flag_pitch, al->Desc.format);
+                                 ubwc.pixel_offset, ubwc.pixel_pitch, ubwc.flag_pitch, al->Desc.format,
+                                 InterlockedCompareExchange(&g_DpIfSkipNotReady, 0, 0),
+                                 InterlockedCompareExchange(&g_DpIfSkipIova, 0, 0),
+                                 InterlockedCompareExchange(&g_DpIfSkipFence, 0, 0),
+                                 InterlockedCompareExchange(&g_DpIfSkipSize, 0, 0),
+                                 InterlockedCompareExchange(&g_DpIfSkipUbwc, 0, 0),
+                                 InterlockedCompareExchange(&g_DpIfSkipGate, 0, 0),
+                                 InterlockedCompareExchange(&g_DpIfSkipBusy, 0, 0),
+                                 InterlockedCompareExchange(&g_DpIfSkipClone, 0, 0),
+                                 InterlockedCompareExchange(&g_DpIfSkipCtlFlush, 0, 0));
                     }
                     return 0u;
                 }

@@ -1440,6 +1440,33 @@ static VOID DpProcessAltModeEvent(const A740_DP_ALTMODE_EVENT *ev)
         }
         if (dpcdRc != 0 || !a740_dp_check_eq_done(lstat, g_DpState.active_lanes)) {
             uint8_t maxPinLanes = (g_DpState.pin_assign == A740_DP_PIN_C_4LANE) ? 4U : 2U;
+            if (ev->hpd_irq) {
+                /* Mode switches (e.g. 120Hz -> 60Hz) transiently pause video and trigger a
+                 * brief sink-unlock IRQ on DP->HDMI converters. Release g_DpLock so any
+                 * in-flight DispDpPipelineEnable() finishes, wait 50 ms, and re-verify DPCD
+                 * before tearing down INTF_0 and forcing link retraining. */
+                LARGE_INTEGER settle;
+                DpKernelIoClose(&kctx);
+                KeReleaseMutex(&g_DpLock, FALSE);
+                settle.QuadPart = -500000LL; /* 50 ms */
+                (VOID)KeDelayExecutionThread(KernelMode, FALSE, &settle);
+                KeWaitForSingleObject(&g_DpLock, Executive, KernelMode, FALSE, NULL);
+                if (g_DpSuspended || !g_DpState.link_trained || !g_DpState.clocks_active ||
+                    orient != g_DpState.orientation || pin != g_DpState.pin_assign) {
+                    KeReleaseMutex(&g_DpLock, FALSE);
+                    return;
+                }
+                DpKernelIoOpen(&kctx, &io);
+                dpcdRc = a740_dp_dpcd_read(&io, DPCD_LANE0_1_STATUS, lstat, 6U);
+                if (dpcdRc == 0 && a740_dp_check_eq_done(lstat, g_DpState.active_lanes)) {
+                    LogPrint("dp: short HPD IRQ settled (lstat=%02x.%02x.%02x.%02x.%02x.%02x lanes=%u), keeping link\n",
+                             lstat[0], lstat[1], lstat[2], lstat[3], lstat[4], lstat[5],
+                             g_DpState.active_lanes);
+                    DpKernelIoClose(&kctx);
+                    KeReleaseMutex(&g_DpLock, FALSE);
+                    return;
+                }
+            }
             LogPrint("dp: %s -> link lost (rc=%d lstat=%02x.%02x.%02x.%02x.%02x.%02x lanes=%u), quiescing INTF_0 & retraining...\n",
                      ev->hpd_irq ? "short HPD IRQ" : "re-assert hpd=1", dpcdRc,
                      lstat[0], lstat[1], lstat[2], lstat[3], lstat[4], lstat[5],
@@ -1643,8 +1670,11 @@ static VOID DpProcessAltModeEvent(const A740_DP_ALTMODE_EVENT *ev)
                 } else {
 #ifdef ADRENO_TARGET_UKE
                     (void)UkeUsbPhyRouteDpAux(-1);
-                    LogPrint("dp: link training failed rc=%d ver=%08x intr=%08x auxCtrl=%08x auxSt=%08x auxPhyInt=%08x\n",
-                             rc, g_DpState.dp_hw_version,
+                    LogPrint("dp: link training failed rc=%d stage=%u sub=%d lstat=%02x.%02x.%02x.%02x.%02x.%02x ver=%08x intr=%08x auxCtrl=%08x auxSt=%08x auxPhyInt=%08x\n",
+                             rc, (ULONG)g_DpState.last_train_stage, (LONG)g_DpState.last_train_sub_rc,
+                             g_DpState.last_lstat[0], g_DpState.last_lstat[1], g_DpState.last_lstat[2],
+                             g_DpState.last_lstat[3], g_DpState.last_lstat[4], g_DpState.last_lstat[5],
+                             g_DpState.dp_hw_version,
                              DpKernelRd32(&kctx, A740_DP_MMIO_DP, DP_REG_INTR_STATUS),
                              DpKernelRd32(&kctx, A740_DP_MMIO_DP, SM8550_DP_AUX_OFFSET + DP_AUX_CTRL),
                              DpKernelRd32(&kctx, A740_DP_MMIO_DP, SM8550_DP_AUX_OFFSET + DP_AUX_STATUS),
