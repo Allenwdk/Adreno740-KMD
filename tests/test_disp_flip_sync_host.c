@@ -282,6 +282,35 @@ static void test_bo_scan_wait_predicate(void) {
     assert(a740_scanout_wait_budget(UINT32_MAX, 0, 1) < 1000000u);
     assert(a740_scanout_wait_budget(0, 144, 0) == 250000u);
 
+    /* V2 write-wait budget picks slower active head (e.g. 60 Hz DP alongside 120 Hz panel)
+     * and keeps bounded headroom far below WDDM's 2 s TDR without falsely failing at 25 ms. */
+    assert(a740_scanout_effective_hz(1u, 120u, 1u, 60u) == 60u);
+    assert(a740_scanout_effective_hz(1u, 120u, 0u, 60u) == 120u);
+    assert(a740_scanout_effective_hz(0u, 120u, 1u, 60u) == 60u);
+    assert(a740_scanout_effective_hz(0u, 0u, 0u, 0u) == 60u);
+    assert(a740_scanout_effective_hz(1u, 24u, 0u, 0u) == 30u);
+    assert(a740_scanout_effective_hz(1u, 240u, 0u, 0u) == 144u);
+    assert(a740_scanout_write_wait_budget(120u, 0) == 1500000u);
+    assert(a740_scanout_write_wait_budget(60u, 0) == 1500000u);
+    assert(a740_scanout_write_wait_budget(120u, 1) == 2000000u);
+    assert(a740_scanout_write_wait_budget(60u, 1) == 2000000u);
+    assert(a740_scanout_write_wait_budget(30u, 1) == 2000000u);
+
+    {
+        A740_SCAN_SLOT slot = {0};
+        slot.active = 10u;
+        assert(a740_scan_slot_replacing(&slot, 10u) == 0);
+        slot.pending = 10u;
+        assert(a740_scan_slot_replacing(&slot, 10u) == 0);
+        slot.pending = 11u;
+        assert(a740_scan_slot_replacing(&slot, 10u) == 1);
+        assert(a740_scan_slot_replacing(&slot, 11u) == 0);
+        assert(a740_scan_slot_replacing(&slot, 0u) == 0);
+        slot.pending = 0u;
+        slot.count = 1u;
+        assert(a740_scan_slot_replacing(&slot, 10u) == 1);
+    }
+
     /* 1. BO not scanning or pending -> no wait */
     assert(a740_disp_bo_scan_wait_needed(0, 0, 0, 0, 0) == 0);
     assert(a740_disp_bo_scan_wait_needed(0, 0, 1, 1, 1) == 0);

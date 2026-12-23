@@ -63,6 +63,25 @@ static inline int a740_scan_owns(const A740_SCAN_SLOT *s, uint64_t id)
     return 0;
 }
 
+static inline int a740_scan_slot_replacing(const A740_SCAN_SLOT *s, uint64_t id)
+{
+    return id != 0u && s->active == id &&
+           ((s->pending != 0u && s->pending != id) || s->count > 0u);
+}
+
+enum {
+    A740_SCAN_RSN_SCAN_LOCK    = (1u << 0),
+    A740_SCAN_RSN_PANEL_LOCK   = (1u << 1),
+    A740_SCAN_RSN_DP_BUSY      = (1u << 2),
+    A740_SCAN_RSN_SEQ_ODD      = (1u << 3),
+    A740_SCAN_RSN_PANEL_OWNED  = (1u << 4),
+    A740_SCAN_RSN_PANEL_QUEUED = (1u << 5),
+    A740_SCAN_RSN_DP_OWNED     = (1u << 6),
+    A740_SCAN_RSN_DP_QUEUED    = (1u << 7),
+    A740_SCAN_RSN_REPLACING    = (1u << 8),
+    A740_SCAN_RSN_NOT_PASSIVE  = (1u << 9)
+};
+
 /* An old wake must never resurrect a retired, superseded or already
  * committed snapshot. Odd sequence numbers mean a writer is active. */
 static inline int a740_mpo_retry_current(int32_t retry, int32_t current, int32_t committed)
@@ -84,6 +103,24 @@ static inline uint32_t a740_panel_latch_budget(uint32_t hz)
     return ticks < 240000u ? 240000u : ticks;
 }
 
+/* Choose the slower active head so a 60 Hz external DP monitor is never
+ * budgeted against a 120 Hz internal panel. */
+static inline uint32_t a740_scanout_effective_hz(uint32_t t0_active, uint32_t t0_hz,
+                                                 uint32_t dp_active, uint32_t dp_hz)
+{
+    uint32_t eff = 0u;
+    if (t0_active && t0_hz >= 24u && t0_hz <= 360u) {
+        eff = t0_hz;
+    }
+    if (dp_active && dp_hz >= 24u && dp_hz <= 360u) {
+        if (eff == 0u || dp_hz < eff) eff = dp_hz;
+    }
+    if (eff == 0u) eff = 60u;
+    if (eff < 30u) eff = 30u;
+    if (eff > 144u) eff = 144u;
+    return eff;
+}
+
 /* V1 has no retirement result. When an application has a replacement in
  * flight, allow a previous latch and a new latch around its producer/copy
  * budget. This is a single absolute bound, never renewed on a wake. */
@@ -91,6 +128,19 @@ static inline uint32_t a740_scanout_wait_budget(uint32_t ms, uint32_t hz, int re
 {
     if (!ms || ms > 40u) ms = 25u;
     return ms * 10000u + (replacing ? 2u * a740_panel_frame_ticks(hz) : 0u);
+}
+
+/* Bounded UBWC producer-write wait budget (100 ns units). Long enough to
+ * ride out lock/copy/60 Hz latch jitter without falsely failing DWM with
+ * STATUS_IO_TIMEOUT, while staying far below WDDM's 2 s TDR threshold. */
+static inline uint32_t a740_scanout_write_wait_budget(uint32_t hz, int replacing)
+{
+    if (!replacing) {
+        return 1500000u; /* 150 ms */
+    }
+    uint32_t four_frames = 4u * a740_panel_frame_ticks(hz);
+    uint32_t ticks = four_frames < 2000000u ? 2000000u : four_frames;
+    return ticks > 5000000u ? 5000000u : ticks; /* [200 ms, 500 ms] */
 }
 
 /* INTF counts pixels, with an inclusive last active pixel. Keep the last

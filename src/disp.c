@@ -2891,7 +2891,6 @@ static BOOLEAN DpVsyncNotifyRoutine(PVOID Ctx)
                 g_DpLatchedAddr = commAddr;
             }
         }
-        InterlockedExchange(&g_DpDirectFlipBusy, 0);
     }
 
     if (g_DpCurUbwc &&
@@ -4422,53 +4421,127 @@ VOID DispAllocDestroyed(A740_ALLOCATION *Al)
     }
 }
 
+typedef struct {
+    ULONG     Reason;
+    BOOLEAN   Replacing;
+    ULONGLONG P0Act;
+    ULONGLONG P0Pend;
+    ULONGLONG DpAct;
+    ULONGLONG DpPend;
+} A740_SCAN_BUSY_INFO;
+
 /* V2 takes a nonblocking snapshot, including the software queue before
  * the thread has programmed a flush. A contended lock is not release proof.
  * g_ScanLock protects allocation lifetimes and covers CPU/clone copies. */
-BOOLEAN DispScanoutBusy(const A740_BO *Bo, PBOOLEAN VsyncWake)
+static BOOLEAN DispScanoutBusyDiag(const A740_BO *Bo, PBOOLEAN VsyncWake, A740_SCAN_BUSY_INFO *Info)
 {
     LARGE_INTEGER zero = {0};
-    BOOLEAN busy = TRUE;
+    BOOLEAN busy = FALSE;
+    BOOLEAN replacing = FALSE;
+    ULONG reason = 0u;
+
     *VsyncWake = FALSE;
-    if (!g_DispStarted || !Bo->DisplaySeen) return FALSE;
-    if (KeWaitForSingleObject(&g_ScanLock, Executive, KernelMode, FALSE, &zero) != STATUS_SUCCESS)
+    if (Info != NULL) {
+        RtlZeroMemory(Info, sizeof(*Info));
+    }
+    if (!g_DispStarted || Bo == NULL || !Bo->DisplaySeen) return FALSE;
+    if (KeWaitForSingleObject(&g_ScanLock, Executive, KernelMode, FALSE, &zero) != STATUS_SUCCESS) {
+        if (Info != NULL) Info->Reason = A740_SCAN_RSN_SCAN_LOCK;
         return TRUE;
+    }
+    if (!g_DispStarted) {
+        KeReleaseMutex(&g_ScanLock, FALSE);
+        return FALSE;
+    }
     KIRQL flipIrql;
-    if (!g_DispStarted || !DispTryLockPanel(&flipIrql)) goto done;
-    if (InterlockedCompareExchange(&g_DpDirectFlipBusy, 1, 0)) goto panel;
+    if (!DispTryLockPanel(&flipIrql)) {
+        if (Info != NULL) Info->Reason = A740_SCAN_RSN_PANEL_LOCK;
+        KeReleaseMutex(&g_ScanLock, FALSE);
+        return TRUE;
+    }
 
     LONG seq = InterlockedCompareExchange(&g_MpoLayerSeq, 0, 0);
-    BOOLEAN canRead = g_MdpVa && g_DispCcVa && IsG116GateOpenQuiet(g_DispCcVa);
+    BOOLEAN canRead = (BOOLEAN)(g_MdpVa != NULL && g_DispCcVa != NULL && IsG116GateOpenQuiet(g_DispCcVa));
     ULONG flush = canRead ? MmioR32(g_MdpVa, g_ActiveCtlOff + DPU_CTL_FLUSH) : ~0u;
-    BOOLEAN queued = (g_ScanPending || (g_MpoActive && a740_mpo_retry_current(
-        g_MpoFlush.RetrySeq, seq, g_MpoLastCommittedSeq))) && !g_DisplayBlank && g_Tgt0SrcId >= 0;
+    BOOLEAN queued = (BOOLEAN)((g_ScanPending || (g_MpoActive && a740_mpo_retry_current(
+        g_MpoFlush.RetrySeq, seq, g_MpoLastCommittedSeq))) && !g_DisplayBlank && g_Tgt0SrcId >= 0);
     A740_ALLOCATION *al = g_FlipAlloc;
-    busy = (BOOLEAN)((seq & 1) || (queued && al && al->Bo == Bo));
+
+    if (seq & 1) {
+        busy = TRUE;
+        reason |= A740_SCAN_RSN_SEQ_ODD;
+    }
+    if (queued && al && al->Bo == Bo) {
+        busy = TRUE;
+        reason |= A740_SCAN_RSN_PANEL_QUEUED;
+    }
     for (ULONG l = 0; l < DPU9_MPO_MAX_PLANES; ++l) {
         a740_scan_latch(&g_PanelScan[l], flush);
         al = g_MpoLayers[l].Alloc;
         if (a740_scan_owns(&g_PanelScan[l], Bo->ScanId)) {
             busy = TRUE;
+            reason |= A740_SCAN_RSN_PANEL_OWNED;
+            if (a740_scan_slot_replacing(&g_PanelScan[l], Bo->ScanId) ||
+                (queued && g_MpoActive && g_MpoLayers[l].Enabled && al && al->Bo != Bo)) {
+                replacing = TRUE;
+            }
             if (canRead && g_VsyncEnabled) *VsyncWake = TRUE;
         }
-        if (queued && g_MpoActive && g_MpoLayers[l].Enabled && al && al->Bo == Bo) busy = TRUE;
+        if (queued && g_MpoActive && g_MpoLayers[l].Enabled && al && al->Bo == Bo) {
+            busy = TRUE;
+            reason |= A740_SCAN_RSN_PANEL_QUEUED;
+        }
+    }
+    if (Info != NULL) {
+        Info->P0Act = g_PanelScan[0].active;
+        Info->P0Pend = g_PanelScan[0].pending;
     }
     if (g_DpActive) {
-        if (canRead) a740_scan_latch(&g_DpScan, MmioR32(g_MdpVa, DPU9_CTL2_OFFSET + DPU9_CTL_FLUSH));
-        al = g_DpFlipAlloc;
-        if (a740_scan_owns(&g_DpScan, Bo->ScanId)) {
+        if (InterlockedCompareExchange(&g_DpDirectFlipBusy, 1, 0) != 0) {
             busy = TRUE;
-            if (canRead && g_DpVsyncEnabled) *VsyncWake = TRUE;
+            reason |= A740_SCAN_RSN_DP_BUSY;
+        } else {
+            if (canRead) a740_scan_latch(&g_DpScan, MmioR32(g_MdpVa, DPU9_CTL2_OFFSET + DPU9_CTL_FLUSH));
+            al = g_DpFlipAlloc;
+            if (a740_scan_owns(&g_DpScan, Bo->ScanId)) {
+                busy = TRUE;
+                reason |= A740_SCAN_RSN_DP_OWNED;
+                if (a740_scan_slot_replacing(&g_DpScan, Bo->ScanId) ||
+                    (g_DpVisible && g_DpScanPending && al && al->Bo != Bo)) {
+                    replacing = TRUE;
+                }
+                if (canRead && g_DpVsyncEnabled) *VsyncWake = TRUE;
+            }
+            if (g_DpVisible && g_DpScanPending && al && al->Bo == Bo) {
+                busy = TRUE;
+                reason |= A740_SCAN_RSN_DP_QUEUED;
+            }
+            if (Info != NULL) {
+                Info->DpAct = g_DpScan.active;
+                Info->DpPend = g_DpScan.pending;
+            }
+            InterlockedExchange(&g_DpDirectFlipBusy, 0);
         }
-        if (g_DpVisible && g_DpScanPending && al && al->Bo == Bo) busy = TRUE;
     }
-    if (seq != InterlockedCompareExchange(&g_MpoLayerSeq, 0, 0)) busy = TRUE;
-    InterlockedExchange(&g_DpDirectFlipBusy, 0);
-panel:
+    if (seq != InterlockedCompareExchange(&g_MpoLayerSeq, 0, 0)) {
+        busy = TRUE;
+        reason |= A740_SCAN_RSN_SEQ_ODD;
+    }
+    if (replacing) {
+        reason |= A740_SCAN_RSN_REPLACING;
+    }
     DispUnlockPanel(flipIrql);
-done:
     KeReleaseMutex(&g_ScanLock, FALSE);
+    if (Info != NULL) {
+        Info->Reason = reason;
+        Info->Replacing = replacing;
+    }
     return busy;
+}
+
+BOOLEAN DispScanoutBusy(const A740_BO *Bo, PBOOLEAN VsyncWake)
+{
+    return DispScanoutBusyDiag(Bo, VsyncWake, NULL);
 }
 
 static BOOLEAN DispIsBoScanningWithFlipInFlight(const A740_BO *Bo, BOOLEAN ForWrite, BOOLEAN AllowNoFlipSkip,
@@ -4653,7 +4726,91 @@ VOID DispWaitBoNotScanning(A740_BO *Bo, ULONG TimeoutMs, BOOLEAN AllowNoFlipSkip
 
 BOOLEAN DispWaitBoNotScanningForWrite(A740_BO *Bo)
 {
-    return DispWaitScanoutRelease(Bo, 25u, FALSE, TRUE);
+    static volatile LONG s_WriteToLog = 0;
+    static volatile LONG s_WriteSlowLog = 0;
+    BOOLEAN vsyncWake = FALSE;
+    A740_SCAN_BUSY_INFO info;
+    BOOLEAN timedOut = FALSE;
+
+    if (!Bo || !g_MpoScanReleaseEvtInit || KeGetCurrentIrql() != PASSIVE_LEVEL) return FALSE;
+    if (!g_DispStarted || !Bo->DisplaySeen) return TRUE;
+    if (!DispScanoutBusyDiag(Bo, &vsyncWake, &info)) return TRUE;
+
+    InterlockedIncrement(&g_MpoScanWaitHits);
+    InterlockedIncrement(&g_MpoScanWaiters);
+    ULONGLONG start = A740Time100ns();
+    ULONG effHz = 60u;
+    ULONG t0Hz = 0u;
+    ULONG dpHz = 0u;
+    A740_SCAN_BUSY_INFO lastInfo = info;
+
+    for (;;) {
+        KeClearEvent(&g_MpoScanReleaseEvt);
+        if (!DispScanoutBusyDiag(Bo, &vsyncWake, &info)) {
+            break;
+        }
+        lastInfo = info;
+        t0Hz = (ULONG)InterlockedCompareExchange(&g_TargetHz, 0, 0);
+        dpHz = g_DpCommitTiming.refresh_hz;
+        BOOLEAN t0Live = (BOOLEAN)(InterlockedCompareExchange(&g_Tgt0SrcId, 0, 0) >= 0 &&
+                                   InterlockedCompareExchange(&g_DisplayBlank, 0, 0) == 0);
+        BOOLEAN dpLive = (BOOLEAN)(InterlockedCompareExchange(&g_DpActive, 0, 0) != 0 &&
+                                   InterlockedCompareExchange(&g_DpVisible, 0, 0) != 0);
+        effHz = a740_scanout_effective_hz(t0Live ? 1u : 0u, t0Hz, dpLive ? 1u : 0u, dpHz);
+        ULONGLONG deadline = start + a740_scanout_write_wait_budget(effHz, info.Replacing ? 1 : 0);
+        ULONGLONG now = A740Time100ns();
+        if (now >= deadline) {
+            timedOut = TRUE;
+            break;
+        }
+        LONGLONG rem100ns = (LONGLONG)(deadline - now);
+        BOOLEAN lockOnly = (BOOLEAN)((info.Reason & (A740_SCAN_RSN_SCAN_LOCK |
+                                                     A740_SCAN_RSN_PANEL_LOCK |
+                                                     A740_SCAN_RSN_DP_BUSY |
+                                                     A740_SCAN_RSN_SEQ_ODD)) != 0u &&
+                                     (info.Reason & (A740_SCAN_RSN_PANEL_OWNED |
+                                                     A740_SCAN_RSN_DP_OWNED)) == 0u);
+        LONGLONG wake100ns = lockOnly ? 10000LL : (vsyncWake ? 80000LL : 15000LL);
+        if (wake100ns > rem100ns) wake100ns = rem100ns;
+        KIRQL irql;
+        KeAcquireSpinLock(&g_VsyncLock, &irql);
+        if (g_DispStarted && g_MpoScanWaitTimer != NULL) {
+            EXT_SET_PARAMETERS params;
+            ExInitializeSetTimerParameters(&params);
+            params.NoWakeTolerance = 0;
+            (void)ExSetTimer(g_MpoScanWaitTimer, -wake100ns, 0, &params);
+        }
+        KeReleaseSpinLock(&g_VsyncLock, irql);
+        LARGE_INTEGER cap;
+        cap.QuadPart = -wake100ns;
+        (void)KeWaitForSingleObject(&g_MpoScanReleaseEvt, Executive, KernelMode, FALSE, &cap);
+    }
+    InterlockedDecrement(&g_MpoScanWaiters);
+    ULONGLONG elapsedUs = (A740Time100ns() - start) / 10ULL;
+    if (timedOut) {
+        InterlockedIncrement(&g_MpoScanWaitTimeouts);
+        LONG n = InterlockedIncrement(&s_WriteToLog);
+        if (n <= 32 || (n % 32) == 0) {
+            LogPrint("disp: scanout-write TIMEOUT pid=%u h=%u sid=%llu us=%llu rsn=0x%x repl=%u effHz=%u(t0=%u dp=%u) p0=%llu/%llu dp=%llu/%llu q=%d/%d dpBusy=%d\n",
+                     (ULONG)(ULONG_PTR)PsGetCurrentProcessId(), Bo->Handle, (ULONGLONG)Bo->ScanId,
+                     elapsedUs, lastInfo.Reason, lastInfo.Replacing ? 1u : 0u,
+                     effHz, t0Hz, dpHz,
+                     lastInfo.P0Act, lastInfo.P0Pend, lastInfo.DpAct, lastInfo.DpPend,
+                     (int)InterlockedCompareExchange(&g_ScanPending, 0, 0),
+                     (int)InterlockedCompareExchange(&g_DpScanPending, 0, 0),
+                     (int)InterlockedCompareExchange(&g_DpDirectFlipBusy, 0, 0));
+        }
+    } else if (elapsedUs >= 15000ULL) {
+        LONG n = InterlockedIncrement(&s_WriteSlowLog);
+        if (n <= 12 || (n % 64) == 0) {
+            LogPrint("disp: scanout-write slow pid=%u h=%u sid=%llu us=%llu rsn=0x%x repl=%u effHz=%u(t0=%u dp=%u) p0=%llu/%llu dp=%llu/%llu\n",
+                     (ULONG)(ULONG_PTR)PsGetCurrentProcessId(), Bo->Handle, (ULONGLONG)Bo->ScanId,
+                     elapsedUs, lastInfo.Reason, lastInfo.Replacing ? 1u : 0u,
+                     effHz, t0Hz, dpHz,
+                     lastInfo.P0Act, lastInfo.P0Pend, lastInfo.DpAct, lastInfo.DpPend);
+        }
+    }
+    return !timedOut;
 }
 
 BOOLEAN DispIsOwnerAsidScanning(USHORT OwnerAsid)
@@ -6008,6 +6165,9 @@ static VOID DispRunScanout(BOOLEAN IsDpTarget)
         /* Completion, timeout and supersession all require a fresh snapshot. */
     }
     KeReleaseMutex(&g_ScanLock, FALSE);
+    if (g_MpoScanReleaseEvtInit && InterlockedCompareExchange(&g_MpoScanWaiters, 0, 0) > 0) {
+        KeSetEvent(&g_MpoScanReleaseEvt, IO_NO_INCREMENT, FALSE);
+    }
     MsmNotifyScanout();
 }
 
