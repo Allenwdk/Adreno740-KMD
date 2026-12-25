@@ -483,6 +483,7 @@ C_ASSERT(A740_ASID_PREEMPT_TEST > A740_ASID_GMU_CB2 &&
 #define A740_EXT_ASID_WORDS 16u /* 1024 extended 16-bit ASIDs (256..1279) */
 static A740_ASID_POOL g_HwAsidPool;
 static ULONGLONG      g_HwExtAsidBitmap[A740_EXT_ASID_WORDS];
+static volatile LONG  g_AsidOwnerPid[A740_ASID_TABLE_SIZE];
 static KSPIN_LOCK     g_HwAsidLock;
 static BOOLEAN        g_HwAsidPoolInit = FALSE;
 static volatile LONG  g_HwNextCtxSeqno = 0;
@@ -2012,12 +2013,22 @@ USHORT HwAsidAlloc(VOID)
     return asid;
 }
 
+VOID HwAsSetOwnerPid(USHORT Asid, ULONG Pid)
+{
+    if (Asid < A740_ASID_TABLE_SIZE) {
+        InterlockedExchange(&g_AsidOwnerPid[Asid], (LONG)Pid);
+    }
+}
+
 VOID HwAsidFree(USHORT Asid)
 {
     KIRQL oldIrql;
 
     if (!g_HwAsidPoolInit || Asid < A740_ASID_MIN) {
         return;
+    }
+    if (Asid < A740_ASID_TABLE_SIZE) {
+        InterlockedExchange(&g_AsidOwnerPid[Asid], 0);
     }
     KeAcquireSpinLock(&g_HwAsidLock, &oldIrql);
     if (Asid <= A740_ASID_MAX) {
@@ -2075,6 +2086,9 @@ A740_AS *HwAsCreateDevice(PVOID ProcessTag)
     }
     as->OwnsAsid = TRUE;
     as->ProcessTag = ProcessTag;
+    if (ProcessTag != NULL) {
+        HwAsSetOwnerPid(asid, (ULONG)(ULONG_PTR)PsGetProcessId((PEPROCESS)ProcessTag));
+    }
     return as;
 }
 
@@ -5708,10 +5722,14 @@ static VOID HwWakeFenceWaiters(BOOLEAN WakeAll)
 
 VOID HwDpc(VOID)
 {
-    /* Wake ONLY satisfied waiters (eliminating thundering-herd WakeAll storms); if unsatisfied
-     * waiters or another pending ring remain, HwWakeFenceWaiters re-arms BIT(20) once cleanly. */
+    /* Wake ONLY satisfied waiters (eliminating thundering-herd WakeAll storms);
+     * wake all waiters immediately on fatal RBBM error IRQs so recovery callers
+     * do not stall for their full timeout budget. If unsatisfied waiters or another
+     * pending ring remain, HwWakeFenceWaiters re-arms BIT(20) once cleanly. */
     if (HwEnterRuntime()) {
-        HwWakeFenceWaiters(FALSE);
+        BOOLEAN hasErr = ((ULONG)InterlockedCompareExchange((volatile LONG *)&g_PendingErrStatus, 0, 0) &
+                          A740_RBBM_INT_ERROR_BITS) != 0u;
+        HwWakeFenceWaiters(hasErr);
         MsmNotifyConsumerProgress();
         HwLeaveRuntime();
         HwAccountBusyCycles();
@@ -6424,15 +6442,35 @@ static VOID HwAppendFaultTrace(PCHAR *End, PSIZE_T Rem, const A740_FAULT_TRACE *
     }
 }
 
+static BOOLEAN A740Pm4Type7ParityOk(ULONG Hdr)
+{
+    if ((Hdr & 0xF0000000u) != 0x70000000u) return TRUE;
+    ULONG op = (Hdr >> 16) & 0x7Fu;
+    ULONG opPar = (Hdr >> 23) & 1u;
+    ULONG cnt = Hdr & 0x7FFFu;
+    ULONG cntPar = (Hdr >> 15) & 1u;
+    ULONG opOnes = opPar;
+    ULONG cntOnes = cntPar;
+    for (ULONG x = op; x != 0u; x &= x - 1u) opOnes++;
+    for (ULONG x = cnt; x != 0u; x &= x - 1u) cntOnes++;
+    return (BOOLEAN)(((opOnes & 1u) == 1u) && ((cntOnes & 1u) == 1u));
+}
+
 static VOID HwDumpFaultStateLocked(PCSTR Reason, ULONG ErrStatus, const A740_IRQ_SHUTDOWN *BeforeClose)
 {
     if (g_Smmu == NULL || g_Kgsl == NULL) return;
+    LARGE_INTEGER sysTime = {0};
+    TIME_FIELDS tf = {0};
+    KeQuerySystemTimePrecise(&sysTime);
+    RtlTimeToTimeFields(&sysTime, &tf);
     A740_SMMU_FAULT fault = HwReadSmmuFaultLocked();
     ULONG fsr = fault.Fsr;
     ULONG faultBits = A740SmmuFaultBits(fsr);
     ULONGLONG hwTtbr0Raw = ((ULONGLONG)R32(g_Smmu, CB0_OFF + 0x24u) << 32) | R32(g_Smmu, CB0_OFF + 0x20u);
     ULONGLONG hwTtbr0Pa = hwTtbr0Raw & 0x0000FFFFFFFFFFFFULL;
     USHORT hwAsid = (USHORT)(hwTtbr0Raw >> 48);
+    ULONG hwPid = (hwAsid < A740_ASID_TABLE_SIZE)
+        ? (ULONG)InterlockedCompareExchange(&g_AsidOwnerPid[hwAsid], 0, 0) : 0u;
     ULONG rbbmSt = KgslR32(0x0210u);
     ULONG rbbmSt1 = KgslR32(0x0211u);
     ULONG rbbmSt2 = KgslR32(0x0212u);
@@ -6447,6 +6485,14 @@ static VOID HwDumpFaultStateLocked(PCSTR Reason, ULONG ErrStatus, const A740_IRQ
     ULONG cpHwFault = KgslR32(0x0821u);
     ULONG cpProtSt = KgslR32(0x0824u);
     ULONG cpStat1 = KgslR32(0x0825u);
+    ULONG sqeStat[4] = {0};
+    if (cpInt != 0u) {
+        for (ULONG idx = 0u; idx < 4u; idx++) {
+            KgslW32(0x0908u, idx); /* REG_A6XX_CP_SQE_STAT_ADDR */
+            DsbSy();
+            sqeStat[idx] = KgslR32(0x0909u); /* REG_A6XX_CP_SQE_STAT_DATA */
+        }
+    }
     ULONG cpCtxCntl = KgslR32(REG_A7XX_CP_CONTEXT_SWITCH_CNTL);
     ULONG cpCtxLvl = KgslR32(REG_A7XX_CP_CONTEXT_SWITCH_LEVEL_STATUS);
     ULONGLONG ib1Base = ((ULONGLONG)KgslR32(0x0929u) << 32) | KgslR32(0x0928u);
@@ -6515,18 +6561,21 @@ static VOID HwDumpFaultStateLocked(PCSTR Reason, ULONG ErrStatus, const A740_IRQ
         ULONGLONG swSmmuReg = ((ULONGLONG)KgslR32(REG_A7XX_CP_CONTEXT_SWITCH_SMMU_INFO_HI) << 32) |
                               KgslR32(REG_A7XX_CP_CONTEXT_SWITCH_SMMU_INFO_LO);
         (void)RtlStringCbPrintfExA(end, rem, &end, &rem, 0,
-            "=== Adreno %llu GPU Crash State (reason=%s, faults=%u, owner=%u, hwRing=%u, preempts=%ld, preemptFaults=%ld, errIrqs=%ld) ===\r\n"
+            "=== Adreno %llu GPU Crash State (time=%04d-%02d-%02dT%02d:%02d:%02d.%03dZ, reason=%s, faults=%u, owner=%u, hwRing=%u, hwPid=%u, preempts=%ld, preemptFaults=%ld, errIrqs=%ld) ===\r\n"
             "RBBM: status=0x%08x st1=0x%08x st2=0x%08x st3=0x%08x int0=0x%08x mask0=0x%08x errSt=0x%08x lastRbbm=0x%08x\r\n"
-            "CP:   rptr=0x%04x wptr=0x%04x cpInt=0x%08x hwFault=0x%08x protSt=0x%08x stat1=0x%08x ctxCntl=0x%08x ctxLvl=0x%08x smmuInfoReg=0x%016llx\r\n"
+            "CP:   rptr=0x%04x wptr=0x%04x cpInt=0x%08x hwFault=0x%08x protSt=0x%08x stat1=0x%08x sqeStat=[%08x %08x %08x %08x] ctxCntl=0x%08x ctxLvl=0x%08x smmuInfoReg=0x%016llx\r\n"
             "BV:   rptr=0x%04x hwFault=0x%08x protSt=0x%08x ib1=0x%016llx rem=0x%x | ib2=0x%016llx rem=0x%x\r\n"
             "IB:   ib1=0x%016llx rem=0x%x | ib2=0x%016llx rem=0x%x | gmuFence=0x%08x\r\n"
-            "SMMU: hwTtbr0=0x%016llx hwAsid=%u swTtbr0=0x%016llx swAsid=%u fsr=0x%08x\r\n",
-            A740_GPU_ID, Reason, g_FaultCount, captured ? trace->Owner : A740_NO_RING, hwRing, g_PreemptCount, g_PreemptFaults, g_ErrIrqCount,
+            "SMMU: hwTtbr0=0x%016llx hwAsid=%u hwPid=%u swTtbr0=0x%016llx swAsid=%u fsr=0x%08x\r\n",
+            A740_GPU_ID, (int)tf.Year, (int)tf.Month, (int)tf.Day, (int)tf.Hour, (int)tf.Minute,
+            (int)tf.Second, (int)tf.Milliseconds, Reason, g_FaultCount, captured ? trace->Owner : A740_NO_RING,
+            hwRing, hwPid, g_PreemptCount, g_PreemptFaults, g_ErrIrqCount,
             rbbmSt, rbbmSt1, rbbmSt2, rbbmSt3, rbbmInt, rbbmMask, effErr, lastFault,
-            cpRptr, cpWptr, cpInt, cpHwFault, cpProtSt, cpStat1, cpCtxCntl, cpCtxLvl, swSmmuReg,
+            cpRptr, cpWptr, cpInt, cpHwFault, cpProtSt, cpStat1,
+            sqeStat[0], sqeStat[1], sqeStat[2], sqeStat[3], cpCtxCntl, cpCtxLvl, swSmmuReg,
             bvRptr, bvHwFault, bvProtSt, bvIb1Base, bvIb1Rem, bvIb2Base, bvIb2Rem,
             ib1Base, ib1Rem, ib2Base, ib2Rem, gmuFence,
-            hwTtbr0Pa, (ULONG)hwAsid, g_ActiveTtbr0Pa, (ULONG)g_ActiveAsid, fsr);
+            hwTtbr0Pa, (ULONG)hwAsid, hwPid, g_ActiveTtbr0Pa, (ULONG)g_ActiveAsid, fsr);
         if (faultBits) {
             (void)RtlStringCbPrintfExA(end, rem, &end, &rem, 0,
                 "SMMU_FAULT: far=0x%016llx fsynr0=0x%08x fsynr1=0x%08x (%s %s %s) uchePf=0x%08x\r\n",
@@ -6576,7 +6625,8 @@ static VOID HwDumpFaultStateLocked(PCSTR Reason, ULONG ErrStatus, const A740_IRQ
                 got = MsmReadIovaDwords(g_RingTtbr0Pa[hwRing], ib1Base, ibDw, 16u);
             }
             if (got > 0u) {
-                (void)RtlStringCbPrintfExA(end, rem, &end, &rem, 0, "IB1[0x%llx] first %u dwords:\r\n", ib1Base, got);
+                (void)RtlStringCbPrintfExA(end, rem, &end, &rem, 0, "IB1[0x%llx] first %u dwords%s:\r\n",
+                    ib1Base, got, A740Pm4Type7ParityOk(ibDw[0]) ? "" : " [PM4_PAR_ERR@+00]");
                 for (ULONG i = 0; i < got && rem > 64u; i += 4u) {
                     (void)RtlStringCbPrintfExA(end, rem, &end, &rem, 0,
                         "  [+%02x] %08x %08x %08x %08x\r\n", i,
@@ -6599,11 +6649,13 @@ static VOID HwDumpFaultStateLocked(PCSTR Reason, ULONG ErrStatus, const A740_IRQ
                     }
                 }
                 if (ib1Total >= ib1Rem && ib1Total > 0u) {
+                    ULONG curDw[32];
                     ULONG curOff = ib1Total - ib1Rem;
                     ULONG startDw = (ib1Rem == 0u)
-                                    ? ((ib1Total > 16u) ? (ib1Total - 16u) : 0u)
-                                    : ((curOff >= 8u) ? (curOff - 8u) : 0u);
-                    ULONG gotCur = MsmReadIovaDwords(readTtbr0, ib1Base + (ULONGLONG)startDw * 4ULL, ibDw, 16u);
+                                    ? ((ib1Total > 32u) ? (ib1Total - 32u) : 0u)
+                                    : ((curOff >= 16u) ? (curOff - 16u) : 0u);
+                    ULONG wantCur = (ib1Total - startDw < 32u) ? (ib1Total - startDw) : 32u;
+                    ULONG gotCur = MsmReadIovaDwords(readTtbr0, ib1Base + (ULONGLONG)startDw * 4ULL, curDw, wantCur);
                     if (gotCur > 0u) {
                         (void)RtlStringCbPrintfExA(end, rem, &end, &rem, 0,
                             "IB1[0x%llx] around cur=0x%x (total=0x%x rem=0x%x):\r\n",
@@ -6611,8 +6663,8 @@ static VOID HwDumpFaultStateLocked(PCSTR Reason, ULONG ErrStatus, const A740_IRQ
                         for (ULONG i = 0; i < gotCur && rem > 64u; i += 4u) {
                             (void)RtlStringCbPrintfExA(end, rem, &end, &rem, 0,
                                 "  [+%03x] %08x %08x %08x %08x\r\n", startDw + i,
-                                ibDw[i], (i + 1u < gotCur) ? ibDw[i + 1u] : 0u,
-                                (i + 2u < gotCur) ? ibDw[i + 2u] : 0u, (i + 3u < gotCur) ? ibDw[i + 3u] : 0u);
+                                curDw[i], (i + 1u < gotCur) ? curDw[i + 1u] : 0u,
+                                (i + 2u < gotCur) ? curDw[i + 2u] : 0u, (i + 3u < gotCur) ? curDw[i + 3u] : 0u);
                         }
                     }
                 }
@@ -6621,7 +6673,8 @@ static VOID HwDumpFaultStateLocked(PCSTR Reason, ULONG ErrStatus, const A740_IRQ
                 ULONG ib2Dw[24];
                 ULONG got2 = MsmReadIovaDwords(readTtbr0, ib2Base, ib2Dw, 24u);
                 if (got2 > 0u) {
-                    (void)RtlStringCbPrintfExA(end, rem, &end, &rem, 0, "IB2[0x%llx] first %u dwords:\r\n", ib2Base, got2);
+                    (void)RtlStringCbPrintfExA(end, rem, &end, &rem, 0, "IB2[0x%llx] first %u dwords%s:\r\n",
+                        ib2Base, got2, A740Pm4Type7ParityOk(ib2Dw[0]) ? "" : " [PM4_PAR_ERR@+00]");
                     for (ULONG i = 0; i < got2 && rem > 64u; i += 4u) {
                         (void)RtlStringCbPrintfExA(end, rem, &end, &rem, 0,
                             "  [+%02x] %08x %08x %08x %08x\r\n", i,
@@ -6905,6 +6958,11 @@ BOOLEAN HwWaitFenceEx(ULONG Fence, ULONG TimeoutMs, BOOLEAN WedgeOnTimeout)
                 done = TRUE;
                 break;
             }
+            if (WedgeOnTimeout &&
+                ((ULONG)InterlockedCompareExchange((volatile LONG *)&g_PendingErrStatus, 0, 0) &
+                 A740_RBBM_INT_ERROR_BITS) != 0u) {
+                break;
+            }
             now = KeQueryPerformanceCounter(NULL);
             ULONGLONG elapsed = (ULONGLONG)(now.QuadPart - t0.QuadPart);
             if (limitTicks > 0ULL && elapsed >= limitTicks) {
@@ -6966,6 +7024,13 @@ BOOLEAN HwWaitFenceEx(ULONG Fence, ULONG TimeoutMs, BOOLEAN WedgeOnTimeout)
     if (WedgeOnTimeout && KeGetCurrentIrql() == PASSIVE_LEVEL &&
         InterlockedCompareExchange(&g_HwStopping, 0, 0) == 0) {
         (void)HwRecoverInternal(FALSE, Fence, TimeoutMs);
+        /* HwStartLocked() advances MEMPTRS fences past pre-reset submissions on
+         * successful recovery; re-check so callers like VidMm paging proceed
+         * instead of reporting a spurious STATUS_IO_TIMEOUT. */
+        if (HwIsFenceDone(Fence)) {
+            HwAccountBusyCycles();
+            return TRUE;
+        }
     }
     return FALSE;
 }

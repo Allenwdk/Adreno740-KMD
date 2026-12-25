@@ -424,6 +424,7 @@ ULONG     HwReadTsens(VOID);
 /* Per-device / per-process TTBR0 SMMU address spaces (fine-grained per-AS lock, targeted TLBIASID) */
 USHORT    HwAsidAlloc(VOID);
 VOID      HwAsidFree(USHORT Asid);
+VOID      HwAsSetOwnerPid(USHORT Asid, ULONG Pid);
 ULONG     HwNextCtxSeqno(VOID);
 A740_AS  *HwDefaultAs(VOID);
 A740_AS  *HwAsCreate(USHORT Asid, ULONG CtxSeqno);

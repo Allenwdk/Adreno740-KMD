@@ -2278,6 +2278,7 @@ static NTSTATUS APIENTRY TgPreemptCommand(const HANDLE hAdapter, const DXGKARG_P
 static NTSTATUS VidMmInvalidateRange(A740_PROCESS *Proc, ULONG64 Va, UINT Count)
 {
     A740_ALLOCATION *held = NULL;
+    NTSTATUS firstErr = STATUS_SUCCESS;
     for (;;) {
         KIRQL irql;
         A740_ALLOCATION *next = NULL;
@@ -2295,7 +2296,7 @@ static NTSTATUS VidMmInvalidateRange(A740_PROCESS *Proc, ULONG64 Va, UINT Count)
         }
         KeReleaseSpinLock(&Proc->VmLock, irql);
         AllocRelease(held);
-        if (!next) return STATUS_SUCCESS;
+        if (!next) return firstErr;
         held = next;
 
         KeWaitForSingleObject(&held->VidMmLock, Executive, KernelMode, FALSE, NULL);
@@ -2311,9 +2312,8 @@ static NTSTATUS VidMmInvalidateRange(A740_PROCESS *Proc, ULONG64 Va, UINT Count)
             }
         }
         KeReleaseMutex(&held->VidMmLock, FALSE);
-        if (!NT_SUCCESS(st)) {
-            AllocRelease(held);
-            return st;
+        if (!NT_SUCCESS(st) && NT_SUCCESS(firstErr)) {
+            firstErr = st;
         }
     }
 }
@@ -2442,9 +2442,19 @@ static NTSTATUS APIENTRY TgBuildPagingBuffer(const HANDLE hAdapter, DXGKARG_BUIL
             u->PageTableAddress.CpuVirtual != NULL &&
             u->pPageTableEntries != NULL && u->NumPageTableEntries != 0u) {
             volatile ULONGLONG *pt = (volatile ULONGLONG *)u->PageTableAddress.CpuVirtual;
+            /* DxgkDdiBuildPagingBuffer may only return STATUS_SUCCESS or
+             * STATUS_GRAPHICS_INSUFFICIENT_DMA_BUFFER (any other status triggers
+             * bugcheck 0x10E, Param1=0x0B). On failure, leave CPU/SMMU PTEs
+             * untouched and log the underlying NTSTATUS. */
             if (u->StartIndex >= A740_PT_ENTRIES ||
-                u->NumPageTableEntries > A740_PT_ENTRIES - u->StartIndex)
-                return STATUS_INVALID_PARAMETER;
+                u->NumPageTableEntries > A740_PT_ENTRIES - u->StartIndex) {
+                static LONG s_BadPtRangeLog = 0;
+                if (InterlockedIncrement(&s_BadPtRangeLog) <= 16) {
+                    LogPrint("BuildPaging UPDATE_PT invalid range start=%u num=%u\n",
+                             u->StartIndex, u->NumPageTableEntries);
+                }
+                break;
+            }
             A740_ALLOCATION *vidMmAl = NULL;
             if (u->PageTableLevel == 0u && u->hAllocation != NULL) {
                 A740_ALLOCATION *cand = (A740_ALLOCATION *)u->hAllocation;
@@ -2460,8 +2470,17 @@ static NTSTATUS APIENTRY TgBuildPagingBuffer(const HANDLE hAdapter, DXGKARG_BUIL
                 KeWaitForSingleObject(&vidMmAl->VidMmLock, Executive, KernelMode, FALSE, NULL);
                 NTSTATUS st = VidMmUpdatePages(vidMmAl, u);
                 KeReleaseMutex(&vidMmAl->VidMmLock, FALSE);
-                if (!NT_SUCCESS(st)) return st;
+                if (!NT_SUCCESS(st)) {
+                    static LONG s_UptFailLog = 0;
+                    if (InterlockedIncrement(&s_UptFailLog) <= 32) {
+                        LogPrint("BuildPaging UPDATE_PT failed st=0x%08x al=%p bo=%u wedged=%u\n",
+                                 st, vidMmAl, vidMmAl->Bo ? vidMmAl->Bo->Handle : 0u,
+                                 HwWedged() ? 1u : 0u);
+                    }
+                    break;
+                }
             } else if (!u->hAllocation && proc && u->PageTableLevel == 0u) {
+                BOOLEAN invOk = TRUE;
                 /* A mixed update may contain several separate invalid runs. */
                 UINT first = 0;
                 for (UINT i = 0; i <= u->NumPageTableEntries; ++i) {
@@ -2472,9 +2491,19 @@ static NTSTATUS APIENTRY TgBuildPagingBuffer(const HANDLE hAdapter, DXGKARG_BUIL
                     if (i > first) {
                         ULONG64 va = u->FirstPteVirtualAddress + ((ULONG64)first << PAGE_SHIFT);
                         NTSTATUS st = VidMmInvalidateRange(proc, va, i - first);
-                        if (!NT_SUCCESS(st)) return st;
+                        if (!NT_SUCCESS(st)) {
+                            static LONG s_InvFailLog = 0;
+                            invOk = FALSE;
+                            if (InterlockedIncrement(&s_InvFailLog) <= 32) {
+                                LogPrint("BuildPaging UPDATE_PT invalidate failed st=0x%08x proc=%p va=0x%llx cnt=%u wedged=%u\n",
+                                         st, proc, (ULONGLONG)va, i - first, HwWedged() ? 1u : 0u);
+                            }
+                        }
                     }
                     first = i + 1u;
+                }
+                if (!invOk) {
+                    break;
                 }
             }
             for (UINT idx = 0; idx < u->NumPageTableEntries; idx++) {
@@ -2587,7 +2616,15 @@ static NTSTATUS APIENTRY TgBuildPagingBuffer(const HANDLE hAdapter, DXGKARG_BUIL
                 nrAl->PtMappedPages = 0;
             }
             KeReleaseMutex(&nrAl->VidMmLock, FALSE);
-            if (!NT_SUCCESS(st)) return st;
+            if (!NT_SUCCESS(st)) {
+                static LONG s_NrFailLog = 0;
+                if (InterlockedIncrement(&s_NrFailLog) <= 32) {
+                    LogPrint("BuildPaging NOTIFY_RESIDENCY evict failed st=0x%08x al=%p bo=%u wedged=%u\n",
+                             st, nrAl, nrAl->Bo ? nrAl->Bo->Handle : 0u,
+                             HwWedged() ? 1u : 0u);
+                }
+                break;
+            }
         }
         break;
     }
@@ -2627,6 +2664,9 @@ static NTSTATUS APIENTRY TgCreateProcess(const HANDLE hAdapter, DXGKARG_CREATEPR
     p->CtxSeqno = HwNextCtxSeqno();
     p->OwnerPid = (ULONG)(ULONG_PTR)PsGetProcessId(PsGetCurrentProcess());
     p->As = (asid != 0u) ? HwAsCreate(asid, p->CtxSeqno) : NULL;
+    if (p->As != NULL) {
+        HwAsSetOwnerPid(asid, p->OwnerPid);
+    }
     p->Ttbr0Pa = (p->As != NULL) ? HwAsTtbr0Pa(p->As) : 0ULL;
     p->IsCritical = (BOOLEAN)(((A->Flags.Value & 0x3u) != 0u) || DetectCriticalProcess());
     p->IsVmProcess = (BOOLEAN)(A->Flags.VirtualMachineProcess != 0u);
