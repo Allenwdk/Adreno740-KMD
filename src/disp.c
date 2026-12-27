@@ -3008,7 +3008,7 @@ static LONGLONG DispComputeNextDpVsyncDelay100ns(BOOLEAN InitialSnap)
      * frame for DWM/app flips. */
     if (InterlockedCompareExchange(&g_DpActive, 0, 0) != 0 &&
         g_MdpVa != NULL && g_DispCcVa != NULL && IsG116GateOpenQuiet(g_DispCcVa) &&
-        vAct > 0u && vTot > vAct && vTot <= 6000u) {
+        vAct > 0u && vTot > vAct && vTot <= 7500u) {
         ULONG curLine = MmioR32(g_MdpVa, DPU9_INTF0_OFFSET + DPU9_INTF_LINE_COUNT);
         if (curLine < vTot) {
             UINT vStart = (g_DpCommitTiming.v_blank > g_DpCommitTiming.v_front_porch)
@@ -3092,15 +3092,20 @@ static VOID DpVsyncTimerCb(PEX_TIMER Timer, PVOID Ctx)
 
 static LONGLONG DispComputeNextVsyncDelay100ns(LONG Hz, BOOLEAN InitialSnap)
 {
-    /* Exact panel period: 144Hz (htotal=627 -> 143.92Hz = 69480), 120Hz (83333), 60Hz (166667) */
-    LONGLONG basePeriod = (Hz >= 135) ? 69480LL : ((Hz >= 100) ? 83333LL : 166667LL);
+    /* Panel period in 100ns units. Keep the legacy 144/120/60 values and
+     * use real periods for the other UKE DFPS tiers. */
+    LONGLONG basePeriod = (Hz >= 135) ? 69480LL : ((Hz >= 100) ? 83333LL :
+                          ((Hz == 90) ? 111111LL :
+                           (Hz == 50) ? 200000LL :
+                           (Hz == 48) ? 208333LL :
+                           (Hz == 30) ? 333333LL : 166667LL));
 
     if (g_IntfTimingValid && g_MdpVa != NULL && g_DispCcVa != NULL &&
         InterlockedCompareExchange(&g_DisplayBlank, 0, 0) == 0 &&
         IsG116GateOpen(g_DispCcVa, FALSE)) {
         ULONG vtotal = g_IntfVtotal;
         ULONG vAct = g_PostInfo.Height ? g_PostInfo.Height : SHENG_FB_HEIGHT;
-        if (vtotal > vAct && vtotal <= 6000u) {
+        if (vtotal > vAct && vtotal <= 7500u) {
             ULONG curLine = MmioR32(g_MdpVa, DPU_INTF1_OFFSET + DPU_INTF_LINE_COUNT_REG);
             if (curLine < vtotal) {
                 /* Lock software VSync to line 120 inside VBP (hardware VSync edge & CTL_FLUSH
@@ -3959,7 +3964,7 @@ NTSTATUS DispStart(PDXGKRNL_INTERFACE Dxgk, BOOLEAN DpuLine)
                 ULONG vper = MmioR32(g_MdpVa, DPU_INTF1_OFFSET + DPU_INTF_VSYNC_PERIOD_F0);
                 ULONG htotal = (hsync >> 16) & 0xFFFFu;
                 ULONG vtotal = (htotal >= 500u && htotal <= 8000u) ? (vper / htotal) : 0u;
-                if ((en & 1u) != 0u && vtotal > SHENG_FB_HEIGHT && vtotal <= 6000u) {
+                if ((en & 1u) != 0u && vtotal > SHENG_FB_HEIGHT && vtotal <= 7500u) {
                     MmioW32(g_MdpVa, DPU_INTF1_OFFSET + DPU_INTF_FRAME_LINE_CNT_EN, 1u);
                     ULONG lcnt = MmioR32(g_MdpVa, DPU_INTF1_OFFSET + DPU_INTF_LINE_COUNT_REG);
                     ULONG fcnt = MmioR32(g_MdpVa, DPU_INTF1_OFFSET + DPU_INTF_FRAME_COUNT_REG);
@@ -7083,6 +7088,60 @@ BOOLEAN DispDpQuiescePipelineBeforeClockGate(VOID)
     return quiesced;
 }
 
+#ifdef ADRENO_TARGET_UKE
+/*
+ * UKE DPU wide-bus only halves the INTF_0 interface rate. The single
+ * SSPP/LM is limited by the MDP core clock. Boot config is PLL0
+ * L=0x5d/alpha=0xc000 (1800MHz @19.2MHz XO), RCG div=5 -> 1800*2/6=600MHz.
+ * 3440x1440@100 uses 536.76MHz and works, 120Hz uses 639.79MHz >600MHz and
+ * underflows. Raise PLL0 to L=0x69/alpha=0x7800 (2025MHz) -> MDP 675MHz;
+ * internal 144Hz uses the same boost. Apply only when the bootloader's
+ * expected 600MHz PLL0 values are present.
+ */
+static VOID DispUkeBoostMdpClock675(VOID)
+{
+    static volatile LONG done = 0;
+    ULONG lval, alpha, mode, mode2;
+    ULONG i;
+
+    if (InterlockedCompareExchange(&done, 0, 0) != 0 || g_DispCcVa == NULL) {
+        return;
+    }
+    lval = MmioR32(g_DispCcVa, 0x10U);
+    alpha = MmioR32(g_DispCcVa, 0x14U);
+    if ((lval & 0xFFFFU) != 0x5DU || (alpha & 0xFFFFU) != 0xC000U) {
+        LogPrint("disp: UKE MDP boost skipped: unexpected PLL0 L=0x%x alpha=0x%x\n", lval, alpha);
+        InterlockedExchange(&done, 1);
+        return;
+    }
+
+    mode = MmioR32(g_DispCcVa, 0x0U);
+    MmioW32(g_DispCcVa, 0x10U, (lval & 0xFFFF0000U) | 0x69U);
+    MmioW32(g_DispCcVa, 0x14U, 0x7800U);
+    MmioW32(g_DispCcVa, 0x0U, mode | (1U << 14)); /* LUCID latch input */
+    KeStallExecutionProcessor(5);
+    mode2 = MmioR32(g_DispCcVa, 0x0U);
+    if ((mode2 & (1U << 13)) == 0U) { /* ACK latch */
+        MmioW32(g_DispCcVa, 0x10U, lval);
+        MmioW32(g_DispCcVa, 0x14U, alpha);
+        MmioW32(g_DispCcVa, 0x0U, mode & ~(1U << 14));
+        LogPrint("disp: UKE MDP boost FAILED latch ack mode=0x%x; restored PLL0\n", mode2);
+        InterlockedExchange(&done, 1);
+        return;
+    }
+    MmioW32(g_DispCcVa, 0x0U, mode2 & ~(1U << 14));
+    for (i = 0U; i < 1000U; i++) {
+        mode2 = MmioR32(g_DispCcVa, 0x0U);
+        if ((mode2 & 0x80000000U) != 0U) break;
+        KeStallExecutionProcessor(1);
+    }
+    KeStallExecutionProcessor(100);
+    LogPrint("disp: UKE MDP boost PLL0 L=0x69 alpha=0x7800 ack=1 lock=%u mode=0x%x (MDP 600->675MHz)\n",
+             (mode2 & 0x80000000U) ? 1U : 0U, mode2);
+    InterlockedExchange(&done, 1);
+}
+#endif
+
 static BOOLEAN DispDpPipelineEnable(const A740_DP_TIMING *Timing)
 {
     A740_DP_HW_IO io;
@@ -7097,6 +7156,10 @@ static BOOLEAN DispDpPipelineEnable(const A740_DP_TIMING *Timing)
 #endif
     /* Ensure GPU/VSync are awake (e.g. if Target 0 entered D3 before Target 1 came up) */
     DispExitLowPower();
+
+#ifdef ADRENO_TARGET_UKE
+    DispUkeBoostMdpClock675();
+#endif
 
     if (g_MdpVa == NULL || g_DispCcVa == NULL || !IsG116GateOpen(g_DispCcVa, FALSE)) {
         return FALSE;
@@ -7202,6 +7265,10 @@ static BOOLEAN DispDpPipelineEnable(const A740_DP_TIMING *Timing)
         ULONG ctlFlush = MmioR32(g_MdpVa, DPU9_CTL2_OFFSET + DPU9_CTL_FLUSH);
         LogPrint("disp: DPU10 INTF_0 (DMA0->LM2->PP2->MERGE_3D1->CTL2) LIVE %ux%u@%uHz fbPa=0x%llx frame=%u flush=0x%08x\n",
                  Timing->h_active, Timing->v_active, Timing->refresh_hz, g_DpStagingPa, fcnt, ctlFlush);
+        LogPrint("disp: DPU10 CLK mdpCBCR=0x%x mdpRCGR=0x%x mdpCFG=0x%x mdpM=0x%x mdpN=0x%x mdpD=0x%x\n",
+                 MmioR32(g_DispCcVa, 0x800Cu), MmioR32(g_DispCcVa, 0x80D8u),
+                 MmioR32(g_DispCcVa, 0x80DCu), MmioR32(g_DispCcVa, 0x80E0u),
+                 MmioR32(g_DispCcVa, 0x80E4u), MmioR32(g_DispCcVa, 0x80E8u));
     }
     {
         KIRQL vsIrql;
@@ -8276,6 +8343,89 @@ static NTSTATUS UkeDsiBroadcast(UCHAR Command, BOOLEAN LongWrite, ULONG DelayMs)
     return status;
 }
 
+/* Wait for the current frame's vertical front porch.  The UKE panel timing
+ * switch (B2/B3 + VID_TOTAL + INTF timings) must land near the end of the
+ * frame, matching the proven macOS-ForUke NativeLegacyDisplay sequence. */
+static BOOLEAN UkeDsiWaitFrontPorch(ULONG MaxUs)
+{
+    ULONG vt = g_IntfVtotal ? g_IntfVtotal : 2310u;
+    ULONG lo = (vt > 25u) ? (vt - 25u) : 0u;
+    ULONG hi = (vt > 6u) ? (vt - 6u) : vt;
+    ULONG loops = MaxUs / 5u + 1u;
+    for (ULONG i = 0u; i < loops; ++i) {
+        ULONG line = MmioR32(g_MdpVa, DPU_INTF1_OFFSET + DPU_INTF_LINE_COUNT_REG) & 0x3FFFu;
+        if (line >= lo && line <= hi) return TRUE;
+        KeStallExecutionProcessor(5u);
+    }
+    return FALSE;
+}
+
+/* Two-byte long-write DCS on both DSI links: [0x39, WC=2, cmd, val, 0xFF, 0xFF].
+ * Used by the same panel timing-group switch as macOS-ForUke:
+ *   FF 10, FB 01, then B2/B3 timing select (90/120/144 Hz). */
+static NTSTATUS UkeDsiBroadcast2(UCHAR Command, UCHAR Value)
+{
+    static const ULONG regs[] = {
+        DSI6G_TRIG_CTRL, DSI6G_DMA_SCHEDULE_CTRL, DSI6G_DMA_SCHEDULE_CTRL2,
+        DSI6G_CMD_DMA_CTRL, DSI6G_DMA_CMD_LENGTH, DSI6G_TPG_CTRL
+    };
+    ULONG saved[2][RTL_NUMBER_OF(regs)], irq[2];
+    for (ULONG i = 0u; i < 2u; ++i) {
+        volatile UCHAR *dsi = g_Panel.Dsi[i];
+        if (!UkeWaitBits(dsi, DSI6G_STATUS, 3u, 0u)) return STATUS_DEVICE_BUSY;
+        for (ULONG r = 0u; r < RTL_NUMBER_OF(regs); ++r)
+            saved[i][r] = MmioR32(dsi, regs[r]);
+        irq[i] = MmioR32(dsi, DSI6G_INT_CTRL) & UKE_DSI_IRQ_MASK;
+    }
+    for (LONG i = 1; i >= 0; --i) {
+        volatile UCHAR *dsi = g_Panel.Dsi[i];
+        UkeDsiFifoReset(dsi);
+        MmioW32(dsi, DSI6G_TRIG_CTRL, (saved[i][0] & ~7u) | 4u);
+        MmioW32(dsi, DSI6G_DMA_SCHEDULE_CTRL, 0u);
+        MmioW32(dsi, DSI6G_DMA_SCHEDULE_CTRL2, 0u);
+        MmioW32(dsi, DSI6G_INT_CTRL, (irq[i] & ~2u) | 1u);
+        MmioW32(dsi, DSI6G_TPG_CTRL, (3u << 16) | 6u);
+        MmioW32(dsi, DSI6G_TPG_CMD_DMA_INIT_VAL, 0xC0390002u);
+        MmioW32(dsi, DSI6G_TPG_CMD_DMA_INIT_VAL,
+                0xFFFF0000u | ((ULONG)Value << 8) | (ULONG)Command);
+        ULONG dma = (saved[i][3] & ~0xf5000000u) | (1u << 31) | (1u << 28) | (1u << 26);
+        if (i == 0) dma |= 1u << 30;
+        MmioW32(dsi, DSI6G_CMD_DMA_CTRL, dma);
+        MmioW32(dsi, DSI6G_DMA_CMD_LENGTH, 8u);
+    }
+    __dsb(_ARM64_BARRIER_SY);
+    if (!UkeDsiWaitFrontPorch(45000u)) {
+        for (ULONG i = 0u; i < 2u; ++i) {
+            volatile UCHAR *dsi = g_Panel.Dsi[i];
+            UkeDsiFifoReset(dsi);
+            for (ULONG r = 0u; r < RTL_NUMBER_OF(regs); ++r)
+                MmioW32(dsi, regs[r], saved[i][r]);
+            MmioW32(dsi, DSI6G_INT_CTRL, irq[i] | 1u);
+        }
+        return STATUS_IO_TIMEOUT;
+    }
+    MmioW32(g_Panel.Dsi[1], DSI6G_CMD_DMA_SW_TRIGGER, 1u);
+    MmioW32(g_Panel.Dsi[0], DSI6G_CMD_DMA_SW_TRIGGER, 1u);
+    NTSTATUS status = STATUS_SUCCESS;
+    for (ULONG i = 0u; i < 2u; ++i) {
+        volatile UCHAR *dsi = g_Panel.Dsi[i];
+        if (!UkeWaitBits(dsi, DSI6G_INT_CTRL, 1u, 1u) ||
+            !UkeWaitBits(dsi, DSI6G_STATUS, 2u, 0u)) {
+            LogPrint("disp: DSI%u DCS2 %02x/%02x timeout int=%x status=%x\n", i, Command, Value,
+                     MmioR32(dsi, DSI6G_INT_CTRL), MmioR32(dsi, DSI6G_STATUS));
+            status = STATUS_IO_TIMEOUT;
+        }
+    }
+    for (ULONG i = 0u; i < 2u; ++i) {
+        volatile UCHAR *dsi = g_Panel.Dsi[i];
+        UkeDsiFifoReset(dsi);
+        for (ULONG r = 0u; r < RTL_NUMBER_OF(regs); ++r)
+            MmioW32(dsi, regs[r], saved[i][r]);
+        MmioW32(dsi, DSI6G_INT_CTRL, irq[i] | 1u);
+    }
+    return status;
+}
+
 static NTSTATUS UkePanelStartVideo(VOID)
 {
     for (LONG i = 1; i >= 0; --i)
@@ -9269,59 +9419,229 @@ static BOOLEAN DispHwSetRefreshHz(UINT Hz)
 #endif
     static const ULONG kIntfOff[2] = { DPU_INTF1_OFFSET, DPU_INTF2_OFFSET };
 #ifdef ADRENO_TARGET_UKE
-    ULONG newVtotal = (Hz == 60u) ? 4620u : 2310u;
-    ULONG activeCnt = 0u;
-    ULONG periods[2] = {0u, 0u};
-    ULONG fetches[2] = {0u, 0u};
-    ULONG liveVtotal = 0u;
+    typedef struct _UKE_DFPS_MODE {
+        UINT Hz; ULONG Ht; ULONG Vt; UCHAR B2; UCHAR B3;
+    } UKE_DFPS_MODE;
+    static const UKE_DFPS_MODE kUkeDfps[] = {
+        { 144u, 477u, 2310u, 0x00u, 0x00u },
+        { 120u, 572u, 2310u, 0x91u, 0x40u },
+        {  90u, 763u, 2310u, 0x00u, 0x80u },
+        {  60u, 572u, 4620u, 0x91u, 0x40u },
+        {  50u, 763u, 4158u, 0x00u, 0x80u },
+        {  48u, 763u, 4331u, 0x00u, 0x80u },
+        {  30u, 763u, 6930u, 0x00u, 0x80u },
+    };
+    static BOOLEAN baseInit = FALSE;
+    static ULONG baseHt = 0u, baseVs = 0u, baseVe = 0u, basePf = 0u;
+    const UKE_DFPS_MODE *target = NULL, *cur = NULL, *requested = NULL, *via90 = NULL;
+    ULONG activeCnt = 0u, liveVtotal = 0u;
+    ULONG periods[2] = {0u, 0u}, fetches[2] = {0u, 0u};
 
-    if (g_MdpVa == NULL || g_DispCcVa == NULL || !IsG116GateOpen(g_DispCcVa, FALSE) ||
-        (Hz != 60u && Hz != 120u)) {
+    if (g_MdpVa == NULL || g_DispCcVa == NULL || !IsG116GateOpen(g_DispCcVa, FALSE)) {
+        return FALSE;
+    }
+    for (ULONG i = 0u; i < RTL_NUMBER_OF(kUkeDfps); ++i) {
+        if (kUkeDfps[i].Hz == Hz) target = &kUkeDfps[i];
+        if (kUkeDfps[i].Hz == g_HwPanelHz) cur = &kUkeDfps[i];
+        if (kUkeDfps[i].Hz == 90u) via90 = &kUkeDfps[i];
+    }
+    if (target == NULL) return FALSE;
+    requested = target;
+    if (Hz == 144u) DispUkeBoostMdpClock675();
+
+    if (!baseInit) {
+        ULONG hs = MmioR32(g_MdpVa, DPU_INTF1_OFFSET + DPU_INTF_HSYNC_CTL);
+        baseHt = (hs >> 16) & 0xFFFFu;
+        if (baseHt < 400u || baseHt > 800u) return FALSE;
+        baseVs = MmioR32(g_MdpVa, DPU_INTF1_OFFSET + DPU_INTF_DISPLAY_V_START_F0);
+        baseVe = MmioR32(g_MdpVa, DPU_INTF1_OFFSET + DPU_INTF_DISPLAY_V_END_F0);
+        basePf = MmioR32(g_MdpVa, DPU_INTF1_OFFSET + DPU_INTF_PROG_FETCH_START);
+        baseInit = TRUE;
+    }
+
+    /* Read and validate both live timing engines before changing anything. */
+    for (ULONG i = 0u; i < RTL_NUMBER_OF(kIntfOff); i++) {
+        ULONG base = kIntfOff[i];
+        if ((MmioR32(g_MdpVa, base + DPU_INTF_TIMING_EN) & 1u) == 0u) continue;
+        ULONG htotal = (MmioR32(g_MdpVa, base + DPU_INTF_HSYNC_CTL) >> 16) & 0xFFFFu;
+        ULONG vper = MmioR32(g_MdpVa, base + DPU_INTF_VSYNC_PERIOD_F0);
+        if (htotal < 400u || htotal > 800u) return FALSE;
+        ULONG curVtotal = vper / htotal;
+        if (curVtotal < 2000u || curVtotal > 7500u) return FALSE;
+        if (liveVtotal == 0u) liveVtotal = curVtotal;
+        activeCnt++;
+    }
+    if (!activeCnt) return FALSE;
+
+    BOOLEAN pureVfp = (cur != NULL && target->Ht == cur->Ht &&
+                       target->B2 == cur->B2 && target->B3 == cur->B3);
+    BOOLEAN lowVfp = target->Hz < 60u;
+    if (pureVfp) {
+        /* Same timing group: only VTotal changes (60<->120Hz, and
+         * 90<->50/48/30). Low-refresh pure VFP follows macOS: DSI
+         * VID_TOTAL is reprogrammed, but DPU fetch stays untouched. */
+        ULONG changed = 0u;
+        for (ULONG i = 0u; i < RTL_NUMBER_OF(kIntfOff); i++) {
+            ULONG base = kIntfOff[i];
+            if ((MmioR32(g_MdpVa, base + DPU_INTF_TIMING_EN) & 1u) == 0u) continue;
+            ULONG htotal = (MmioR32(g_MdpVa, base + DPU_INTF_HSYNC_CTL) >> 16) & 0xFFFFu;
+            ULONG vper = MmioR32(g_MdpVa, base + DPU_INTF_VSYNC_PERIOD_F0);
+            if (vper == target->Vt * htotal) continue;
+            periods[i] = target->Vt * htotal;
+            if (MmioR32(g_MdpVa, base + DPU9_INTF_CONFIG) & (1u << 31)) {
+                ULONG fetch = MmioR32(g_MdpVa, base + DPU_INTF_PROG_FETCH_START);
+                fetches[i] = a740_dpu_retime_fetch(fetch, vper, periods[i]);
+                if (fetches[i] == 0u) {
+                    /* A cross-group entry can leave fetch at the base 120Hz
+                     * position (line 2285) while at 60Hz. Returning to 120Hz
+                     * makes that lead larger than the shorter period, so the
+                     * proportional retime rejects it even though the fetch
+                     * position is already valid for 120Hz. Keep it unchanged
+                     * in that case; only reject a genuinely unusable fetch. */
+                    if (fetch == 0u || fetch >= periods[i]) return FALSE;
+                    fetches[i] = fetch;
+                }
+            }
+            changed++;
+        }
+        if (!changed) {
+            g_IntfVtotal = liveVtotal;
+            return TRUE;
+        }
+        if (!UkeDsiWaitFrontPorch(45000u)) {
+            LogPrint("disp: UKE DFPS pure-VFP -> %u Hz front-porch timeout\n", Hz);
+            return FALSE;
+        }
+        {
+            ULONG vfpVidTotal = ((target->Vt - 1u) << 16) | (target->Ht - 1u);
+            for (ULONG i = 0u; i < 2u; ++i) {
+                MmioW32(g_Panel.Dsi[i], DSI6G_TIMING_DB_MODE, 1u);
+                MmioW32(g_Panel.Dsi[i], DSI6G_VID_TOTAL, vfpVidTotal);
+            }
+        }
+        for (ULONG i = 0u; i < RTL_NUMBER_OF(kIntfOff); ++i) {
+            if (!periods[i]) continue;
+            MmioW32(g_MdpVa, kIntfOff[i] + DPU_INTF_VSYNC_PERIOD_F0, periods[i]);
+            if (fetches[i]) MmioW32(g_MdpVa, kIntfOff[i] + DPU_INTF_PROG_FETCH_START, fetches[i]);
+        }
+        __dsb(_ARM64_BARRIER_SY);
+        for (ULONG i = 0u; i < 2u; ++i) {
+            MmioW32(g_Panel.Dsi[i], DSI6G_TIMING_FLUSH, 1u);
+            MmioW32(g_Panel.Dsi[i], DSI6G_TIMING_DB_MODE, 0u);
+        }
+        ULONG intfAct = MmioR32(g_MdpVa, g_ActiveCtlOff + DPU_CTL_INTF_ACTIVE);
+        if (intfAct == 0u) intfAct = (1u << 1) | (1u << 2);
+        g_IntfVtotal = target->Vt;
+        MmioW32(g_MdpVa, g_ActiveCtlOff + DPU_CTL_INTF_FLUSH, intfAct);
+        MmioW32(g_MdpVa, g_ActiveCtlOff + DPU_CTL_FLUSH, (1u << 31));
+        DispInvalidateQseed();
+        LogPrint("disp: Uke HW DFPS switch -> %u Hz (htotal=%u vtotal=%u dcs=0 intf=%u fetch=%u/%u ctl=0x%x)\n",
+                 Hz, cur ? cur->Ht : 0u, target->Vt, activeCnt, fetches[0], fetches[1], g_ActiveCtlOff);
+        return TRUE;
+    }
+
+    /* Cross timing group. For 50/48/30 first enter the known-good 90Hz
+     * group, then apply a same-group pure-VFP VTotal extension below. */
+    if (lowVfp) {
+        if (via90 == NULL) return FALSE;
+        target = via90;
+    }
+    /* Panel must first select its factory B2/B3 timing group via DCS,
+     * then DSI + DPU timings change. */
+    const UCHAR cmds[4][2] = {
+        { 0xFFu, 0x10u }, { 0xFBu, 0x01u },
+        { 0xB2u, target->B2 }, { 0xB3u, target->B3 }
+    };
+    for (ULONG i = 0u; i < 4u; ++i) {
+        NTSTATUS ds = UkeDsiBroadcast2(cmds[i][0], cmds[i][1]);
+        if (!NT_SUCCESS(ds)) {
+            LogPrint("disp: UKE DFPS -> %u Hz DCS %02x/%02x failed 0x%08x\n",
+                     Hz, cmds[i][0], cmds[i][1], ds);
+            return FALSE;
+        }
+    }
+    if (!UkeDsiWaitFrontPorch(45000u)) {
+        LogPrint("disp: UKE DFPS -> %u Hz front-porch timeout before timing write\n", Hz);
         return FALSE;
     }
 
-    /* Validate both timing engines before writing either half. */
-    for (ULONG i = 0u; i < RTL_NUMBER_OF(kIntfOff); i++) {
-        ULONG base = kIntfOff[i];
-        ULONG en = MmioR32(g_MdpVa, base + DPU_INTF_TIMING_EN);
-        if ((en & 1u) == 0u) continue;
-        ULONG hline = MmioR32(g_MdpVa, base + DPU_INTF_HSYNC_CTL);
-        ULONG htotal = (hline >> 16) & 0xFFFFu;
-        ULONG vper = MmioR32(g_MdpVa, base + DPU_INTF_VSYNC_PERIOD_F0);
-        if (htotal < 500u || htotal > 8000u) return FALSE;
-        ULONG curVtotal = vper / htotal;
-        BOOLEAN at120 = curVtotal >= 2200u && curVtotal <= 2420u;
-        BOOLEAN at60 = curVtotal >= 4450u && curVtotal <= 4780u;
-        if (!at120 && !at60) return FALSE;
-        if (liveVtotal == 0u) liveVtotal = curVtotal;
-        if ((Hz == 120u && at120) || (Hz == 60u && at60)) continue;
-        periods[i] = newVtotal * htotal;
-        if (MmioR32(g_MdpVa, base + DPU9_INTF_CONFIG) & (1u << 31)) {
-            ULONG fetch = MmioR32(g_MdpVa, base + DPU_INTF_PROG_FETCH_START);
-            fetches[i] = a740_dpu_retime_fetch(fetch, vper, periods[i]);
-            if (fetches[i] == 0u) return FALSE;
+    ULONG targetHt = target->Ht;
+    ULONG targetVt = target->Vt;
+    ULONG vidTotal = ((targetVt - 1u) << 16) | (targetHt - 1u);
+    ULONG newHs = (targetHt << 16) | 16u;
+    ULONG newVp = targetVt * targetHt;
+    ULONG newVw = 2u * targetHt;
+    ULONG newVs = baseVs ? (ULONG)(((ULONGLONG)baseVs * targetHt) / baseHt) : 0u;
+    ULONG newVe = baseVe ? (ULONG)((((ULONGLONG)baseVe + 1ULL) * targetHt) / baseHt - 1ULL) : 0u;
+    ULONG newPf = basePf ? (ULONG)(((ULONGLONG)basePf * targetHt) / baseHt) : 0u;
+    if (Hz == 60u && basePf && baseHt) {
+        /* 60Hz is the only cross-group target whose VTotal differs from the
+         * 2310-line baseline. Scaling fetch only by htotal put it at the
+         * middle of the 4620-line frame and scanout stalled under DWM. Keep
+         * the baseline lead at the end of the new frame instead. */
+        ULONG basePeriod = (ULONG)baseHt * 2310u;
+        ULONG targetPeriod = targetVt * targetHt;
+        if (basePeriod > basePf && basePeriod - basePf < targetPeriod) {
+            newPf = targetPeriod - (basePeriod - basePf);
         }
-        activeCnt++;
     }
 
-    if (!liveVtotal) return FALSE;
-    if (!activeCnt) {
-        g_IntfVtotal = liveVtotal;
-        return TRUE;
+    for (ULONG i = 0u; i < 2u; ++i) {
+        MmioW32(g_Panel.Dsi[i], DSI6G_TIMING_DB_MODE, 1u);
+        MmioW32(g_Panel.Dsi[i], DSI6G_VID_TOTAL, vidTotal);
     }
-    for (ULONG i = 0u; i < RTL_NUMBER_OF(kIntfOff); ++i) {
-        if (!periods[i]) continue;
-        MmioW32(g_MdpVa, kIntfOff[i] + DPU_INTF_VSYNC_PERIOD_F0, periods[i]);
-        if (fetches[i]) MmioW32(g_MdpVa, kIntfOff[i] + DPU_INTF_PROG_FETCH_START, fetches[i]);
+    for (ULONG i = 0u; i < RTL_NUMBER_OF(kIntfOff); i++) {
+        ULONG base = kIntfOff[i];
+        if ((MmioR32(g_MdpVa, base + DPU_INTF_TIMING_EN) & 1u) == 0u) continue;
+        MmioW32(g_MdpVa, base + DPU_INTF_HSYNC_CTL, newHs);
+        MmioW32(g_MdpVa, base + DPU_INTF_VSYNC_PERIOD_F0, newVp);
+        MmioW32(g_MdpVa, base + DPU_INTF_VSYNC_PULSE_W_F0, newVw);
+        if (newVs) MmioW32(g_MdpVa, base + DPU_INTF_DISPLAY_V_START_F0, newVs);
+        if (newVe) MmioW32(g_MdpVa, base + DPU_INTF_DISPLAY_V_END_F0, newVe);
+        if (newPf) MmioW32(g_MdpVa, base + DPU_INTF_PROG_FETCH_START, newPf);
+    }
+    __dsb(_ARM64_BARRIER_SY);
+    for (ULONG i = 0u; i < 2u; ++i) {
+        MmioW32(g_Panel.Dsi[i], DSI6G_TIMING_FLUSH, 1u);
+        MmioW32(g_Panel.Dsi[i], DSI6G_TIMING_DB_MODE, 0u);
     }
     ULONG intfAct = MmioR32(g_MdpVa, g_ActiveCtlOff + DPU_CTL_INTF_ACTIVE);
     if (intfAct == 0u) intfAct = (1u << 1) | (1u << 2);
-    g_IntfVtotal = newVtotal;
+    g_IntfVtotal = targetVt;
     MmioW32(g_MdpVa, g_ActiveCtlOff + DPU_CTL_INTF_FLUSH, intfAct);
     MmioW32(g_MdpVa, g_ActiveCtlOff + DPU_CTL_FLUSH, (1u << 31));
     DispInvalidateQseed();
-    LogPrint("disp: Uke HW DFPS switch -> %u Hz (vtotal=%u intf=%u fetch=%u/%u ctl=0x%x)\n",
-             Hz, newVtotal, activeCnt, fetches[0], fetches[1], g_ActiveCtlOff);
+
+    if (requested != target) {
+        /* Second stage for 50/48/30: let one 90Hz frame land, then extend
+         * VTotal with a pure-VFP update. Do not touch htotal, DSI timing,
+         * DPU vstart/vend/pulse or fetch here. */
+        UkePanelDelay(20u);
+        target = requested;
+        for (ULONG i = 0u; i < RTL_NUMBER_OF(kIntfOff); i++) {
+            ULONG base = kIntfOff[i];
+            if ((MmioR32(g_MdpVa, base + DPU_INTF_TIMING_EN) & 1u) == 0u) continue;
+            ULONG oldVper = MmioR32(g_MdpVa, base + DPU_INTF_VSYNC_PERIOD_F0);
+            ULONG newVper = target->Vt * target->Ht;
+            MmioW32(g_MdpVa, base + DPU_INTF_VSYNC_PERIOD_F0, newVper);
+            if (MmioR32(g_MdpVa, base + DPU9_INTF_CONFIG) & (1u << 31)) {
+                ULONG fetch = MmioR32(g_MdpVa, base + DPU_INTF_PROG_FETCH_START);
+                ULONG retimed = a740_dpu_retime_fetch(fetch, oldVper, newVper);
+                if (retimed) MmioW32(g_MdpVa, base + DPU_INTF_PROG_FETCH_START, retimed);
+            }
+        }
+        __dsb(_ARM64_BARRIER_SY);
+        g_IntfVtotal = target->Vt;
+        MmioW32(g_MdpVa, g_ActiveCtlOff + DPU_CTL_INTF_FLUSH, intfAct);
+        MmioW32(g_MdpVa, g_ActiveCtlOff + DPU_CTL_FLUSH, (1u << 31));
+        DispInvalidateQseed();
+        LogPrint("disp: Uke HW DFPS switch -> %u Hz (via90 htotal=%u vtotal=%u dcs=1+vf intf=%u retimeFetch=1)\n",
+                 Hz, target->Ht, target->Vt, activeCnt);
+        return TRUE;
+    }
+
+    LogPrint("disp: Uke HW DFPS switch -> %u Hz (htotal=%u vtotal=%u dcs=1 intf=%u fetch=%u/%u ctl=0x%x)\n",
+             Hz, targetHt, targetVt, activeCnt, fetches[0], fetches[1], g_ActiveCtlOff);
     return TRUE;
 #else
     ULONG newHtotal = (Hz == 144u) ? 627u : 752u;
@@ -9653,7 +9973,8 @@ static NTSTATUS DispCommitVidPnEx(PDXGKRNL_INTERFACE Dxgk, D3DKMDT_HVIDPN VidPn,
              HasTgt1ColorOverride ? WantHdr10 : g_DpActiveHdr10,
              srcW[0], srcH[0], srcW[1], srcH[1]);
 
-    if (panelActive && (hz == 60u || hz == 120u || hz == 144u)) {
+    if (panelActive && (hz == 30u || hz == 48u || hz == 50u ||
+                        hz == 60u || hz == 90u || hz == 120u || hz == 144u)) {
         BOOLEAN hzOk = TRUE;
         if (g_HwPanelHz != hz) {
             /* Snapshot live desktop into g_FbVa ONLY on actual DFPS refresh-rate switches
@@ -10041,7 +10362,8 @@ NTSTATUS DispSetTimingsFromVidPn(PDXGKRNL_INTERFACE Dxgk, DXGKARG_SETTIMINGSFROM
 UINT DispGetCurrentRefreshHz(VOID)
 {
     LONG hz = InterlockedCompareExchange(&g_TargetHz, 0, 0);
-    return (hz == 60 || hz == 120) ? (UINT)hz : 120u;
+    return (hz == 30 || hz == 48 || hz == 50 || hz == 60 ||
+            hz == 90 || hz == 120 || hz == 144) ? (UINT)hz : 120u;
 }
 
 D3DDDI_ROTATION DispGetCurrentRotation(VOID)
@@ -10268,7 +10590,7 @@ static NTSTATUS AddTargetModes(const DXGK_VIDPN_INTERFACE *VidPnIf, D3DKMDT_HVID
     const D3DKMDT_VIDPN_TARGET_MODE *pinned = NULL;
     NTSTATUS st;
 #ifdef ADRENO_TARGET_UKE
-    static const UINT kHz[] = { 120u, 60u };
+    static const UINT kHz[] = { 120u, 144u, 90u, 60u, 50u, 48u, 30u };
 #else
     static const UINT kHz[] = { 120u, 144u, 60u };
 #endif
@@ -10824,7 +11146,7 @@ NTSTATUS DispRecommendMonitorModes(const DXGKARG_RECOMMENDMONITORMODES *A)
 {
     const DXGK_MONITORSOURCEMODESET_INTERFACE *ifm;
 #ifdef ADRENO_TARGET_UKE
-    static const UINT kHz[] = { 120u, 60u };
+    static const UINT kHz[] = { 120u, 144u, 90u, 60u, 50u, 48u, 30u };
 #else
     static const UINT kHz[] = { 120u, 144u, 60u };
 #endif
